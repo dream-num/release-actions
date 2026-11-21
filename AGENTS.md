@@ -156,9 +156,10 @@ The Action resolves lightweight or annotated tags to a commit, lists that
 workflow's runs for the commit, and selects the newest matching tag run
 before checking its latest attempt. Run listings use a short ref name;
 the same-name branch is not proof of a tag. The actual release receipt
-must bind the full tag ref, commit, run ID and attempt. No earlier successful
-release is selected if the newest possible release failed, was cancelled,
-is incomplete or has uncertain evidence.
+must bind the full tag ref, commit, run ID and attempt. Skip only runs explicitly completed as cancelled before selection. No
+earlier successful release is selected when the newest eligible run failed,
+is incomplete or has uncertain evidence. Never select an older attempt of
+the selected run; a direct run-ID lookup does not skip cancellation.
 
 A reviewed producer can opt into a `prepareJob` policy only when a successful
 latest-attempt prepare job plus a skipped publish job is guaranteed to mean a

@@ -1,4 +1,4 @@
-import {mkdir, writeFile} from 'node:fs/promises';
+import {appendFile, mkdir, writeFile} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {assertPublishContext, INSIDER, planPromotion, preparePromotion, publishPromotion, validatePackageName, validateVersion} from './engine.mjs';
@@ -76,6 +76,7 @@ export async function runBatch({ raw, mode='validate', directory, env=process.en
 if (process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {
   try {
     const result=await runBatch({raw:process.env.ACTION_BATCH,mode:process.env.ACTION_MODE,directory:resolve('.promotion','batch')});
+    if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT,'report='+JSON.stringify(result)+'\n');
     console.log(JSON.stringify(result));
   } catch(error) {console.error(error.message); process.exitCode=1;}
 }

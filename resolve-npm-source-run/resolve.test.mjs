@@ -201,7 +201,6 @@ test('skips newest build-only run only when the reviewed latest jobs prove it',a
 });
 for (const [name,overrides,error] of [
   ['newest failed release', {newer:{conclusion:'failure'}}, /Latest source attempt/],
-  ['newest cancelled run', {newer:{conclusion:'cancelled'}}, /Latest source attempt/],
   ['newest in-progress run', {newer:{status:'in_progress',conclusion:null}}, /not completed/],
   ['inconclusive build-only signature', {newer:{},newJobs:[skippedPublish]}, /Cannot prove/],
   ['unknown newest publish job', {newer:{}}, /no conclusive publish job/],
@@ -254,4 +253,14 @@ test('latest failure never searches older successes when the operator supplied a
   const f=tagged({newer:{conclusion:'failure'}});
   await assert.rejects(f.run(versionArgs),/Latest source attempt/);
   assert.ok(f.calls.every(url=>url!==home+'/runs/42'));
+});
+
+test('skips a completed cancelled run, not a selected run with a cancelled exact attempt',async()=>{
+  assert.equal((await tagged({newer:{conclusion:'cancelled'}}).run(tagArgs)).runId,42);
+  await assert.rejects(tagged({newer:{conclusion:'cancelled'},attempt:{conclusion:'cancelled'}}).run(tagArgs),/not completed successfully/);
+});
+test('tag-only request verifies derived version when caller enables the reviewed rule',async()=>{
+  const request={...versionArgs,version:undefined,tag};
+  assert.equal((await tagged().run(request)).version,'1.2.3');
+  await assert.rejects(tagged({receipt:{packages:[{...receipt.packages[0],version:'1.2.4'}]}}).run(request),/requested exact package version/);
 });

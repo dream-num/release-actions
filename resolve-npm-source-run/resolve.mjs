@@ -70,10 +70,11 @@ async function resolveTaggedRun({root, policy, source, tag, json}) {
     return [...found.values()].sort((a,b)=>Date.parse(b.created_at)-Date.parse(a.created_at));
   }
   const seen = await candidates();
+  const eligible = seen.filter(run=>!(run.status==='completed' && run.conclusion==='cancelled'));
   let chosen;
-  for(let i=0;i<seen.length;i++){
-    const run = seen[i];
-    require(!seen[i+1] || Date.parse(run.created_at) !== Date.parse(seen[i+1].created_at),
+  for(let i=0;i<eligible.length;i++){
+    const run = eligible[i];
+    require(!eligible[i+1] || Date.parse(run.created_at) !== Date.parse(eligible[i+1].created_at),
       'Multiple tag runs have the same creation time; select an exact run ID');
     require(run.status === 'completed','Newest tag run has not completed; no older release selected');
     // The reviewed workflow may declare one trusted build-only signature. Without
@@ -134,12 +135,15 @@ export async function resolveRun({repository, runId, producer, token, workflow, 
   // Existing automated callers may still supply an immutable identity pin.
   if (Object.hasOwn(p ?? {},'repositoryId')) policyKeys.push('repositoryId');
   if (byTag && Object.hasOwn(p ?? {},'prepareJob')) policyKeys.push('prepareJob');
-  if (byVersion) {
+  const checkTagVersion = byTag && (byVersion || Object.hasOwn(p ?? {},'tagPrefix') || Object.hasOwn(p ?? {},'versionPackage'));
+  if (checkTagVersion) {
     policyKeys.push('tagPrefix','versionPackage');
     require(typeof p?.tagPrefix==='string' && /^[A-Za-z0-9_-]{0,32}$/u.test(p.tagPrefix) &&
       typeof p.versionPackage==='string','Version input requires a reviewed tag prefix and version package');
-    tag = p.tagPrefix + version;
-    require(exactTag.test(tag),'Derived Git tag is not supported');
+    if (byVersion) tag = p.tagPrefix + version;
+    require(exactTag.test(tag) && tag.startsWith(p.tagPrefix),'Git tag does not match its reviewed version prefix');
+    version = tag.slice(p.tagPrefix.length);
+    validateVersion(version);
   }
   require(keysAre(p,policyKeys) &&
     p.repository === repository && (!Object.hasOwn(p,'repositoryId') || safeID(p.repositoryId)) &&
@@ -160,7 +164,7 @@ export async function resolveRun({repository, runId, producer, token, workflow, 
     validatePackageName(entry.name);
     packages.set(entry.name,entry.tag);
   }
-  require(!byVersion || packages.has(p.versionPackage),'Version package is not allowed by caller policy');
+  require(!checkTagVersion || packages.has(p.versionPackage),'Version package is not allowed by caller policy');
   const root = '/repos/' + repository;
   const headers = {accept:'application/vnd.github+json','x-github-api-version':'2022-11-28',
     ...(token ? {authorization:'Bearer '+token} : {})};
@@ -260,7 +264,7 @@ export async function resolveRun({repository, runId, producer, token, workflow, 
       require(typeof item.version === 'string' && typeof item.integrity === 'string','Invalid receipt package version or integrity');
       return {...item,tag:packages.get(item.name)};
     })}));
-  require(!byVersion || batch.packages.some(item=>item.name===p.versionPackage && item.version===version),
+  require(!checkTagVersion || batch.packages.some(item=>item.name===p.versionPackage && item.version===version),
     'Receipt does not contain the requested exact package version');
   const current = identity(await json(base));
   require(current.run_attempt === attempt && current.head_sha === exact.head_sha,'Source attempt changed during verification');
@@ -268,7 +272,7 @@ export async function resolveRun({repository, runId, producer, token, workflow, 
   const currentSource = await sourceIdentity();
   require(currentSource.repositoryId === source.repositoryId && currentSource.ownerId === source.ownerId &&
     currentSource.workflowId === source.workflowId,'Source repository or workflow identity changed during verification');
-  return {batch,attempt,runId:Number(runId),...(byVersion ? {version} : {})};
+  return {batch,attempt,runId:Number(runId),...(checkTagVersion ? {version} : {})};
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

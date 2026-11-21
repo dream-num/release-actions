@@ -17,7 +17,7 @@ inputs:
     description: Exact npm version, resolved using the reviewed producer's tag convention
     required: false
   producer:
-    description: Trusted caller JSON defining repository ID, workflow, ref, publish job and allowed packages
+    description: Trusted caller JSON defining repository, workflow, ref, publish job and allowed packages
     required: true
   token:
     description: Optional source repository read token (Actions, and Contents for tag or version lookup)
@@ -33,7 +33,7 @@ outputs:
     description: Verified source run ID
     value: ${{ steps.resolve.outputs.run_id }}
   version:
-    description: Verified exact version in version mode; empty otherwise
+    description: Verified exact version in version mode or from a reviewed tag version rule
     value: ${{ steps.resolve.outputs.version }}
 runs:
   using: composite
