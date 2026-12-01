@@ -35,6 +35,9 @@ outputs:
   version:
     description: Verified exact version in version mode or from a reviewed tag version rule
     value: ${{ steps.resolve.outputs.version }}
+  commit:
+    description: Verified 40-hex Git commit SHA from the source run receipt
+    value: ${{ steps.resolve.outputs.commit }}
 runs:
   using: composite
   steps:

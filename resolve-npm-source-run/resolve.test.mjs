@@ -93,7 +93,7 @@ sys.stdout.buffer.write(b.getvalue())
         throw Error('Unexpected request');
     }
   };
-  return {calls, run:(args=options,context={})=>resolveRun(args,{fetcher,now:Date.parse('2026-01-01T01:00:00Z'),...context})};
+  return {calls, fetcher, run:(args=options,context={})=>resolveRun(args,{fetcher,now:Date.parse('2026-01-01T01:00:00Z'),...context})};
 }
 
 test('reads only the newest verified attempt and emits exact batch; API token does not reach storage',async()=>{
@@ -263,4 +263,77 @@ test('tag-only request verifies derived version when caller enables the reviewed
   const request={...versionArgs,version:undefined,tag};
   assert.equal((await tagged().run(request)).version,'1.2.3');
   await assert.rejects(tagged({receipt:{packages:[{...receipt.packages[0],version:'1.2.4'}]}}).run(request),/requested exact package version/);
+});
+
+function branchVersionFixture({headBranch='main', runs, receiptOverrides={}}={}) {
+  const fullRef = 'refs/heads/' + headBranch;
+  const baseFixture = fixture({headBranch, receipt: {ref: fullRef, ...receiptOverrides}});
+  const defaultRun = {
+    ...run,
+    head_branch: headBranch,
+    display_title: 'Release (candidate) 1.2.3',
+    created_at: '2026-01-01T00:05:00Z',
+  };
+  const workflowRuns = runs ?? [defaultRun];
+  const calls = [];
+  const fetcher = async (url, init) => {
+    calls.push(url);
+    if (url === home + '/workflows/' + workflowId + '/runs?event=workflow_dispatch&per_page=30') {
+      return Response.json({total_count: workflowRuns.length, workflow_runs: workflowRuns});
+    }
+    return baseFixture.fetcher(url, init);
+  };
+  const branchProducer = JSON.stringify({
+    repository,
+    workflow,
+    event: 'workflow_dispatch',
+    allowedRefs: ['refs/heads/main', 'refs/heads/release/*'],
+    publishJob: 'publish',
+    versionPackage: 'example-cli',
+    packages: [{name: 'example-cli', tag: 'latest'}],
+  });
+  return {
+    calls,
+    run: (extra = {}) => resolveRun(
+      {repository, workflow: 'release.yml', version: '1.2.3', producer: branchProducer, token, ...extra},
+      {fetcher, now: Date.parse('2026-01-01T12:00:00Z')},
+    ),
+  };
+}
+
+test('branch+version mode resolves latest matching main receipt without Git tag and outputs commit', async () => {
+  const f = branchVersionFixture();
+  const result = await f.run();
+  assert.equal(result.runId, 42);
+  assert.equal(result.attempt, 2);
+  assert.equal(result.version, '1.2.3');
+  assert.equal(result.commit, commit);
+  assert.equal(result.batch.packages[0].version, '1.2.3');
+  assert.equal(result.batch.packages[0].tag, 'latest');
+});
+
+test('branch+version mode supports release/* maintenance branches', async () => {
+  const f = branchVersionFixture({headBranch: 'release/1.2.3'});
+  const result = await f.run();
+  assert.equal(result.runId, 42);
+  assert.equal(result.commit, commit);
+});
+
+test('branch+version mode fails closed when newest run for the same version failed', async () => {
+  const f = branchVersionFixture({
+    runs: [
+      {...run, id: 43, display_title: 'Release (candidate) 1.2.3', status: 'completed', conclusion: 'failure', created_at: '2026-01-01T00:06:00Z'},
+      {...run, id: 42, display_title: 'Release (candidate) 1.2.3', status: 'completed', conclusion: 'success', created_at: '2026-01-01T00:05:00Z'},
+    ],
+  });
+  await assert.rejects(f.run(), /Newest release run for this version did not succeed/);
+});
+
+test('branch+version mode ignores runs from branches outside allowedRefs', async () => {
+  const f = branchVersionFixture({
+    runs: [
+      {...run, id: 42, head_branch: 'feat/untrusted', display_title: 'Release (candidate) 1.2.3', created_at: '2026-01-01T00:05:00Z'},
+    ],
+  });
+  await assert.rejects(f.run(), /No successful publishing run matched version 1\.2\.3/);
 });

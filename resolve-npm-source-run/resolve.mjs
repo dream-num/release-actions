@@ -30,6 +30,105 @@ async function body(response, limit) {
 
 const workflowPath = /^\.github\/workflows\/([A-Za-z0-9._-]+\.ya?ml)$/u;
 const exactTag = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$/u;
+const allowedBranchPattern = /^refs\/heads\/(?:[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*)(?:\/\*)?$/u;
+
+function matchesAllowedRef(ref, allowedRefs) {
+  return allowedRefs.some(pattern =>
+    pattern.endsWith('/*')
+      ? ref.startsWith(pattern.slice(0, -1))
+      : ref === pattern,
+  );
+}
+
+async function resolveBranchVersionRun({root, policy, source, version, json, request, headers, now}) {
+  const runsPath = root + '/actions/workflows/' + source.workflowId + '/runs?' +
+    new URLSearchParams({event: policy.event, per_page: '30'});
+  async function candidates() {
+    const result = await json(runsPath);
+    require(Array.isArray(result?.workflow_runs), 'Branch run list is invalid');
+    const found = new Map();
+    for (const run of result.workflow_runs) {
+      if (typeof run?.head_branch !== 'string') continue;
+      const fullRef = 'refs/heads/' + run.head_branch;
+      if (!matchesAllowedRef(fullRef, policy.allowedRefs)) continue;
+      require(safeID(run.id) && safeID(run.run_attempt) &&
+        typeof run.head_sha === 'string' && sha.test(run.head_sha) &&
+        run.path === policy.workflow && run.workflow_id === source.workflowId && run.event === policy.event &&
+        run.repository?.id === source.repositoryId && run.repository.full_name === policy.repository &&
+        run.head_repository?.id === source.repositoryId && run.head_repository.full_name === policy.repository &&
+        validDate(run.created_at) && !found.has(run.id),
+        'Branch run list contains unverified or duplicate candidates');
+      found.set(run.id, run);
+    }
+    return [...found.values()].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+  }
+
+  const seen = await candidates();
+  const eligible = seen.filter(run => !(run.status === 'completed' && run.conclusion === 'cancelled'));
+  const titleMentionsVersion = run =>
+    typeof run.display_title === 'string' &&
+    new RegExp(`(^|[^0-9A-Za-z._-])${version.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}($|[^0-9A-Za-z._-])`, 'u')
+      .test(run.display_title);
+
+  const titledMatches = eligible.filter(titleMentionsVersion);
+  const toInspect = titledMatches.length > 0 ? titledMatches : eligible.slice(0, 10);
+
+  let chosen;
+  for (const run of toInspect) {
+    if (run.status !== 'completed' || run.conclusion !== 'success') {
+      if (titleMentionsVersion(run)) {
+        throw Error('Newest release run for this version did not succeed; no older release selected');
+      }
+      continue;
+    }
+    const name = 'insider-release-v1-' + run.run_attempt;
+    const artifacts = await json(root + '/actions/runs/' + run.id + '/artifacts?per_page=100&name=' + name);
+    const artifact = artifacts?.artifacts?.[0];
+    if (!(artifacts?.total_count === 1 && artifact?.name === name && safeID(artifact.id) &&
+        artifact.expired === false && validDate(artifact.expires_at) && Date.parse(artifact.expires_at) > now &&
+        safeID(artifact.size_in_bytes) && artifact.size_in_bytes <= receiptLimit &&
+        typeof artifact.digest === 'string' && digestPattern.test(artifact.digest))) {
+      if (titleMentionsVersion(run)) {
+        throw Error('Newest release run for this version has no valid receipt; no older release selected');
+      }
+      continue;
+    }
+    const dlRes = await request(api + root + '/actions/artifacts/' + artifact.id + '/zip', {headers});
+    require(dlRes.status === 302, 'GitHub did not return a receipt download URL');
+    let location;
+    try { location = new URL(dlRes.headers.get('location')); } catch { throw Error('Invalid receipt download URL'); }
+    require(location.protocol === 'https:' && !location.username && !location.password && !location.hash && !location.port &&
+      /^(?:[a-z0-9]+\.blob\.core\.windows\.net|[a-z0-9-]+\.actions\.githubusercontent\.com)$/u.test(location.hostname),
+      'Untrusted receipt storage origin');
+    const download = await request(location.href, {});
+    require(download.status === 200, 'Receipt download failed');
+    const zip = await body(download, receiptLimit);
+    require(zip.length === artifact.size_in_bytes && hash(zip) === artifact.digest, 'Receipt archive digest mismatch');
+    const receipt = readReceipt(zip);
+    if (Array.isArray(receipt?.packages) &&
+        receipt.packages.some(item => item?.name === policy.versionPackage && item?.version === version)) {
+      chosen = run;
+      break;
+    }
+  }
+
+  require(chosen, `No successful publishing run matched version ${version} on allowed branches`);
+  const expectedRef = 'refs/heads/' + chosen.head_branch;
+  return {
+    runId: String(chosen.id),
+    commit: chosen.head_sha,
+    attempt: chosen.run_attempt,
+    expectedRef,
+    assertUnchanged: async () => {
+      const finalRuns = await candidates();
+      const idx = finalRuns.findIndex(r => r.id === chosen.id);
+      require(idx !== -1, 'Selected branch run disappeared during verification');
+      const newerConflict = finalRuns.slice(0, idx).some(r =>
+        !(r.status === 'completed' && r.conclusion === 'cancelled') && titleMentionsVersion(r));
+      require(!newerConflict, 'A newer release run for this version appeared during verification');
+    },
+  };
+}
 
 async function resolveTaggedRun({root, policy, source, tag, json}) {
   const refPath = root+'/git/ref/tags/'+encodeURIComponent(tag);
@@ -131,11 +230,14 @@ export async function resolveRun({repository, runId, producer, token, workflow, 
   require(typeof producer === 'string' && Buffer.byteLength(producer) <= 32 * 1024,'Invalid producer policy');
   let p;
   try { p = JSON.parse(producer); } catch { throw Error('Invalid producer policy JSON'); }
-  const policyKeys = ['repository','workflow','event','ref','publishJob','packages'];
+  const byBranchVersion = byVersion && !tag && Object.hasOwn(p ?? {}, 'allowedRefs');
+  const policyKeys = byBranchVersion
+    ? ['repository','workflow','event','allowedRefs','publishJob','versionPackage','packages']
+    : ['repository','workflow','event','ref','publishJob','packages'];
   // Existing automated callers may still supply an immutable identity pin.
   if (Object.hasOwn(p ?? {},'repositoryId')) policyKeys.push('repositoryId');
-  if (byTag && Object.hasOwn(p ?? {},'prepareJob')) policyKeys.push('prepareJob');
-  const checkTagVersion = byTag && (byVersion || Object.hasOwn(p ?? {},'tagPrefix') || Object.hasOwn(p ?? {},'versionPackage'));
+  if (byTag && !byBranchVersion && Object.hasOwn(p ?? {},'prepareJob')) policyKeys.push('prepareJob');
+  const checkTagVersion = !byBranchVersion && byTag && (byVersion || Object.hasOwn(p ?? {},'tagPrefix') || Object.hasOwn(p ?? {},'versionPackage'));
   if (checkTagVersion) {
     policyKeys.push('tagPrefix','versionPackage');
     require(typeof p?.tagPrefix==='string' && /^[A-Za-z0-9_-]{0,32}$/u.test(p.tagPrefix) &&
@@ -145,13 +247,21 @@ export async function resolveRun({repository, runId, producer, token, workflow, 
     version = tag.slice(p.tagPrefix.length);
     validateVersion(version);
   }
+  if (byBranchVersion) {
+    require(Array.isArray(p.allowedRefs) && p.allowedRefs.length >= 1 && p.allowedRefs.length <= 10 &&
+      p.allowedRefs.every(r => typeof r === 'string' && allowedBranchPattern.test(r)) &&
+      typeof p.versionPackage === 'string',
+      'Branch version policy requires valid allowedRefs and versionPackage');
+  }
   require(keysAre(p,policyKeys) &&
     p.repository === repository && (!Object.hasOwn(p,'repositoryId') || safeID(p.repositoryId)) &&
     typeof p.workflow === 'string' && workflowPath.test(p.workflow) &&
     ['workflow_dispatch','push','release'].includes(p.event) &&
-    typeof p.ref === 'string' &&
-    (byTag ? p.workflow === '.github/workflows/'+workflow && (p.ref === 'refs/tags/' || p.ref === 'refs/tags/'+tag)
-           : /^refs\/(heads|tags)\/[A-Za-z0-9_./-]+$/u.test(p.ref)) &&
+    (byBranchVersion
+      ? p.workflow === '.github/workflows/' + workflow
+      : typeof p.ref === 'string' &&
+        (byTag ? p.workflow === '.github/workflows/'+workflow && (p.ref === 'refs/tags/' || p.ref === 'refs/tags/'+tag)
+               : /^refs\/(heads|tags)\/[A-Za-z0-9_./-]+$/u.test(p.ref))) &&
     (!Object.hasOwn(p,'prepareJob') || typeof p.prepareJob==='string' &&
       p.prepareJob.length>0 && p.prepareJob.length<=128 && p.prepareJob!==p.publishJob) &&
     typeof p.publishJob === 'string' && p.publishJob.length > 0 && p.publishJob.length <= 128 &&
@@ -164,7 +274,7 @@ export async function resolveRun({repository, runId, producer, token, workflow, 
     validatePackageName(entry.name);
     packages.set(entry.name,entry.tag);
   }
-  require(!checkTagVersion || packages.has(p.versionPackage),'Version package is not allowed by caller policy');
+  require(!(checkTagVersion || byBranchVersion) || packages.has(p.versionPackage),'Version package is not allowed by caller policy');
   const root = '/repos/' + repository;
   const headers = {accept:'application/vnd.github+json','x-github-api-version':'2022-11-28',
     ...(token ? {authorization:'Bearer '+token} : {})};
@@ -198,9 +308,11 @@ export async function resolveRun({repository, runId, producer, token, workflow, 
     return {repositoryId:repo.id, ownerId:repo.owner.id, workflowId:workflowRecord.id};
   }
   const source = await sourceIdentity();
-  const selected = byTag ? await resolveTaggedRun({root,policy:p,source,tag,json}) : undefined;
+  const selected = byBranchVersion
+    ? await resolveBranchVersionRun({root, policy: p, source, version, json, request, headers, now})
+    : byTag ? await resolveTaggedRun({root,policy:p,source,tag,json}) : undefined;
   if (selected) runId = selected.runId;
-  const expectedRef = selected ? 'refs/tags/'+tag : p.ref;
+  const expectedRef = selected?.expectedRef ?? (selected ? 'refs/tags/'+tag : p.ref);
   const base = root + '/actions/runs/' + runId;
   function identity(run) {
     require(run?.id === Number(runId) && safeID(run.run_attempt) &&
@@ -264,7 +376,7 @@ export async function resolveRun({repository, runId, producer, token, workflow, 
       require(typeof item.version === 'string' && typeof item.integrity === 'string','Invalid receipt package version or integrity');
       return {...item,tag:packages.get(item.name)};
     })}));
-  require(!checkTagVersion || batch.packages.some(item=>item.name===p.versionPackage && item.version===version),
+  require(!(checkTagVersion || byBranchVersion) || batch.packages.some(item=>item.name===p.versionPackage && item.version===version),
     'Receipt does not contain the requested exact package version');
   const current = identity(await json(base));
   require(current.run_attempt === attempt && current.head_sha === exact.head_sha,'Source attempt changed during verification');
@@ -272,16 +384,16 @@ export async function resolveRun({repository, runId, producer, token, workflow, 
   const currentSource = await sourceIdentity();
   require(currentSource.repositoryId === source.repositoryId && currentSource.ownerId === source.ownerId &&
     currentSource.workflowId === source.workflowId,'Source repository or workflow identity changed during verification');
-  return {batch,attempt,runId:Number(runId),...(checkTagVersion ? {version} : {})};
+  return {batch,attempt,runId:Number(runId),commit:exact.head_sha,...((checkTagVersion || byBranchVersion) ? {version} : {})};
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
-    const {batch,attempt,runId,version} = await resolveRun({repository:process.env.SOURCE_REPOSITORY,runId:process.env.SOURCE_RUN_ID,
+    const {batch,attempt,runId,version,commit} = await resolveRun({repository:process.env.SOURCE_REPOSITORY,runId:process.env.SOURCE_RUN_ID,
       workflow:process.env.SOURCE_WORKFLOW,tag:process.env.SOURCE_TAG,version:process.env.SOURCE_VERSION,
       producer:process.env.SOURCE_PRODUCER,token:process.env.SOURCE_ACTIONS_TOKEN},
       {callerRepository:process.env.GITHUB_REPOSITORY,callerRepositoryId:process.env.GITHUB_REPOSITORY_ID});
-    await appendFile(process.env.GITHUB_OUTPUT,'batch='+JSON.stringify(batch)+'\nattempt='+attempt+'\nrun_id='+runId+'\nversion='+(version??'')+'\n');
+    await appendFile(process.env.GITHUB_OUTPUT,'batch='+JSON.stringify(batch)+'\nattempt='+attempt+'\nrun_id='+runId+'\nversion='+(version??'')+'\ncommit='+commit+'\n');
   } catch (error) {
     // HTTP headers, bodies and signed download URLs are never emitted.
     console.error(error.message);
