@@ -14,10 +14,15 @@ inputs:
   mode:
     description: validate or submit (validate is the default)
     default: validate
+outputs:
+  report:
+    description: Exact batch result from this request; validation is not a submission.
+    value: ${{ steps.promote.outputs.report }}
 runs:
   using: composite
   steps:
-    - shell: bash
+    - id: promote
+      shell: bash
       env:
         ACTION_PACKAGE: ${{ inputs.package }}
         ACTION_VERSION: ${{ inputs.version }}
