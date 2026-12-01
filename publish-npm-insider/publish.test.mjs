@@ -298,3 +298,46 @@ test('publishConfiguredUnits handles multi-unit insiders auto-derivation, candid
     await rm(dir, {recursive: true, force: true});
   }
 });
+
+test('loadReleaseUnits discovers packages from pnpm-workspace.yaml including custom globs and negations', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pnpm-workspace-units-test-'));
+  try {
+    await mkdir(join(dir, '.github'), {recursive: true});
+    await mkdir(join(dir, 'libs/core'), {recursive: true});
+    await mkdir(join(dir, 'apps/cli'), {recursive: true});
+    await mkdir(join(dir, 'apps/playground'), {recursive: true});
+    await writeFile(join(dir, 'pnpm-workspace.yaml'), [
+      'packages:',
+      '  - "libs/*"',
+      '  - apps/*',
+      '  - "!apps/playground"',
+      '',
+      'allowBuilds:',
+      '  esbuild: true',
+      '',
+    ].join('\n'));
+    await writeFile(join(dir, 'libs/core/package.json'), JSON.stringify({name: '@demo/core', version: '1.0.0'}));
+    await writeFile(join(dir, 'apps/cli/package.json'), JSON.stringify({name: '@demo/cli', version: '1.0.0'}));
+    await writeFile(join(dir, 'apps/playground/package.json'), JSON.stringify({name: '@demo/playground', version: '0.0.1'}));
+
+    // Only libs/core assigned -> apps/cli must fail closed, apps/playground is excluded by negation.
+    await writeFile(join(dir, '.github/release-units.json'), JSON.stringify({
+      core_sdk: ['libs/core'],
+    }));
+    await assert.rejects(
+      () => loadReleaseUnits(dir, '.github/release-units.json'),
+      /Unassigned public package\(s\) missing from release-units config: apps\/cli/,
+    );
+
+    // Assigning both libs/core and apps/cli passes (apps/playground ignored by pnpm-workspace negation).
+    await writeFile(join(dir, '.github/release-units.json'), JSON.stringify({
+      core_sdk: ['libs/core', 'apps/cli'],
+    }));
+    const units = await loadReleaseUnits(dir, '.github/release-units.json');
+    assert.deepEqual(units, [
+      {id: 'core_sdk', name: 'core-sdk', tagPrefix: 'core-sdk-v', packages: ['libs/core', 'apps/cli']},
+    ]);
+  } finally {
+    await rm(dir, {recursive: true, force: true});
+  }
+});
