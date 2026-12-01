@@ -4,7 +4,8 @@ import {mkdtemp, mkdir, readFile, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
-import {parsePackageDirs, publishInsiderBatch, resolveChannelAndDistTag} from './publish.mjs';
+import {parsePackageDirs, publishConfiguredUnits, publishInsiderBatch, resolveChannelAndDistTag} from './publish.mjs';
+import {loadReleaseUnits} from './units.mjs';
 
 const COMMIT = 'a'.repeat(40);
 
@@ -190,6 +191,109 @@ test('snapshot mode overrides package.json during pack and restores original fil
     assert.equal(seenVersionDuringPack, '1.0.0-insiders.20261201');
     assert.equal(result.distTag, 'insiders');
     assert.equal(await readFile(pkgPath, 'utf8'), originalText);
+  } finally {
+    await rm(dir, {recursive: true, force: true});
+  }
+});
+
+test('loadReleaseUnits parses flat config, ignores private packages, and fails closed on unassigned public packages', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'release-units-test-'));
+  try {
+    await mkdir(join(dir, '.github'), {recursive: true});
+    await mkdir(join(dir, 'packages/a'), {recursive: true});
+    await mkdir(join(dir, 'packages/b'), {recursive: true});
+    await mkdir(join(dir, 'packages/internal'), {recursive: true});
+    await writeFile(join(dir, 'packages/a/package.json'), JSON.stringify({name: '@demo/a', version: '1.0.0'}));
+    await writeFile(join(dir, 'packages/b/package.json'), JSON.stringify({name: '@demo/b', version: '1.0.0'}));
+    await writeFile(join(dir, 'packages/internal/package.json'), JSON.stringify({name: '@demo/internal', private: true}));
+    await writeFile(join(dir, '.github/release-units.json'), JSON.stringify({
+      core_kit: ['packages/a', 'packages/b'],
+    }));
+
+    const units = await loadReleaseUnits(dir, '.github/release-units.json');
+    assert.deepEqual(units, [
+      {id: 'core_kit', name: 'core-kit', tagPrefix: 'core-kit-v', packages: ['packages/a', 'packages/b']},
+    ]);
+
+    // Duplicate package across units fails closed.
+    await writeFile(join(dir, '.github/release-units.json'), JSON.stringify({
+      core_kit: ['packages/a'],
+      other_kit: ['packages/a', 'packages/b'],
+    }));
+    await assert.rejects(() => loadReleaseUnits(dir, '.github/release-units.json'), /assigned to multiple units/);
+
+    // Unassigned public package fails closed.
+    await mkdir(join(dir, 'packages/forgotten'), {recursive: true});
+    await writeFile(join(dir, 'packages/forgotten/package.json'), JSON.stringify({name: '@demo/forgotten', version: '0.1.0'}));
+    await writeFile(join(dir, '.github/release-units.json'), JSON.stringify({
+      core_kit: ['packages/a', 'packages/b'],
+    }));
+    await assert.rejects(
+      () => loadReleaseUnits(dir, '.github/release-units.json'),
+      /Unassigned public package\(s\) missing from release-units config: packages\/forgotten/,
+    );
+  } finally {
+    await rm(dir, {recursive: true, force: true});
+  }
+});
+
+test('publishConfiguredUnits handles multi-unit insiders auto-derivation, candidate override rejection, and merged receipt', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'publish-configured-test-'));
+  try {
+    await mkdir(join(dir, '.github'), {recursive: true});
+    await mkdir(join(dir, 'packages/a'), {recursive: true});
+    await mkdir(join(dir, 'packages/b'), {recursive: true});
+    await writeFile(join(dir, 'packages/a/package.json'), JSON.stringify({name: '@demo/a', version: '1.0.0-rc.1'}));
+    await writeFile(join(dir, 'packages/b/package.json'), JSON.stringify({name: '@demo/b', version: '2.3.4'}));
+    await writeFile(join(dir, '.github/release-units.json'), JSON.stringify({
+      unit_a: ['packages/a'],
+      unit_b: ['packages/b'],
+    }));
+
+    const {writeFileSync} = await import('node:fs');
+    const mockExec = (cmd, args) => {
+      if (cmd === 'pnpm' && args[0] === 'pack') {
+        const dest = args[args.indexOf('--pack-destination') + 1];
+        writeFileSync(join(dest, 'pkg.tgz'), Buffer.from('configured-bytes'));
+      }
+      return '';
+    };
+
+    // Candidate mode rejects any override.
+    await assert.rejects(
+      () => publishConfiguredUnits({
+        configPath: '.github/release-units.json',
+        inputsJson: JSON.stringify({channel: 'candidate', unit_a: true, unit_a_override: '1.0.0-rc.2'}),
+        workingDirectory: dir,
+        token: 'synthetic-token',
+        repo: 'dream-num/univerkit',
+        runId: 99,
+        attempt: 1,
+        ref: 'refs/heads/main',
+        commit: COMMIT,
+      }, {exec: mockExec}),
+      /Version overrides are not allowed in candidate mode/,
+    );
+
+    // Insiders mode derives <X.Y.Z>-insiders.<YYYYMMDD>-<7sha> and merges receipts.
+    const result = await publishConfiguredUnits({
+      configPath: '.github/release-units.json',
+      inputsJson: JSON.stringify({channel: 'insiders', unit_a: true, unit_b: true, unit_a_override: '', unit_b_override: '2.3.4-insiders.custom'}),
+      workingDirectory: dir,
+      token: 'synthetic-token',
+      repo: 'dream-num/univerkit',
+      runId: 100,
+      attempt: 1,
+      ref: 'refs/heads/main',
+      commit: COMMIT,
+      now: new Date('2026-12-02T00:00:00Z'),
+    }, {exec: mockExec});
+
+    assert.equal(result.receipt.packages.length, 2);
+    assert.equal(result.receipt.packages[0].version, '1.0.0-insiders.20261202-aaaaaaa');
+    assert.equal(result.receipt.packages[1].version, '2.3.4-insiders.custom');
+    const written = JSON.parse(await readFile(result.receiptPath, 'utf8'));
+    assert.equal(written.packages.length, 2);
   } finally {
     await rm(dir, {recursive: true, force: true});
   }

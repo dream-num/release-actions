@@ -1,15 +1,21 @@
 name: Publish pnpm workspace packages to Insider NPM
 description: Validate or override versions, pack tarballs, compute pre-upload SHA-512 digests, publish to Insider NPM, and emit insider-receipt.json.
 inputs:
+  config:
+    description: Path to release-units JSON config (e.g. .github/release-units.json); pair with inputs
+    required: false
+  inputs:
+    description: JSON-encoded workflow_dispatch inputs (${{ toJSON(inputs) }}); used with config
+    required: false
   packages:
-    description: Comma or newline separated package directories to publish (relative to working-directory)
-    required: true
+    description: Legacy direct mode — comma or newline separated package directories to publish
+    required: false
   channel:
-    description: Release channel (candidate, insiders, or dev)
-    required: true
+    description: Release channel (candidate, insiders, or dev); optional when provided inside inputs JSON
+    required: false
   version:
-    description: Exact SemVer to assert (candidate) or override (insiders/dev)
-    required: true
+    description: Legacy direct mode — exact SemVer to assert (candidate) or override (insiders/dev)
+    required: false
   working-directory:
     description: Repository root directory
     required: false
@@ -23,10 +29,10 @@ outputs:
     description: Path to generated insider-receipt.json
     value: ${{ steps.publish.outputs.receipt_path }}
   dist-tag:
-    description: Resolved npm dist-tag used for Insider publication
+    description: Resolved npm dist-tag used for Insider publication (direct mode)
     value: ${{ steps.publish.outputs.dist_tag }}
   version:
-    description: Verified or overridden SemVer published to Insider
+    description: Verified or overridden SemVer published to Insider (direct mode)
     value: ${{ steps.publish.outputs.version }}
 runs:
   using: composite
@@ -34,6 +40,8 @@ runs:
     - id: publish
       shell: bash
       env:
+        PUBLISH_CONFIG: ${{ inputs.config }}
+        PUBLISH_INPUTS: ${{ inputs.inputs }}
         PUBLISH_PACKAGES: ${{ inputs.packages }}
         PUBLISH_CHANNEL: ${{ inputs.channel }}
         PUBLISH_VERSION: ${{ inputs.version }}

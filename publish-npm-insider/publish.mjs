@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import {join, relative, resolve, sep} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {INSIDER, validatePackageName, validateVersion} from '../promote-npm/engine.mjs';
+import {loadReleaseUnits} from './units.mjs';
 
 const require = (ok, message) => { if (!ok) throw Error(message); };
 const shaPattern = /^[a-f0-9]{40}$/u;
@@ -189,20 +190,135 @@ export async function publishInsiderBatch({
   }
 }
 
+export async function publishConfiguredUnits({
+  configPath,
+  inputsJson,
+  channel: explicitChannel,
+  workingDirectory = '.',
+  token,
+  repo,
+  runId,
+  attempt,
+  ref,
+  commit,
+  now = new Date(),
+}, {exec = defaultExec} = {}) {
+  const root = resolve(workingDirectory);
+  const units = await loadReleaseUnits(root, configPath);
+  let inputs;
+  try {
+    inputs = typeof inputsJson === 'string' ? JSON.parse(inputsJson) : inputsJson;
+  } catch (err) {
+    throw Error(`Invalid inputs JSON: ${err.message}`);
+  }
+  require(inputs && typeof inputs === 'object' && !Array.isArray(inputs), 'inputs must be a JSON object');
+
+  const channel = explicitChannel || inputs.channel;
+  require(typeof channel === 'string' && channel.length > 0, 'channel is required');
+  require(typeof commit === 'string' && shaPattern.test(commit), 'Invalid GITHUB_SHA');
+
+  const shortSha = commit.slice(0, 7);
+  const dateStamp = now.toISOString().slice(0, 10).replace(/-/gu, '');
+
+  if (channel === 'candidate') {
+    for (const u of units) {
+      const ov = String(inputs[`${u.id}_override`] ?? '').trim();
+      require(!ov, `Version overrides are not allowed in candidate mode (${u.id}_override="${ov}")`);
+    }
+  }
+
+  const selected = units.filter(u => inputs[u.id] === true || inputs[u.id] === 'true');
+  require(selected.length > 0, 'Select at least one component to publish');
+
+  const mergedPackages = [];
+  const unitPlans = [];
+  let lastDistTag = '';
+  let lastVersion = '';
+
+  for (const u of selected) {
+    const primaryPkg = JSON.parse(await readFile(join(root, u.packages[0], 'package.json'), 'utf8'));
+    const pkgVersion = primaryPkg.version;
+    const baseMatch = /^(\d+\.\d+\.\d+)/u.exec(pkgVersion);
+    require(baseMatch, `Invalid base SemVer in ${u.packages[0]}/package.json: ${pkgVersion}`);
+
+    const override = String(inputs[`${u.id}_override`] ?? '').trim();
+    let version;
+    if (channel === 'candidate') {
+      version = pkgVersion;
+    } else if (override) {
+      version = override;
+    } else if (channel === 'insiders') {
+      version = `${baseMatch[1]}-insiders.${dateStamp}-${shortSha}`;
+    } else if (channel === 'dev') {
+      version = `${baseMatch[1]}-dev.${dateStamp}-${shortSha}`;
+    } else {
+      throw Error(`Unsupported channel "${channel}"`);
+    }
+
+    const res = await publishInsiderBatch({
+      packageDirs: u.packages,
+      channel,
+      version,
+      workingDirectory: root,
+      token,
+      repo,
+      runId,
+      attempt,
+      ref,
+      commit,
+    }, {exec});
+
+    mergedPackages.push(...res.receipt.packages);
+    unitPlans.push({name: u.name, version, distTag: res.distTag, packages: u.packages});
+    lastDistTag = res.distTag;
+    lastVersion = version;
+  }
+
+  const receipt = {
+    schema: 1,
+    repo,
+    runId: Number(runId),
+    attempt: Number(attempt),
+    ref,
+    commit,
+    packages: mergedPackages,
+  };
+  const receiptDir = join(root, '.release', 'receipt');
+  await mkdir(receiptDir, {recursive: true});
+  const receiptPath = join(receiptDir, 'insider-receipt.json');
+  await writeFile(receiptPath, JSON.stringify(receipt, null, 2) + '\n', 'utf8');
+
+  return {receipt, receiptPath, distTag: lastDistTag, version: lastVersion, channel, unitPlans};
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
-    const result = await publishInsiderBatch({
-      packageDirs: process.env.PUBLISH_PACKAGES,
-      channel: process.env.PUBLISH_CHANNEL,
-      version: process.env.PUBLISH_VERSION,
-      workingDirectory: process.env.PUBLISH_WORKING_DIRECTORY || '.',
-      token: process.env.INSIDER_TOKEN,
-      repo: process.env.GITHUB_REPOSITORY,
-      runId: process.env.GITHUB_RUN_ID,
-      attempt: process.env.GITHUB_RUN_ATTEMPT,
-      ref: process.env.GITHUB_REF,
-      commit: process.env.GITHUB_SHA,
-    });
+    const useConfig = Boolean(process.env.PUBLISH_CONFIG && process.env.PUBLISH_CONFIG.trim());
+    const result = useConfig
+      ? await publishConfiguredUnits({
+          configPath: process.env.PUBLISH_CONFIG.trim(),
+          inputsJson: process.env.PUBLISH_INPUTS,
+          channel: process.env.PUBLISH_CHANNEL || undefined,
+          workingDirectory: process.env.PUBLISH_WORKING_DIRECTORY || '.',
+          token: process.env.INSIDER_TOKEN,
+          repo: process.env.GITHUB_REPOSITORY,
+          runId: process.env.GITHUB_RUN_ID,
+          attempt: process.env.GITHUB_RUN_ATTEMPT,
+          ref: process.env.GITHUB_REF,
+          commit: process.env.GITHUB_SHA,
+        })
+      : await publishInsiderBatch({
+          packageDirs: process.env.PUBLISH_PACKAGES,
+          channel: process.env.PUBLISH_CHANNEL,
+          version: process.env.PUBLISH_VERSION,
+          workingDirectory: process.env.PUBLISH_WORKING_DIRECTORY || '.',
+          token: process.env.INSIDER_TOKEN,
+          repo: process.env.GITHUB_REPOSITORY,
+          runId: process.env.GITHUB_RUN_ID,
+          attempt: process.env.GITHUB_RUN_ATTEMPT,
+          ref: process.env.GITHUB_REF,
+          commit: process.env.GITHUB_SHA,
+        });
     if (process.env.GITHUB_OUTPUT) {
       await appendFile(
         process.env.GITHUB_OUTPUT,
@@ -210,13 +326,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       );
     }
     if (process.env.GITHUB_STEP_SUMMARY) {
+      const channelLabel = result.channel ?? process.env.PUBLISH_CHANNEL;
       const rows = result.receipt.packages
         .map(p => `| \`${p.name}\` | \`${p.version}\` | \`${p.integrity.slice(0, 24)}...\` |`)
         .join('\n');
       await appendFile(
         process.env.GITHUB_STEP_SUMMARY,
         `## Published to Insider NPM\n\n` +
-        `- Channel: \`${process.env.PUBLISH_CHANNEL}\` (dist-tag: \`${result.distTag}\`)\n` +
+        `- Channel: \`${channelLabel}\`\n` +
         `- Registry: \`${INSIDER}\`\n` +
         `- Commit: \`${result.receipt.commit}\`\n\n` +
         `| Package | Version | Integrity (SHA-512) |\n| :--- | :--- | :--- |\n${rows}\n`,
