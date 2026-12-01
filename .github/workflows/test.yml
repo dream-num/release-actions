@@ -16,7 +16,7 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-      - run: node --test assemble-npm-batch/*.test.mjs promote-npm/*.test.mjs check-npm-public/*.test.mjs resolve-npm-source-run/*.test.mjs publish-npm-insider/*.test.mjs
+      - run: node --test assemble-npm-batch/*.test.mjs promote-npm/*.test.mjs check-npm-public/*.test.mjs resolve-npm-source-run/*.test.mjs publish-npm-insider/*.test.mjs bump-npm-versions/*.test.mjs tag-release/*.test.mjs
       - id: validate
         continue-on-error: true
         uses: ./promote-npm

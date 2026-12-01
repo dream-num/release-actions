@@ -1,0 +1,43 @@
+name: Create Immutable Release Tag
+description: Create and push an annotated Git tag pointing to a verified release commit, failing closed if the tag already points elsewhere.
+inputs:
+  tag:
+    description: Git tag name to create (e.g. html-binding-v1.0.0-rc.1).
+    required: true
+  commit:
+    description: Exact 40-hex commit SHA to tag.
+    required: true
+  message:
+    description: Annotated tag message (defaults to "Release <tag>").
+    required: false
+    default: ''
+  remote:
+    description: Git remote name to push the tag to.
+    required: false
+    default: origin
+  working-directory:
+    description: Repository working directory.
+    required: false
+    default: '.'
+outputs:
+  status:
+    description: Result status ("created" or "existing").
+    value: ${{ steps.tag.outputs.status }}
+  tag:
+    description: Verified Git tag name.
+    value: ${{ steps.tag.outputs.tag }}
+  commit:
+    description: Verified 40-hex commit SHA.
+    value: ${{ steps.tag.outputs.commit }}
+runs:
+  using: composite
+  steps:
+    - id: tag
+      shell: bash
+      env:
+        TAG_NAME: ${{ inputs.tag }}
+        TAG_COMMIT: ${{ inputs.commit }}
+        TAG_MESSAGE: ${{ inputs.message }}
+        TAG_REMOTE: ${{ inputs.remote }}
+        TAG_WORKDIR: ${{ inputs.working-directory }}
+      run: node "${{ github.action_path }}/tag.mjs"
