@@ -5,7 +5,7 @@ inputs:
     description: Path to the release units JSON config file (e.g. .github/release-units.json).
     required: true
   inputs:
-    description: JSON-serialized workflow_dispatch inputs (${{ toJSON(inputs) }}).
+    description: JSON-serialized workflow_dispatch inputs (from toJSON(inputs)).
     required: true
   working-directory:
     description: Repository working directory.

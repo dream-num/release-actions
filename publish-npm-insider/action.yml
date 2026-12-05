@@ -5,7 +5,7 @@ inputs:
     description: Path to release-units JSON config (e.g. .github/release-units.json); pair with inputs
     required: false
   inputs:
-    description: JSON-encoded workflow_dispatch inputs (${{ toJSON(inputs) }}); used with config
+    description: JSON-encoded workflow_dispatch inputs (from toJSON(inputs)); used with config
     required: false
   packages:
     description: Legacy direct mode — comma or newline separated package directories to publish

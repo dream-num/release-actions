@@ -44,6 +44,26 @@ jobs:
           repository: synthetic/missing
           run-id: invalid
           producer: '{}'
+      - id: bad_bump
+        continue-on-error: true
+        uses: ./bump-npm-versions
+        with:
+          config: synthetic-missing.json
+          inputs: '{}'
+          create-pr: 'false'
+      - id: bad_publish
+        continue-on-error: true
+        uses: ./publish-npm-insider
+        with:
+          config: synthetic-missing.json
+          inputs: '{}'
+          upload-receipt: 'false'
+      - id: bad_tag
+        continue-on-error: true
+        uses: ./tag-release
+        with:
+          tag: invalid tag
+          commit: invalid
       - name: Ensure the composite entrypoints fail closed without credentials or valid inputs
         shell: bash
         run: |
@@ -51,6 +71,9 @@ jobs:
           test '${{ steps.submit.outcome }}' = failure
           test '${{ steps.check.outcome }}' = failure
           test '${{ steps.bad_source.outcome }}' = failure
+          test '${{ steps.bad_bump.outcome }}' = failure
+          test '${{ steps.bad_publish.outcome }}' = failure
+          test '${{ steps.bad_tag.outcome }}' = failure
       - id: fixture
         env:
           FIXTURE_DIRECTORY: ${{ runner.temp }}/action-batch-fixture
