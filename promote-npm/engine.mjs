@@ -168,7 +168,14 @@ async function readTarball(path, packageName, version) {
 }
 
 async function resolveInsiderToken(env, fetcher) {
-  if (env.INSIDER_TOKEN) return env.INSIDER_TOKEN;
+  if (env.INSIDER_TOKEN) {
+    if (env.GITHUB_ACTIONS === "true") {
+      console.warn(
+        "::warning::INSIDER_TOKEN is deprecated in GitHub Actions; remove INSIDER_TOKEN and grant id-token: write to authenticate to insider-npm-registry via GitHub Actions OIDC.",
+      );
+    }
+    return env.INSIDER_TOKEN;
+  }
   if (env.ACTIONS_ID_TOKEN_REQUEST_URL && env.ACTIONS_ID_TOKEN_REQUEST_TOKEN) {
     const oidcUrl = new URL(env.ACTIONS_ID_TOKEN_REQUEST_URL);
     oidcUrl.searchParams.set("audience", new URL(INSIDER).origin);
