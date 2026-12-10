@@ -1,7 +1,7 @@
 import {appendFile, mkdir, writeFile} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {assertPublishContext, INSIDER, planPromotion, preparePromotion, publishPromotion, validatePackageName, validateVersion} from './engine.mjs';
+import {assertPublishContext, INSIDER, planPromotion, preparePromotion, publishPromotion, retirePromoted, validatePackageName, validateVersion} from './engine.mjs';
 
 const validHash = /^sha512-[A-Za-z0-9+/]{86}==$/u;
 const tags = new Set(['latest','alpha','beta','rc','promoted']);
@@ -25,7 +25,7 @@ export async function runBatch({ raw, mode='validate', directory, env=process.en
   const m=parseBatch(raw);
   if (!['validate','submit'].includes(mode)) throw Error('Invalid batch mode');
   if (mode==='submit') assertPublishContext(env);
-  const { plan=planPromotion, prepare=preparePromotion, publish=publishPromotion,
+  const { plan=planPromotion, prepare=preparePromotion, publish=publishPromotion, retire=retirePromoted,
     save=async (report)=>writeFile(join(directory,'batch-result.json'),JSON.stringify(report,null,2)+'\n') }=deps;
   await mkdir(directory,{recursive:true});
   const report={batchId:m.batchId,mode,phase:'validating',packages:m.packages.map(p=>({...p,status:'not_attempted'}))};
@@ -70,7 +70,23 @@ export async function runBatch({ raw, mode='validate', directory, env=process.en
     }
     await save(report);
   }
-  report.phase='submission_complete'; await save(report); return report;
+  report.phase='submission_complete';
+  try {
+    const retired = await retire({
+      packages: m.packages.map(({name, version}) => ({name, version})),
+      env,
+    });
+    report.retirement = {
+      status: 'completed',
+      retiredCount: retired?.retiredCount ?? 0,
+      alreadyRetiredCount: retired?.alreadyRetiredCount ?? 0,
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn(`::warning::Public npm promotion succeeded, but Insider retirement failed: ${message}`);
+    report.retirement = { status: 'failed', error: message };
+  }
+  await save(report); return report;
 }
 
 if (process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {

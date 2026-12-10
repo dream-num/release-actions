@@ -222,6 +222,44 @@ export async function planPromotion({ packages, env = process.env, fetcher = fet
   );
 }
 
+export async function retirePromoted({
+  packages,
+  env = process.env,
+  fetcher = fetch,
+  dryRun = false,
+  retryDelaysMs = [3000, 6000, 10000],
+}) {
+  const token = await resolveInsiderToken(env, fetcher);
+  const url = `${INSIDER}-/insider/v1/retire-promoted${dryRun ? "?dryRun=true" : ""}`;
+  let lastError;
+  for (let attempt = 0; attempt <= retryDelaysMs.length; attempt += 1) {
+    try {
+      return await responseJson(
+        await response(
+          url,
+          {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${token}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({ packages }),
+          },
+          fetcher,
+          "Insider retire-promoted",
+        ),
+        "Insider retire-promoted",
+      );
+    } catch (error) {
+      lastError = error;
+      if (attempt < retryDelaysMs.length) {
+        await new Promise((resolveDelay) => setTimeout(resolveDelay, retryDelaysMs[attempt]));
+      }
+    }
+  }
+  throw lastError;
+}
+
 // Read the configured Insider registry's exact version metadata, without fetching a tarball.
 export async function readInsiderMetadata({ packageName, version, targetTag, fetcher = fetch }) {
   validateSelection(packageName, version, targetTag === "latest");
