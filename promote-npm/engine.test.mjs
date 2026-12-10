@@ -18,6 +18,7 @@ import {
   PUBLIC,
   publishPromotion,
   publishTarball,
+  retirePromoted,
   setLatest,
   validatePackageName,
   validateVersion,
@@ -672,4 +673,41 @@ test("planPromotion mints a GitHub Actions OIDC JWT when INSIDER_TOKEN is omitte
   assert.ok(String(calls[0].url).includes("audience=https%3A%2F%2Finsider-npm-registry.univer.work"));
   assert.equal(calls[0].init.headers.authorization, "Bearer req-secret");
   assert.equal(calls[1].init.headers.authorization, "Bearer eyJ.oidc.jwt");
+});
+
+test("retirePromoted authenticates via OIDC and retries transient failures", async () => {
+  const calls = [];
+  let postAttempts = 0;
+  const fetcher = async (url, init = {}) => {
+    calls.push({ url, init });
+    if (String(url).startsWith("https://token.actions.githubusercontent.com/")) {
+      return new Response(JSON.stringify({ value: "eyJ.oidc.retire" }), { status: 200 });
+    }
+    postAttempts += 1;
+    if (postAttempts === 1) {
+      return new Response(JSON.stringify({ error: "Public Registry lag" }), { status: 409 });
+    }
+    return new Response(JSON.stringify({
+      status: "completed",
+      dryRun: false,
+      packageCount: 1,
+      retiredCount: 1,
+      alreadyRetiredCount: 0,
+    }), { status: 200 });
+  };
+
+  const result = await retirePromoted({
+    packages: [{ name: "@univer-cli/api-reference", version: "1.7.0-alpha.1" }],
+    env: {
+      ACTIONS_ID_TOKEN_REQUEST_URL: "https://token.actions.githubusercontent.com/oidc?api-version=2.0",
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: "req-secret",
+    },
+    fetcher,
+    retryDelaysMs: [1, 1],
+  });
+
+  assert.equal(result.retiredCount, 1);
+  assert.equal(postAttempts, 2);
+  assert.equal(calls[1].url, `${INSIDER}-/insider/v1/retire-promoted`);
+  assert.equal(calls[1].init.headers.authorization, "Bearer eyJ.oidc.retire");
 });
