@@ -340,6 +340,37 @@ export function topologicalSortTarballs(entries) {
   return ordered;
 }
 
+export function buildBatchPublishDocument({name, version, distTag, manifest, bytes, integrity}) {
+  const unscoped = name.includes('/') ? name.split('/').pop() : name;
+  const attachmentName = `${unscoped}-${version}.tgz`;
+  const shasum = createHash('sha1').update(bytes).digest('hex');
+  return {
+    _id: name,
+    name,
+    'dist-tags': {[distTag]: version},
+    versions: {
+      [version]: {
+        ...manifest,
+        _id: `${name}@${version}`,
+        name,
+        version,
+        dist: {
+          integrity,
+          shasum,
+          tarball: `${INSIDER}${encodeURIComponent(name)}/-/${encodeURIComponent(attachmentName)}`,
+        },
+      },
+    },
+    _attachments: {
+      [attachmentName]: {
+        content_type: 'application/octet-stream',
+        data: bytes.toString('base64'),
+        length: bytes.byteLength,
+      },
+    },
+  };
+}
+
 export async function publishPrepackedTarballs({
   tarballsDir,
   channel,
@@ -351,7 +382,7 @@ export async function publishPrepackedTarballs({
   attempt,
   ref,
   commit,
-}, {exec = defaultExec} = {}) {
+}, {exec = defaultExec, fetcher = fetch} = {}) {
   const root = resolve(workingDirectory);
   require(typeof tarballsDir === 'string' && tarballsDir.trim().length > 0, 'tarballs-dir is required');
   const trimmedDir = tarballsDir.trim();
@@ -392,52 +423,54 @@ export async function publishPrepackedTarballs({
     require(manifest.version === version,
       `Version mismatch in ${file} (${manifest.name}): tarball has "${manifest.version}", expected "${version}"`);
     const integrity = 'sha512-' + createHash('sha512').update(bytes).digest('base64');
-    inspected.push({name: manifest.name, version, integrity, tarballPath, manifest});
+    inspected.push({name: manifest.name, version, integrity, tarballPath, manifest, bytes});
   }
 
   const ordered = topologicalSortTarballs(inspected);
-  const workTmp = await mkdtemp(join(tmpdir(), 'publish-npm-insider-prepacked-'));
-  const npmrcPath = join(workTmp, 'insider.npmrc');
+  const documents = ordered.map(item =>
+    buildBatchPublishDocument({
+      name: item.name,
+      version: item.version,
+      distTag,
+      manifest: item.manifest,
+      bytes: item.bytes,
+      integrity: item.integrity,
+    }),
+  );
 
-  try {
-    const registryHost = new URL(INSIDER).host;
-    await writeFile(npmrcPath, `//${registryHost}/:_authToken=${token.trim()}\n`, {mode: 0o600});
-
-    const publishEnv = {
-      ...process.env,
-      NPM_CONFIG_USERCONFIG: npmrcPath,
-    };
-
-    for (const item of ordered) {
-      exec('npm', [
-        'publish',
-        item.tarballPath,
-        '--registry', INSIDER,
-        '--tag', distTag,
-        '--access', 'public',
-        '--ignore-scripts',
-      ], {cwd: root, env: publishEnv});
-    }
-
-    const receipt = {
-      schema: 1,
-      repo,
-      runId: numericRunId,
-      attempt: numericAttempt,
-      ref,
-      commit,
-      packages: ordered.map(({name, version: v, integrity}) => ({name, version: v, integrity})),
-    };
-
-    const receiptDir = join(root, '.release', 'receipt');
-    await mkdir(receiptDir, {recursive: true});
-    const receiptPath = join(receiptDir, 'insider-receipt.json');
-    await writeFile(receiptPath, JSON.stringify(receipt, null, 2) + '\n', 'utf8');
-
-    return {receipt, receiptPath, distTag, version, channel};
-  } finally {
-    await rm(workTmp, {recursive: true, force: true});
+  // Atomic batch publish via PUT /-/pnpm/v1/publish: commits the exact pre-packed
+  // tarballs in a single OSS transaction so partial publication cannot occur and
+  // stored SHA-512 integrity matches insider-receipt.json byte-for-byte.
+  const response = await fetcher(`${INSIDER}-/pnpm/v1/publish`, {
+    method: 'PUT',
+    headers: {
+      authorization: `Bearer ${token.trim()}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({packages: documents}),
+    signal: AbortSignal.timeout(300_000),
+  });
+  if (!response.ok) {
+    const detail = (await response.text()).trim().slice(0, 600);
+    throw Error(`Atomic batch publish failed with HTTP ${response.status}${detail ? `: ${detail}` : ''}`);
   }
+
+  const receipt = {
+    schema: 1,
+    repo,
+    runId: numericRunId,
+    attempt: numericAttempt,
+    ref,
+    commit,
+    packages: ordered.map(({name, version: v, integrity}) => ({name, version: v, integrity})),
+  };
+
+  const receiptDir = join(root, '.release', 'receipt');
+  await mkdir(receiptDir, {recursive: true});
+  const receiptPath = join(receiptDir, 'insider-receipt.json');
+  await writeFile(receiptPath, JSON.stringify(receipt, null, 2) + '\n', 'utf8');
+
+  return {receipt, receiptPath, distTag, version, channel};
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
