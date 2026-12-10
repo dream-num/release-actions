@@ -291,10 +291,174 @@ export async function publishConfiguredUnits({
   return {receipt, receiptPath, distTag: lastDistTag, version: lastVersion, channel, unitPlans};
 }
 
+export function topologicalSortTarballs(entries) {
+  const byName = new Map(entries.map(e => [e.name, e]));
+  const inDegree = new Map(entries.map(e => [e.name, 0]));
+  const dependents = new Map(entries.map(e => [e.name, []]));
+
+  for (const entry of entries) {
+    const deps = new Set([
+      ...Object.keys(entry.manifest.dependencies ?? {}),
+      ...Object.keys(entry.manifest.peerDependencies ?? {}),
+      ...Object.keys(entry.manifest.optionalDependencies ?? {}),
+    ]);
+    for (const dep of deps) {
+      if (dep !== entry.name && byName.has(dep)) {
+        dependents.get(dep).push(entry.name);
+        inDegree.set(entry.name, inDegree.get(entry.name) + 1);
+      }
+    }
+  }
+
+  const ready = [...inDegree.entries()]
+    .filter(([, deg]) => deg === 0)
+    .map(([name]) => name)
+    .sort();
+  const ordered = [];
+
+  while (ready.length > 0) {
+    const name = ready.shift();
+    ordered.push(byName.get(name));
+    for (const next of dependents.get(name)) {
+      const nextDeg = inDegree.get(next) - 1;
+      inDegree.set(next, nextDeg);
+      if (nextDeg === 0) {
+        ready.push(next);
+        ready.sort();
+      }
+    }
+  }
+
+  // If a cycle exists, append remaining entries deterministically by name.
+  if (ordered.length < entries.length) {
+    const placed = new Set(ordered.map(e => e.name));
+    for (const entry of [...entries].sort((a, b) => a.name.localeCompare(b.name))) {
+      if (!placed.has(entry.name)) ordered.push(entry);
+    }
+  }
+
+  return ordered;
+}
+
+export async function publishPrepackedTarballs({
+  tarballsDir,
+  channel,
+  version,
+  workingDirectory = '.',
+  token,
+  repo,
+  runId,
+  attempt,
+  ref,
+  commit,
+}, {exec = defaultExec} = {}) {
+  const root = resolve(workingDirectory);
+  require(typeof tarballsDir === 'string' && tarballsDir.trim().length > 0, 'tarballs-dir is required');
+  const trimmedDir = tarballsDir.trim();
+  require(!trimmedDir.startsWith('/') && !trimmedDir.includes('..') && !trimmedDir.includes('\0'),
+    `tarballs-dir must be a clean relative path: ${trimmedDir}`);
+  const absTarballsDir = resolve(root, trimmedDir);
+  const relDir = relative(root, absTarballsDir);
+  require(relDir !== '' && relDir !== '..' && !relDir.startsWith(`..${sep}`),
+    `tarballs-dir escapes workspace: ${trimmedDir}`);
+
+  const {distTag} = resolveChannelAndDistTag({channel, version, ref});
+  require(typeof token === 'string' && token.trim().length > 0, 'INSIDER_TOKEN is required');
+  require(typeof repo === 'string' && repoPattern.test(repo), 'Invalid GITHUB_REPOSITORY');
+  const numericRunId = Number(runId);
+  const numericAttempt = Number(attempt);
+  require(safePositiveInt(numericRunId) && safePositiveInt(numericAttempt), 'Invalid GitHub run ID or attempt');
+  require(typeof commit === 'string' && shaPattern.test(commit), 'Invalid GITHUB_SHA');
+
+  const files = (await readdir(absTarballsDir)).filter(f => f.endsWith('.tgz')).sort();
+  require(files.length >= 1 && files.length <= 100,
+    `Expected 1 to 100 .tgz files in ${trimmedDir}, found ${files.length}`);
+
+  const seenNames = new Set();
+  const inspected = [];
+  for (const file of files) {
+    const tarballPath = join(absTarballsDir, file);
+    const bytes = await readFile(tarballPath);
+    require(bytes.length > 0, `Empty tarball: ${file}`);
+    const manifestRaw = exec('tar', ['-xOzf', tarballPath, 'package/package.json'], {cwd: root, env: process.env});
+    let manifest;
+    try { manifest = JSON.parse(manifestRaw); } catch { throw Error(`Invalid package/package.json in ${file}`); }
+    require(manifest && typeof manifest === 'object' && !Array.isArray(manifest),
+      `Invalid package/package.json in ${file}`);
+    require(manifest.private !== true, `Cannot publish private package tarball: ${file}`);
+    validatePackageName(manifest.name);
+    require(!seenNames.has(manifest.name), `Duplicate package name in tarballs: ${manifest.name}`);
+    seenNames.add(manifest.name);
+    require(manifest.version === version,
+      `Version mismatch in ${file} (${manifest.name}): tarball has "${manifest.version}", expected "${version}"`);
+    const integrity = 'sha512-' + createHash('sha512').update(bytes).digest('base64');
+    inspected.push({name: manifest.name, version, integrity, tarballPath, manifest});
+  }
+
+  const ordered = topologicalSortTarballs(inspected);
+  const workTmp = await mkdtemp(join(tmpdir(), 'publish-npm-insider-prepacked-'));
+  const npmrcPath = join(workTmp, 'insider.npmrc');
+
+  try {
+    const registryHost = new URL(INSIDER).host;
+    await writeFile(npmrcPath, `//${registryHost}/:_authToken=${token.trim()}\n`, {mode: 0o600});
+
+    const publishEnv = {
+      ...process.env,
+      NPM_CONFIG_USERCONFIG: npmrcPath,
+    };
+
+    for (const item of ordered) {
+      exec('npm', [
+        'publish',
+        item.tarballPath,
+        '--registry', INSIDER,
+        '--tag', distTag,
+        '--access', 'public',
+        '--ignore-scripts',
+      ], {cwd: root, env: publishEnv});
+    }
+
+    const receipt = {
+      schema: 1,
+      repo,
+      runId: numericRunId,
+      attempt: numericAttempt,
+      ref,
+      commit,
+      packages: ordered.map(({name, version: v, integrity}) => ({name, version: v, integrity})),
+    };
+
+    const receiptDir = join(root, '.release', 'receipt');
+    await mkdir(receiptDir, {recursive: true});
+    const receiptPath = join(receiptDir, 'insider-receipt.json');
+    await writeFile(receiptPath, JSON.stringify(receipt, null, 2) + '\n', 'utf8');
+
+    return {receipt, receiptPath, distTag, version, channel};
+  } finally {
+    await rm(workTmp, {recursive: true, force: true});
+  }
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
+    const useTarballsDir = Boolean(process.env.PUBLISH_TARBALLS_DIR && process.env.PUBLISH_TARBALLS_DIR.trim());
     const useConfig = Boolean(process.env.PUBLISH_CONFIG && process.env.PUBLISH_CONFIG.trim());
-    const result = useConfig
+    require(!(useTarballsDir && useConfig), 'tarballs-dir cannot be combined with config');
+    const result = useTarballsDir
+      ? await publishPrepackedTarballs({
+          tarballsDir: process.env.PUBLISH_TARBALLS_DIR.trim(),
+          channel: process.env.PUBLISH_CHANNEL,
+          version: process.env.PUBLISH_VERSION,
+          workingDirectory: process.env.PUBLISH_WORKING_DIRECTORY || '.',
+          token: process.env.INSIDER_TOKEN,
+          repo: process.env.GITHUB_REPOSITORY,
+          runId: process.env.GITHUB_RUN_ID,
+          attempt: process.env.GITHUB_RUN_ATTEMPT,
+          ref: process.env.GITHUB_REF,
+          commit: process.env.GITHUB_SHA,
+        })
+      : useConfig
       ? await publishConfiguredUnits({
           configPath: process.env.PUBLISH_CONFIG.trim(),
           inputsJson: process.env.PUBLISH_INPUTS,

@@ -48,19 +48,22 @@ function validateSelection(packageName, version, latest) {
 }
 
 export function assertPublishContext(env) {
+  const allowedWorkflowRefs = [
+    `${env.GITHUB_REPOSITORY}/.github/workflows/promote-public.yml@refs/heads/${env.BASE_BRANCH}`,
+    `${env.GITHUB_REPOSITORY}/.github/workflows/promote-cli-public.yml@refs/heads/${env.BASE_BRANCH}`,
+  ];
   if (
     env.GITHUB_ACTIONS !== "true" ||
     env.GITHUB_EVENT_NAME !== "workflow_dispatch" ||
     !/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/u.test(env.GITHUB_REPOSITORY ?? "") ||
     !env.BASE_BRANCH ||
     env.GITHUB_REF !== `refs/heads/${env.BASE_BRANCH}` ||
-    env.GITHUB_WORKFLOW_REF !==
-      `${env.GITHUB_REPOSITORY}/.github/workflows/promote-cli-public.yml@refs/heads/${env.BASE_BRANCH}` ||
+    !allowedWorkflowRefs.includes(env.GITHUB_WORKFLOW_REF) ||
     !env.ACTIONS_ID_TOKEN_REQUEST_URL ||
     !env.ACTIONS_ID_TOKEN_REQUEST_TOKEN
   ) {
     throw new Error(
-      "Public publication requires manual dispatch of promote-cli-public.yml on the default branch with OIDC.",
+      "Public publication requires manual dispatch of promote-public.yml or promote-cli-public.yml on the default branch with OIDC.",
     );
   }
 }
@@ -256,18 +259,21 @@ export async function preparePromotion({
 }
 
 // Explicit flags override publishConfig from the original manifest. No repacking.
-export function npmPublishArguments(tarball, tag, registry = PUBLIC) {
-  if (!["latest", "promoted", "beta", "rc"].includes(tag)) throw new Error("Unsupported promotion tag.");
-  return [
+export function npmPublishArguments(tarball, tag, registry = PUBLIC, { provenance = true } = {}) {
+  if (!["latest", "promoted", "alpha", "beta", "rc"].includes(tag)) throw new Error("Unsupported promotion tag.");
+  const args = [
     "publish",
     tarball,
     `--registry=${registry}`,
     `--tag=${tag}`,
     "--access=public",
     "--ignore-scripts",
-    "--provenance=true",
-    "--userconfig=/dev/null",
   ];
+  if (provenance !== false) {
+    args.push("--provenance=true");
+  }
+  args.push("--userconfig=/dev/null");
+  return args;
 }
 
 export function npmTagArguments(packageName, version, registry = PUBLIC) {
@@ -308,8 +314,8 @@ async function runPublicNpm(args, env) {
   }
 }
 
-export function publishTarball(tarball, env, tag) {
-  return runPublicNpm(npmPublishArguments(resolve(tarball), tag), env);
+export function publishTarball(tarball, env, tag, { provenance = true } = {}) {
+  return runPublicNpm(npmPublishArguments(resolve(tarball), tag, PUBLIC, { provenance }), env);
 }
 
 export function setLatest(packageName, version, env) {
@@ -361,6 +367,7 @@ export async function publishPromotion({
   publisher = publishTarball,
   tagger = setLatest,
   targetTag = latest ? "latest" : "promoted",
+  provenance = env.ACTION_PROVENANCE !== "false",
 }) {
   // A failed new attempt must not leave a previous successful submission receipt.
   await rm(join(directory, "submission.json"), { force: true });
@@ -397,7 +404,11 @@ export async function publishPromotion({
     assertPublicVersion(existing, record);
   } else {
     // No blind retry on publish failure: its outcome may be uncertain.
-    await publisher(path, env, record.tag);
+    if (provenance === false) {
+      await publisher(path, env, record.tag, { provenance: false });
+    } else {
+      await publisher(path, env, record.tag);
+    }
     action = "submitted";
   }
   if (latest && existing && before.latest !== version) {

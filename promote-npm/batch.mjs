@@ -4,7 +4,7 @@ import {pathToFileURL} from 'node:url';
 import {assertPublishContext, INSIDER, planPromotion, preparePromotion, publishPromotion, validatePackageName, validateVersion} from './engine.mjs';
 
 const validHash = /^sha512-[A-Za-z0-9+/]{86}==$/u;
-const tags = new Set(['latest','beta','rc','promoted']);
+const tags = new Set(['latest','alpha','beta','rc','promoted']);
 export function parseBatch(raw) {
   if (typeof raw !== 'string' || Buffer.byteLength(raw)>128*1024) throw Error('Batch manifest missing or too large');
   const m=JSON.parse(raw);

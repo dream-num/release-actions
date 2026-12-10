@@ -270,7 +270,7 @@ export async function resolveRun({repository, runId, producer, token, workflow, 
   const packages = new Map();
   for (const entry of p.packages) {
     require(keysAre(entry,['name','tag']) && !packages.has(entry.name) &&
-      ['latest','beta','rc','promoted'].includes(entry.tag), 'Invalid producer package policy');
+      ['latest','alpha','beta','rc','promoted'].includes(entry.tag), 'Invalid producer package policy');
     validatePackageName(entry.name);
     packages.set(entry.name,entry.tag);
   }

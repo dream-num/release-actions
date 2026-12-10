@@ -613,8 +613,27 @@ test("a failed new submission clears a previous receipt without deleting the pre
   assert.equal(JSON.parse(await readFile(join(f.directory, "promotion.json"), "utf8")).version, version);
 });
 
-test("public publication explicitly requests provenance", () => {
-  const args = npmPublishArguments("original.tgz", "latest");
-  assert.ok(args.includes("--provenance=true"));
-  assert.ok(!args.includes("--provenance=false"));
+test("public publication explicitly requests provenance by default and omits it when disabled for private repos", () => {
+  const pubArgs = npmPublishArguments("original.tgz", "latest");
+  assert.ok(pubArgs.includes("--provenance=true"));
+  assert.ok(!pubArgs.includes("--provenance=false"));
+
+  const alphaArgs = npmPublishArguments("original.tgz", "alpha", undefined, { provenance: false });
+  assert.ok(alphaArgs.includes("--tag=alpha"));
+  assert.ok(!alphaArgs.some((a) => a.startsWith("--provenance")));
+});
+
+test("assertPublishContext accepts promote-public.yml and promote-cli-public.yml on default branch", () => {
+  for (const wf of ["promote-public.yml", "promote-cli-public.yml"]) {
+    assertPublishContext({
+      GITHUB_ACTIONS: "true",
+      GITHUB_EVENT_NAME: "workflow_dispatch",
+      GITHUB_REPOSITORY: "dream-num/univer-cli-sdk",
+      BASE_BRANCH: "main",
+      GITHUB_REF: "refs/heads/main",
+      GITHUB_WORKFLOW_REF: `dream-num/univer-cli-sdk/.github/workflows/${wf}@refs/heads/main`,
+      ACTIONS_ID_TOKEN_REQUEST_URL: "https://token.actions.githubusercontent.com",
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: "oidc-token",
+    });
+  }
 });

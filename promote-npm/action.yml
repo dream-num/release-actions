@@ -14,6 +14,9 @@ inputs:
   mode:
     description: validate or submit (validate is the default)
     default: validate
+  provenance:
+    description: Request npm --provenance=true (true for public repos on GitHub-hosted runners; false for private repos using OIDC without Sigstore provenance)
+    default: 'true'
 outputs:
   report:
     description: Exact batch result from this request; validation is not a submission.
@@ -29,6 +32,7 @@ runs:
         ACTION_LATEST: ${{ inputs.latest }}
         ACTION_BATCH: ${{ inputs.batch }}
         ACTION_MODE: ${{ inputs.mode }}
+        ACTION_PROVENANCE: ${{ inputs.provenance }}
       run: |
         set -euo pipefail
         if [[ -n "$ACTION_BATCH" ]]; then

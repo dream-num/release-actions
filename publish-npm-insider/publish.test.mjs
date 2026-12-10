@@ -4,7 +4,7 @@ import {mkdtemp, mkdir, readFile, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
-import {parsePackageDirs, publishConfiguredUnits, publishInsiderBatch, resolveChannelAndDistTag} from './publish.mjs';
+import {parsePackageDirs, publishConfiguredUnits, publishInsiderBatch, publishPrepackedTarballs, resolveChannelAndDistTag} from './publish.mjs';
 import {loadReleaseUnits} from './units.mjs';
 
 const COMMIT = 'a'.repeat(40);
@@ -337,6 +337,100 @@ test('loadReleaseUnits discovers packages from pnpm-workspace.yaml including cus
     assert.deepEqual(units, [
       {id: 'core_sdk', name: 'core-sdk', tagPrefix: 'core-sdk-v', packages: ['libs/core', 'apps/cli']},
     ]);
+  } finally {
+    await rm(dir, {recursive: true, force: true});
+  }
+});
+
+test('publishPrepackedTarballs topologically sorts, hashes exact tarballs, publishes, and writes Schema 1 receipt', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'publish-prepacked-'));
+  try {
+    const tarballsDir = join(dir, '.release/tarballs');
+    await mkdir(tarballsDir, {recursive: true});
+    const appTgz = join(tarballsDir, '01-app.tgz');
+    const coreTgz = join(tarballsDir, '02-core.tgz');
+    const appBytes = Buffer.from('fake-app-tgz-bytes');
+    const coreBytes = Buffer.from('fake-core-tgz-bytes');
+    await writeFile(appTgz, appBytes);
+    await writeFile(coreTgz, coreBytes);
+
+    const manifests = new Map([
+      [appTgz, JSON.stringify({name: '@demo/app', version: '1.7.0-alpha.1', dependencies: {'@demo/core': '1.7.0-alpha.1'}})],
+      [coreTgz, JSON.stringify({name: '@demo/core', version: '1.7.0-alpha.1'})],
+    ]);
+    const published = [];
+
+    const result = await publishPrepackedTarballs({
+      tarballsDir: '.release/tarballs',
+      channel: 'candidate',
+      version: '1.7.0-alpha.1',
+      workingDirectory: dir,
+      token: 'secret-token',
+      repo: 'dream-num/univer-cli-sdk',
+      runId: '42',
+      attempt: '1',
+      ref: 'refs/heads/main',
+      commit: COMMIT,
+    }, {
+      exec(cmd, args) {
+        if (cmd === 'tar') {
+          return manifests.get(args[1]);
+        }
+        if (cmd === 'npm') {
+          published.push(args[1]);
+          assert.ok(args.includes('--tag') && args[args.indexOf('--tag') + 1] === 'alpha');
+          return '';
+        }
+        throw Error(`Unexpected command: ${cmd}`);
+      },
+    });
+
+    assert.equal(result.distTag, 'alpha');
+    assert.deepEqual(published, [coreTgz, appTgz]);
+    assert.equal(result.receipt.schema, 1);
+    assert.equal(result.receipt.packages.length, 2);
+    assert.equal(result.receipt.packages[0].name, '@demo/core');
+    assert.equal(result.receipt.packages[0].integrity, 'sha512-' + createHash('sha512').update(coreBytes).digest('base64'));
+    assert.equal(result.receipt.packages[1].name, '@demo/app');
+    assert.equal(result.receipt.packages[1].integrity, 'sha512-' + createHash('sha512').update(appBytes).digest('base64'));
+    const written = JSON.parse(await readFile(result.receiptPath, 'utf8'));
+    assert.deepEqual(written, result.receipt);
+  } finally {
+    await rm(dir, {recursive: true, force: true});
+  }
+});
+
+test('publishPrepackedTarballs fails closed on tarball version mismatch without publishing', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'publish-prepacked-mismatch-'));
+  try {
+    const tarballsDir = join(dir, '.release/tarballs');
+    await mkdir(tarballsDir, {recursive: true});
+    const tgz = join(tarballsDir, 'pkg.tgz');
+    await writeFile(tgz, Buffer.from('fake-tgz'));
+    let npmCalled = false;
+
+    await assert.rejects(
+      () => publishPrepackedTarballs({
+        tarballsDir: '.release/tarballs',
+        channel: 'candidate',
+        version: '1.7.0-alpha.1',
+        workingDirectory: dir,
+        token: 'secret-token',
+        repo: 'dream-num/univer-cli-sdk',
+        runId: '42',
+        attempt: '1',
+        ref: 'refs/heads/main',
+        commit: COMMIT,
+      }, {
+        exec(cmd) {
+          if (cmd === 'tar') return JSON.stringify({name: '@demo/core', version: '1.7.0-alpha.0'});
+          npmCalled = true;
+          return '';
+        },
+      }),
+      /Version mismatch in pkg\.tgz/,
+    );
+    assert.equal(npmCalled, false);
   } finally {
     await rm(dir, {recursive: true, force: true});
   }
