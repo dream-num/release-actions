@@ -13,6 +13,7 @@ import {
   INSIDER,
   npmPublishArguments,
   npmTagArguments,
+  planPromotion,
   preparePromotion,
   PUBLIC,
   publishPromotion,
@@ -623,8 +624,8 @@ test("public publication explicitly requests provenance by default and omits it 
   assert.ok(!alphaArgs.some((a) => a.startsWith("--provenance")));
 });
 
-test("assertPublishContext accepts promote-public.yml and promote-cli-public.yml on default branch", () => {
-  for (const wf of ["promote-public.yml", "promote-cli-public.yml"]) {
+test("assertPublishContext accepts promote-public.yml, promote-cli-public.yml, and promote-office-sdk-public.yml on default branch", () => {
+  for (const wf of ["promote-public.yml", "promote-cli-public.yml", "promote-office-sdk-public.yml"]) {
     assertPublishContext({
       GITHUB_ACTIONS: "true",
       GITHUB_EVENT_NAME: "workflow_dispatch",
@@ -636,4 +637,39 @@ test("assertPublishContext accepts promote-public.yml and promote-cli-public.yml
       ACTIONS_ID_TOKEN_REQUEST_TOKEN: "oidc-token",
     });
   }
+});
+
+test("planPromotion mints a GitHub Actions OIDC JWT when INSIDER_TOKEN is omitted", async () => {
+  const calls = [];
+  const fetcher = async (url, init) => {
+    calls.push({ url, init });
+    if (String(url).startsWith("https://token.actions.githubusercontent.com/oidc")) {
+      return new Response(JSON.stringify({ value: "eyJ.oidc.jwt" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return new Response(JSON.stringify({
+      status: "completed",
+      dryRun: true,
+      publicRegistryWriteVerified: false,
+      packageCount: 1,
+      packages: [{ name: "@univer-cli/api-reference", version: "1.7.0-alpha.1", publicVersion: "publish" }],
+    }), { status: 200, headers: { "content-type": "application/json" } });
+  };
+
+  const plan = await planPromotion({
+    packages: [{ name: "@univer-cli/api-reference", version: "1.7.0-alpha.1" }],
+    env: {
+      ACTIONS_ID_TOKEN_REQUEST_URL: "https://token.actions.githubusercontent.com/oidc?api-version=2.0",
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: "req-secret",
+    },
+    fetcher,
+  });
+
+  assert.equal(plan.status, "completed");
+  assert.equal(calls.length, 2);
+  assert.ok(String(calls[0].url).includes("audience=https%3A%2F%2Finsider-npm-registry.univer.work"));
+  assert.equal(calls[0].init.headers.authorization, "Bearer req-secret");
+  assert.equal(calls[1].init.headers.authorization, "Bearer eyJ.oidc.jwt");
 });

@@ -51,6 +51,7 @@ export function assertPublishContext(env) {
   const allowedWorkflowRefs = [
     `${env.GITHUB_REPOSITORY}/.github/workflows/promote-public.yml@refs/heads/${env.BASE_BRANCH}`,
     `${env.GITHUB_REPOSITORY}/.github/workflows/promote-cli-public.yml@refs/heads/${env.BASE_BRANCH}`,
+    `${env.GITHUB_REPOSITORY}/.github/workflows/promote-office-sdk-public.yml@refs/heads/${env.BASE_BRANCH}`,
   ];
   if (
     env.GITHUB_ACTIONS !== "true" ||
@@ -166,15 +167,43 @@ async function readTarball(path, packageName, version) {
   return manifest;
 }
 
+async function resolveInsiderToken(env, fetcher) {
+  if (env.INSIDER_TOKEN) return env.INSIDER_TOKEN;
+  if (env.ACTIONS_ID_TOKEN_REQUEST_URL && env.ACTIONS_ID_TOKEN_REQUEST_TOKEN) {
+    const oidcUrl = new URL(env.ACTIONS_ID_TOKEN_REQUEST_URL);
+    oidcUrl.searchParams.set("audience", new URL(INSIDER).origin);
+    const body = await responseJson(
+      await response(
+        oidcUrl.href,
+        {
+          method: "GET",
+          headers: {
+            authorization: `Bearer ${env.ACTIONS_ID_TOKEN_REQUEST_TOKEN}`,
+            accept: "application/json; api-version=2.0",
+          },
+        },
+        fetcher,
+        "GitHub Actions OIDC token",
+      ),
+      "GitHub Actions OIDC token",
+    );
+    if (typeof body?.value !== "string" || body.value.length === 0) {
+      throw new Error("GitHub Actions OIDC token response did not contain a token value.");
+    }
+    return body.value;
+  }
+  throw new Error("INSIDER_TOKEN or GitHub Actions OIDC (id-token: write) is required for Promotion dry-run.");
+}
+
 export async function planPromotion({ packages, env = process.env, fetcher = fetch }) {
-  if (!env.INSIDER_TOKEN) throw new Error("INSIDER_TOKEN is required for Promotion dry-run.");
+  const token = await resolveInsiderToken(env, fetcher);
   return responseJson(
     await response(
       `${INSIDER}-/insider/v1/promotions?wait=true&dryRun=true`,
       {
         method: "POST",
         headers: {
-          authorization: `Bearer ${env.INSIDER_TOKEN}`,
+          authorization: `Bearer ${token}`,
           "content-type": "application/json",
         },
         body: JSON.stringify({ packages }),
@@ -231,7 +260,6 @@ export async function preparePromotion({
   targetTag = latest ? "latest" : "promoted",
 }) {
   validateSelection(packageName, version, latest);
-  if (!env.INSIDER_TOKEN) throw new Error("INSIDER_TOKEN is required for Promotion dry-run.");
   await mkdir(directory, { recursive: true });
   // Remove stale output first: a failed preparation must never leave a publishable record.
   await rm(join(directory, RECORD), { force: true });
