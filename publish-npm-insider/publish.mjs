@@ -473,18 +473,50 @@ export async function publishPrepackedTarballs({
   return {receipt, receiptPath, distTag, version, channel};
 }
 
+export async function resolvePublishToken(env = process.env, fetcher = fetch) {
+  if (env.INSIDER_TOKEN && env.INSIDER_TOKEN.trim().length > 0) {
+    if (env.GITHUB_ACTIONS === 'true') {
+      console.warn(
+        '::warning::INSIDER_TOKEN is deprecated in GitHub Actions; remove INSIDER_TOKEN and grant id-token: write to publish to insider-npm-registry via GitHub Actions OIDC.',
+      );
+    }
+    return env.INSIDER_TOKEN.trim();
+  }
+  if (env.ACTIONS_ID_TOKEN_REQUEST_URL && env.ACTIONS_ID_TOKEN_REQUEST_TOKEN) {
+    const oidcUrl = new URL(env.ACTIONS_ID_TOKEN_REQUEST_URL);
+    oidcUrl.searchParams.set('audience', new URL(INSIDER).origin);
+    const res = await fetcher(oidcUrl.href, {
+      method: 'GET',
+      headers: {
+        authorization: `Bearer ${env.ACTIONS_ID_TOKEN_REQUEST_TOKEN}`,
+        accept: 'application/json; api-version=2.0',
+      },
+    });
+    if (!res.ok) {
+      throw Error(`GitHub Actions OIDC token request failed with HTTP ${res.status}`);
+    }
+    const body = await res.json();
+    if (typeof body?.value !== 'string' || body.value.length === 0) {
+      throw Error('GitHub Actions OIDC token response did not contain a token value');
+    }
+    return body.value;
+  }
+  throw Error('INSIDER_TOKEN or GitHub Actions OIDC (id-token: write) is required');
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     const useTarballsDir = Boolean(process.env.PUBLISH_TARBALLS_DIR && process.env.PUBLISH_TARBALLS_DIR.trim());
     const useConfig = Boolean(process.env.PUBLISH_CONFIG && process.env.PUBLISH_CONFIG.trim());
     require(!(useTarballsDir && useConfig), 'tarballs-dir cannot be combined with config');
+    const resolvedToken = await resolvePublishToken(process.env);
     const result = useTarballsDir
       ? await publishPrepackedTarballs({
           tarballsDir: process.env.PUBLISH_TARBALLS_DIR.trim(),
           channel: process.env.PUBLISH_CHANNEL,
           version: process.env.PUBLISH_VERSION,
           workingDirectory: process.env.PUBLISH_WORKING_DIRECTORY || '.',
-          token: process.env.INSIDER_TOKEN,
+          token: resolvedToken,
           repo: process.env.GITHUB_REPOSITORY,
           runId: process.env.GITHUB_RUN_ID,
           attempt: process.env.GITHUB_RUN_ATTEMPT,
@@ -497,7 +529,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
           inputsJson: process.env.PUBLISH_INPUTS,
           channel: process.env.PUBLISH_CHANNEL || undefined,
           workingDirectory: process.env.PUBLISH_WORKING_DIRECTORY || '.',
-          token: process.env.INSIDER_TOKEN,
+          token: resolvedToken,
           repo: process.env.GITHUB_REPOSITORY,
           runId: process.env.GITHUB_RUN_ID,
           attempt: process.env.GITHUB_RUN_ATTEMPT,
@@ -509,7 +541,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
           channel: process.env.PUBLISH_CHANNEL,
           version: process.env.PUBLISH_VERSION,
           workingDirectory: process.env.PUBLISH_WORKING_DIRECTORY || '.',
-          token: process.env.INSIDER_TOKEN,
+          token: resolvedToken,
           repo: process.env.GITHUB_REPOSITORY,
           runId: process.env.GITHUB_RUN_ID,
           attempt: process.env.GITHUB_RUN_ATTEMPT,
