@@ -1,0 +1,79 @@
+name: Notify Release
+description: Send standardized release and public promotion notifications to configured channels (WeCom, etc.)
+
+inputs:
+  event:
+    description: "Release lifecycle event: prepare-release | insider-publish | public-promote"
+    required: true
+  status:
+    description: "Outcome status: success | failure | cancelled"
+    required: true
+  product:
+    description: "Product or repository label (e.g. univer-rs, univer-collaboration-sdk, univer-cli-sdk)"
+    required: true
+  version:
+    description: "Release SemVer (e.g. 1.7.0-alpha.1)"
+    required: false
+    default: ""
+  channel:
+    description: "Release channel / dist-tag (e.g. alpha, beta, rc, latest, insiders)"
+    required: false
+    default: ""
+  package-count:
+    description: "Optional explicit package count"
+    required: false
+    default: ""
+  batch-result-path:
+    description: "Optional path to promote-npm batch-result.json to automatically summarize package counts"
+    required: false
+    default: ""
+  summary:
+    description: "Optional one-line note appended to the notification"
+    required: false
+    default: ""
+  report-base-url:
+    description: "Base URL for release report deep-links (defaults to https://insider-npm-registry.univer.work)"
+    required: false
+    default: "https://insider-npm-registry.univer.work"
+  run-url:
+    description: "Workflow run URL (defaults to current GitHub Actions run)"
+    required: false
+    default: ""
+  actor:
+    description: "Triggering actor (defaults to github.actor)"
+    required: false
+    default: ""
+  wecom-public-webhook-key:
+    description: "WeCom group bot webhook key for public npm promotions"
+    required: false
+    default: ""
+  wecom-insider-webhook-key:
+    description: "WeCom group bot webhook key for insider/private npm publishes"
+    required: false
+    default: ""
+  wecom-webhook-key:
+    description: "Fallback WeCom group bot webhook key when event-specific key is not set"
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Dispatch release notification
+      shell: bash
+      env:
+        NOTIFY_EVENT: ${{ inputs.event }}
+        NOTIFY_STATUS: ${{ inputs.status }}
+        NOTIFY_PRODUCT: ${{ inputs.product }}
+        NOTIFY_VERSION: ${{ inputs.version }}
+        NOTIFY_CHANNEL: ${{ inputs.channel }}
+        NOTIFY_PACKAGE_COUNT: ${{ inputs.package-count }}
+        NOTIFY_BATCH_RESULT_PATH: ${{ inputs.batch-result-path }}
+        NOTIFY_SUMMARY: ${{ inputs.summary }}
+        NOTIFY_REPORT_BASE_URL: ${{ inputs.report-base-url }}
+        NOTIFY_RUN_URL: ${{ inputs.run-url || format('{0}/{1}/actions/runs/{2}', github.server_url, github.repository, github.run_id) }}
+        NOTIFY_ACTOR: ${{ inputs.actor || github.actor }}
+        WECOM_PUBLIC_WEBHOOK_KEY: ${{ inputs.wecom-public-webhook-key }}
+        WECOM_INSIDER_WEBHOOK_KEY: ${{ inputs.wecom-insider-webhook-key }}
+        WECOM_WEBHOOK_KEY: ${{ inputs.wecom-webhook-key }}
+      run: node "${{ github.action_path }}/notify.mjs"

@@ -1,0 +1,71 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { compareSemVer, parseSemVer, planSyncRoute } from './plan.mjs';
+
+test('compareSemVer orders stable above prerelease and compares prerelease identifiers numerically', () => {
+  assert.ok(compareSemVer(parseSemVer('1.7.0'), parseSemVer('1.7.0-rc.1')) > 0);
+  assert.ok(compareSemVer(parseSemVer('1.7.0-alpha.10'), parseSemVer('1.7.0-alpha.2')) > 0);
+  assert.ok(compareSemVer(parseSemVer('1.6.4'), parseSemVer('1.6.3')) > 0);
+  assert.equal(compareSemVer(parseSemVer('^1.7.0-alpha.1'), parseSemVer('v1.7.0-alpha.1')), 0);
+});
+
+test('planSyncRoute routes prerelease to next and rejects prerelease targeting main', () => {
+  assert.deepEqual(
+    planSyncRoute({
+      version: '1.7.0-alpha.2',
+      mainVersion: '1.6.2',
+      nextVersion: '1.7.0-alpha.1',
+      nextBranchExists: true,
+    }),
+    { action: 'sync', baseBranch: 'next', targetBranch: 'next', reason: 'prerelease-to-next' },
+  );
+
+  assert.throws(
+    () =>
+      planSyncRoute({
+        version: '1.7.0-alpha.2',
+        mainVersion: '1.6.2',
+        nextVersion: '1.7.0-alpha.1',
+        nextBranchExists: true,
+        explicitTargetBranch: 'main',
+      }),
+    /cannot target "main"/,
+  );
+});
+
+test('planSyncRoute keeps stable patch on main without touching next', () => {
+  assert.deepEqual(
+    planSyncRoute({
+      version: '1.6.3',
+      mainVersion: '1.6.2',
+      nextVersion: '1.7.0-alpha.1',
+      nextBranchExists: true,
+    }),
+    { action: 'sync', baseBranch: 'main', targetBranch: 'main', reason: 'stable-patch-on-main' },
+  );
+});
+
+test('planSyncRoute graduates next -> main when next minor becomes stable', () => {
+  assert.deepEqual(
+    planSyncRoute({
+      version: '1.7.0',
+      mainVersion: '1.6.3',
+      nextVersion: '1.7.0-rc.1',
+      nextBranchExists: true,
+    }),
+    { action: 'sync', baseBranch: 'next', targetBranch: 'main', reason: 'graduate-next-to-main' },
+  );
+});
+
+test('planSyncRoute skips older hotfixes below main', () => {
+  assert.deepEqual(
+    planSyncRoute({
+      version: '1.5.9',
+      mainVersion: '1.6.3',
+      nextVersion: '1.7.0-alpha.1',
+      nextBranchExists: true,
+    }),
+    { action: 'skip', reason: 'older-than-main-hotfix' },
+  );
+});

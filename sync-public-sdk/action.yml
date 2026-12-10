@@ -1,0 +1,75 @@
+name: Sync Public SDK Release
+description: SemVer-aware downstream sync after public npm promotion (auto-routes main/next/graduation, strips Insider .npmrc, refreshes public lockfiles, opens PR with auto-merge)
+
+inputs:
+  version:
+    description: "Promoted public SDK SemVer (e.g. 1.7.0-alpha.1 or 1.7.0)"
+    required: true
+  target-branch:
+    description: "Optional explicit target branch override (leave empty for automatic SemVer routing between main and next)"
+    required: false
+    default: ""
+  main-branch:
+    description: "Stable branch name (default: main)"
+    required: false
+    default: "main"
+  next-branch:
+    description: "Prerelease branch name (default: next)"
+    required: false
+    default: "next"
+  lockfile-layout:
+    description: "Lockfile layout: workspace (single root pnpm-lock.yaml) | per-subdir (independent examples/*/pnpm-lock.yaml)"
+    required: false
+    default: "workspace"
+  subdirs-root:
+    description: "Parent directory for per-subdir lockfile layout (default: examples)"
+    required: false
+    default: "examples"
+  version-manifest:
+    description: "Manifest path used to detect current SDK version on main/next (e.g. examples/quick-start/package.json)"
+    required: false
+    default: "package.json"
+  version-package:
+    description: "Anchor SDK package name used to detect current version on main/next (e.g. @univerjs-pro/collaboration-service)"
+    required: false
+    default: ""
+  bump-univer-deps:
+    description: "Whether to update @univerjs/*, @univerjs-pro/*, and @univer-cli/* dependencies to version"
+    required: false
+    default: "false"
+  token:
+    description: "GitHub token with contents:write and pull-requests:write (use secrets.GH_TOKEN so PRs trigger CI)"
+    required: true
+
+outputs:
+  action:
+    description: "Result action: pr | noop | skip"
+    value: ${{ steps.sync.outputs.action }}
+  reason:
+    description: "Routing decision reason"
+    value: ${{ steps.sync.outputs.reason }}
+  pr_url:
+    description: "Created or updated PR URL"
+    value: ${{ steps.sync.outputs.pr_url }}
+  target_branch:
+    description: "Resolved target branch"
+    value: ${{ steps.sync.outputs.target_branch }}
+
+runs:
+  using: composite
+  steps:
+    - id: sync
+      name: Run public SDK sync
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        SYNC_VERSION: ${{ inputs.version }}
+        SYNC_TARGET_BRANCH: ${{ inputs.target-branch }}
+        SYNC_MAIN_BRANCH: ${{ inputs.main-branch }}
+        SYNC_NEXT_BRANCH: ${{ inputs.next-branch }}
+        SYNC_LOCKFILE_LAYOUT: ${{ inputs.lockfile-layout }}
+        SYNC_SUBDIRS_ROOT: ${{ inputs.subdirs-root }}
+        SYNC_VERSION_MANIFEST: ${{ inputs.version-manifest }}
+        SYNC_VERSION_PACKAGE: ${{ inputs.version-package }}
+        SYNC_BUMP_UNIVER_DEPS: ${{ inputs.bump-univer-deps }}
+      run: node "${{ github.action_path }}/sync.mjs"
