@@ -521,6 +521,24 @@ async function main() {
         : match[2];
   }
   const result = await (publish ? publishPromotion(options) : preparePromotion(options));
+  let retirement;
+  if (publish) {
+    try {
+      const retired = await retirePromoted({
+        packages: [{ name: result.package, version: result.version }],
+      });
+      retirement = {
+        status: "completed",
+        retiredCount: retired?.retiredCount ?? 0,
+        alreadyRetiredCount: retired?.alreadyRetiredCount ?? 0,
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.warn(`::warning::Public npm promotion succeeded, but Insider retirement failed: ${message}`);
+      retirement = { status: "failed", error: message };
+    }
+  }
+  const insiderSourceRetained = !publish || retirement?.status !== "completed";
   const report = {
     package: result.package,
     version: result.version,
@@ -531,13 +549,14 @@ async function main() {
     latestVerified: result.latestVerified ?? false,
     mode: publish ? result.action : "validation-only",
     publicRegistryWriteVerified: result.publicRegistryWriteVerified === true,
-    insiderSourceRetained: true,
+    insiderSourceRetained,
+    ...(retirement ? { retirement } : {}),
   };
   await writeFile(join(options.directory, "result.json"), `${JSON.stringify(report, null, 2)}\n`);
   if (process.env.GITHUB_STEP_SUMMARY) {
     await appendFile(
       process.env.GITHUB_STEP_SUMMARY,
-      `## Insider package public promotion\n\n\`\`\`json\n${JSON.stringify(report, null, 2)}\n\`\`\`\n\nSubmission is not public availability. Public availability is outside promotion; do not retry publication to resolve pending review. Insider source is retained.\n`,
+      `## Insider package public promotion\n\n\`\`\`json\n${JSON.stringify(report, null, 2)}\n\`\`\`\n\nSubmission is not public availability. Public availability is outside promotion; do not retry publication to resolve pending review. ${insiderSourceRetained ? "Insider source is retained." : "Insider source has been retired to the read-only promoted archive."}\n`,
     );
   }
   console.log(JSON.stringify(report, null, 2));
