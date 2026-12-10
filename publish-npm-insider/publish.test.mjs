@@ -342,7 +342,7 @@ test('loadReleaseUnits discovers packages from pnpm-workspace.yaml including cus
   }
 });
 
-test('publishPrepackedTarballs topologically sorts, hashes exact tarballs, publishes, and writes Schema 1 receipt', async () => {
+test('publishPrepackedTarballs topologically sorts, hashes exact tarballs, atomically batch-publishes, and writes Schema 1 receipt', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'publish-prepacked-'));
   try {
     const tarballsDir = join(dir, '.release/tarballs');
@@ -358,7 +358,7 @@ test('publishPrepackedTarballs topologically sorts, hashes exact tarballs, publi
       [appTgz, JSON.stringify({name: '@demo/app', version: '1.7.0-alpha.1', dependencies: {'@demo/core': '1.7.0-alpha.1'}})],
       [coreTgz, JSON.stringify({name: '@demo/core', version: '1.7.0-alpha.1'})],
     ]);
-    const published = [];
+    let batchRequest = null;
 
     const result = await publishPrepackedTarballs({
       tarballsDir: '.release/tarballs',
@@ -376,17 +376,24 @@ test('publishPrepackedTarballs topologically sorts, hashes exact tarballs, publi
         if (cmd === 'tar') {
           return manifests.get(args[1]);
         }
-        if (cmd === 'npm') {
-          published.push(args[1]);
-          assert.ok(args.includes('--tag') && args[args.indexOf('--tag') + 1] === 'alpha');
-          return '';
-        }
         throw Error(`Unexpected command: ${cmd}`);
+      },
+      async fetcher(url, options) {
+        batchRequest = {url, method: options.method, headers: options.headers, body: JSON.parse(options.body)};
+        return new Response(JSON.stringify({ok: true, success: true}), {status: 201});
       },
     });
 
     assert.equal(result.distTag, 'alpha');
-    assert.deepEqual(published, [coreTgz, appTgz]);
+    assert.equal(batchRequest.url, 'https://insider-npm-registry.univer.work/-/pnpm/v1/publish');
+    assert.equal(batchRequest.method, 'PUT');
+    assert.equal(batchRequest.headers.authorization, 'Bearer secret-token');
+    assert.deepEqual(batchRequest.body.packages.map(p => p.name), ['@demo/core', '@demo/app']);
+    assert.equal(batchRequest.body.packages[0]['dist-tags'].alpha, '1.7.0-alpha.1');
+    assert.equal(
+      batchRequest.body.packages[0]._attachments['core-1.7.0-alpha.1.tgz'].data,
+      coreBytes.toString('base64'),
+    );
     assert.equal(result.receipt.schema, 1);
     assert.equal(result.receipt.packages.length, 2);
     assert.equal(result.receipt.packages[0].name, '@demo/core');
@@ -407,7 +414,7 @@ test('publishPrepackedTarballs fails closed on tarball version mismatch without 
     await mkdir(tarballsDir, {recursive: true});
     const tgz = join(tarballsDir, 'pkg.tgz');
     await writeFile(tgz, Buffer.from('fake-tgz'));
-    let npmCalled = false;
+    let fetchCalled = false;
 
     await assert.rejects(
       () => publishPrepackedTarballs({
@@ -424,13 +431,16 @@ test('publishPrepackedTarballs fails closed on tarball version mismatch without 
       }, {
         exec(cmd) {
           if (cmd === 'tar') return JSON.stringify({name: '@demo/core', version: '1.7.0-alpha.0'});
-          npmCalled = true;
-          return '';
+          throw Error(`Unexpected command: ${cmd}`);
+        },
+        async fetcher() {
+          fetchCalled = true;
+          return new Response('', {status: 201});
         },
       }),
       /Version mismatch in pkg\.tgz/,
     );
-    assert.equal(npmCalled, false);
+    assert.equal(fetchCalled, false);
   } finally {
     await rm(dir, {recursive: true, force: true});
   }
