@@ -20,8 +20,9 @@ inputs:
     description: Trusted caller JSON defining repository, workflow, ref, publish job and allowed packages
     required: true
   token:
-    description: Optional source repository read token (Actions, and Contents for tag or version lookup)
+    description: Optional source repository read token (defaults to github.token for same-repo private/public lookups)
     required: false
+    default: ${{ github.token }}
 outputs:
   batch:
     description: Exact batch derived from the producer receipt
