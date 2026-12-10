@@ -10,6 +10,9 @@ inputs:
   packages:
     description: Legacy direct mode — comma or newline separated package directories to publish
     required: false
+  tarballs-dir:
+    description: Pre-packed tarballs mode — relative directory containing pre-gated .tgz files to publish without repacking
+    required: false
   channel:
     description: Release channel (candidate, insiders, or dev); optional when provided inside inputs JSON
     required: false
@@ -43,6 +46,7 @@ runs:
         PUBLISH_CONFIG: ${{ inputs.config }}
         PUBLISH_INPUTS: ${{ inputs.inputs }}
         PUBLISH_PACKAGES: ${{ inputs.packages }}
+        PUBLISH_TARBALLS_DIR: ${{ inputs.tarballs-dir }}
         PUBLISH_CHANNEL: ${{ inputs.channel }}
         PUBLISH_VERSION: ${{ inputs.version }}
         PUBLISH_WORKING_DIRECTORY: ${{ inputs.working-directory }}
