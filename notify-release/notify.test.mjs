@@ -50,3 +50,40 @@ test('dispatchNotification routes public-promote vs insider-publish to distinct 
   assert.ok(called[0].includes('key=pub-k'));
   assert.ok(called[1].includes('key=ins-k'));
 });
+
+test('dispatchNotification sends central OIDC release event when no webhook key is provided', async () => {
+  const calls = [];
+  const fetcher = async (url, init = {}) => {
+    calls.push({ url: String(url), init });
+    if (String(url).startsWith('https://token.actions.githubusercontent.com/')) {
+      return new Response(JSON.stringify({ value: 'eyJ.oidc.notify' }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ status: 'delivered', delivered: true, channel: 'insider' }), { status: 200 });
+  };
+
+  const result = await dispatchNotification(
+    {
+      NOTIFY_EVENT: 'insider-publish',
+      NOTIFY_STATUS: 'success',
+      NOTIFY_PRODUCT: 'univer-pro',
+      NOTIFY_VERSION: '0.18.0-insiders.20261211-abc1234',
+      NOTIFY_CHANNEL: 'insiders',
+      ACTIONS_ID_TOKEN_REQUEST_URL: 'https://token.actions.githubusercontent.com/oidc?api-version=2.0',
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'req-token',
+    },
+    fetcher,
+  );
+
+  assert.equal(result.mode, 'central-oidc');
+  assert.equal(result.sent, true);
+  assert.equal(calls.length, 2);
+  assert.equal(
+    calls[0].url,
+    'https://token.actions.githubusercontent.com/oidc?api-version=2.0&audience=https%3A%2F%2Finsider-npm-registry.univer.work',
+  );
+  assert.equal(calls[1].url, 'https://insider-npm-registry.univer.work/-/insider/v1/release-events');
+  assert.equal(calls[1].init.headers.authorization, 'Bearer eyJ.oidc.notify');
+  const sentBody = JSON.parse(calls[1].init.body);
+  assert.equal(sentBody.product, 'univer-pro');
+  assert.equal(sentBody.event, 'insider-publish');
+});
