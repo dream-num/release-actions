@@ -58,6 +58,63 @@ export function resolveChannelAndDistTag({channel, version, ref}) {
 
 const DEFAULT_UPLOAD_TIMEOUT_MS = 120_000;
 const DEFAULT_UPLOAD_ATTEMPTS = 2;
+const PUBLIC_NPM_REGISTRY = 'https://registry.npmjs.org/';
+const EXACT_SEMVER_RE = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/u;
+
+export async function verifyPublicDependenciesForCandidate(entries, fetcher = fetch) {
+  const batchNames = new Set(entries.map((e) => e.name));
+  const cache = new Map();
+  const failures = [];
+
+  async function fetchPublicPackument(pkgName) {
+    if (cache.has(pkgName)) return cache.get(pkgName);
+    const res = await fetcher(`${PUBLIC_NPM_REGISTRY}${encodeURIComponent(pkgName)}`, {
+      method: 'GET',
+      headers: { accept: 'application/vnd.npm.install-v1+json, application/json' },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (res.status === 404) {
+      cache.set(pkgName, null);
+      return null;
+    }
+    if (!res.ok) {
+      throw Error(`Failed to verify public npm dependency "${pkgName}" (HTTP ${res.status})`);
+    }
+    const json = await res.json();
+    cache.set(pkgName, json);
+    return json;
+  }
+
+  for (const entry of entries) {
+    const depGroups = [entry.manifest?.dependencies, entry.manifest?.optionalDependencies];
+    for (const group of depGroups) {
+      if (!group || typeof group !== 'object') continue;
+      for (const [depName, rawSpec] of Object.entries(group)) {
+        if (batchNames.has(depName)) continue;
+        if (typeof rawSpec !== 'string') continue;
+        const spec = rawSpec.trim();
+        if (!spec || /^(?:workspace:|file:|link:|portal:|patch:|git\+|https?:)/u.test(spec)) continue;
+
+        const packument = await fetchPublicPackument(depName);
+        if (!packument) {
+          failures.push(`${entry.name} depends on "${depName}@${spec}" (package not found on registry.npmjs.org)`);
+          continue;
+        }
+        if (EXACT_SEMVER_RE.test(spec) && !packument.versions?.[spec]) {
+          failures.push(
+            `${entry.name} depends on "${depName}@${spec}" (exact version not found on registry.npmjs.org; Insider-only dependency?)`,
+          );
+        }
+      }
+    }
+  }
+
+  if (failures.length > 0) {
+    throw Error(
+      `Candidate release blocked: public npm dependency check failed:\n- ${failures.join('\n- ')}`,
+    );
+  }
+}
 
 function safeInspectFootprint(bytes) {
   try {
@@ -477,6 +534,7 @@ export async function publishPrepackedTarballs({
   uploadTimeoutMs = DEFAULT_UPLOAD_TIMEOUT_MS,
   uploadAttempts = DEFAULT_UPLOAD_ATTEMPTS,
   enablePullFallback = false,
+  checkPublicDeps = false,
 }, {exec = defaultExec, fetcher = fetch} = {}) {
   const root = resolve(workingDirectory);
   require(typeof tarballsDir === 'string' && tarballsDir.trim().length > 0, 'tarballs-dir is required');
@@ -523,6 +581,9 @@ export async function publishPrepackedTarballs({
   }
 
   const ordered = topologicalSortTarballs(inspected);
+  if (channel === 'candidate' && checkPublicDeps) {
+    await verifyPublicDependenciesForCandidate(ordered, fetcher);
+  }
   const documents = ordered.map(item =>
     buildBatchPublishDocument({
       name: item.name,
@@ -712,6 +773,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const uploadTimeoutMs = Number(process.env.PUBLISH_UPLOAD_TIMEOUT_SECONDS || 120) * 1000;
     const uploadAttempts = Number(process.env.PUBLISH_UPLOAD_ATTEMPTS || 2);
     const enablePullFallback = process.env.PUBLISH_ENABLE_PULL_FALLBACK === 'true';
+    const checkPublicDeps = process.env.PUBLISH_CHECK_PUBLIC_DEPS !== 'false';
     const result = useTarballsDir
       ? await publishPrepackedTarballs({
           tarballsDir: process.env.PUBLISH_TARBALLS_DIR.trim(),
@@ -727,6 +789,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
           uploadTimeoutMs,
           uploadAttempts,
           enablePullFallback,
+          checkPublicDeps,
         })
       : useConfig
       ? await publishConfiguredUnits({

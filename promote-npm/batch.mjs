@@ -89,10 +89,80 @@ export async function runBatch({ raw, mode='validate', directory, env=process.en
   await save(report); return report;
 }
 
+export function formatBatchPromotionSummary(result, env = process.env) {
+  const modeLabel = result.mode === 'submit' ? 'Public npm Promotion' : 'Public npm Promotion (Dry Run)';
+  const sourceRepo = (env.ACTION_SOURCE_REPO || env.GITHUB_REPOSITORY || '').trim();
+  const sourceRunId = (env.ACTION_SOURCE_RUN_ID || '').trim();
+  const sourceRunAttempt = (env.ACTION_SOURCE_RUN_ATTEMPT || '').trim();
+  const sourceCommit = (env.ACTION_SOURCE_COMMIT || '').trim();
+  const sourceRef = (env.ACTION_SOURCE_REF || '').trim();
+  const isPrivate = env.ACTION_REPO_PRIVATE === 'true';
+
+  const lines = [`## ${modeLabel}`, ''];
+  lines.push('### Build Provenance & Reproducibility');
+  if (sourceRepo) {
+    lines.push(
+      `- **Source Repository**: ${isPrivate ? `\`${sourceRepo}\`` : `[\`${sourceRepo}\`](https://github.com/${sourceRepo})`}`,
+    );
+  }
+  if (sourceCommit) {
+    const shortSha = sourceCommit.slice(0, 12);
+    lines.push(
+      `- **Source Commit**: ${
+        isPrivate || !sourceRepo
+          ? `\`${sourceCommit}\``
+          : `[\`${shortSha}\`](https://github.com/${sourceRepo}/commit/${sourceCommit}) (\`${sourceCommit}\`)`
+      }`,
+    );
+  }
+  if (sourceRef) {
+    lines.push(`- **Source Ref**: \`${sourceRef}\``);
+  }
+  if (sourceRunId && sourceRepo) {
+    const runPath = sourceRunAttempt
+      ? `https://github.com/${sourceRepo}/actions/runs/${sourceRunId}/attempts/${sourceRunAttempt}`
+      : `https://github.com/${sourceRepo}/actions/runs/${sourceRunId}`;
+    lines.push(
+      `- **Source Build CI Run**: ${
+        isPrivate
+          ? `\`run ${sourceRunId}${sourceRunAttempt ? ` (attempt ${sourceRunAttempt})` : ''}\``
+          : `[Run #${sourceRunId}${sourceRunAttempt ? ` (attempt ${sourceRunAttempt})` : ''}](${runPath})`
+      }`,
+    );
+  }
+  lines.push(
+    '- **Artifact Integrity Guarantee**: Exact original `.tgz` bytes downloaded from Insider NPM and verified byte-for-byte against the expected SHA-512 digest — **zero rebuild or repack**.',
+  );
+  lines.push('');
+
+  lines.push('### Promoted Packages');
+  lines.push('| Package | Version | Dist-Tag | Action | Verified SHA-512 | Public npm |');
+  lines.push('| :--- | :--- | :--- | :--- | :--- | :--- |');
+  for (const pkg of result.packages ?? []) {
+    const pkgUrl = `https://www.npmjs.com/package/${pkg.name}/v/${pkg.version}`;
+    const digest = typeof pkg.integrity === 'string' ? `\`${pkg.integrity.slice(0, 24)}...\`` : '-';
+    lines.push(
+      `| \`${pkg.name}\` | \`${pkg.version}\` | \`${pkg.tag}\` | \`${pkg.action}\` | ${digest} | [npmjs](${pkgUrl}) |`,
+    );
+  }
+  lines.push('');
+
+  if (result.retirement) {
+    lines.push(
+      `- **Insider Retirement**: \`${result.retirement.status}\`` +
+        (typeof result.retirement.retiredCount === 'number'
+          ? ` (retired: ${result.retirement.retiredCount}, already retired: ${result.retirement.alreadyRetiredCount ?? 0})`
+          : ''),
+    );
+  }
+  return `${lines.join('\n')}\n`;
+}
+
 if (process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {
   try {
     const result=await runBatch({raw:process.env.ACTION_BATCH,mode:process.env.ACTION_MODE,directory:resolve('.promotion','batch')});
     if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT,'report='+JSON.stringify(result)+'\n');
+    if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, formatBatchPromotionSummary(result, process.env));
     console.log(JSON.stringify(result));
   } catch(error) {console.error(error.message); process.exitCode=1;}
 }
