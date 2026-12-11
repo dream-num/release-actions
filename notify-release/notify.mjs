@@ -130,27 +130,52 @@ export async function sendCentralReleaseEvent(endpoint, payload, env, fetcher = 
   return eventRes.json();
 }
 
+async function readReceiptSummary(filePath) {
+  try {
+    const raw = await readFile(filePath, 'utf8');
+    const data = JSON.parse(raw);
+    const packages = Array.isArray(data?.packages) ? data.packages : [];
+    if (packages.length === 0) return undefined;
+    const versions = [...new Set(packages.map((p) => p?.version).filter((v) => typeof v === 'string' && v.trim()))];
+    return {
+      version: versions.length > 0 ? versions.join(', ') : undefined,
+      packageCount: packages.length,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 export async function dispatchNotification(env = process.env, fetcher = fetch) {
   const event = validateEvent((env.NOTIFY_EVENT ?? '').trim());
   const status = validateStatus((env.NOTIFY_STATUS ?? '').trim());
   const product = (env.NOTIFY_PRODUCT ?? '').trim();
   if (!product) throw new Error('notify-release product is required');
 
-  const batchStats = env.NOTIFY_BATCH_RESULT_PATH
-    ? await readBatchStats(env.NOTIFY_BATCH_RESULT_PATH)
-    : undefined;
+  const batchResultPath =
+    (env.NOTIFY_BATCH_RESULT_PATH ?? '').trim() ||
+    (event === 'public-promote' ? '.promotion/batch/batch-result.json' : '');
+  const batchStats = batchResultPath ? await readBatchStats(batchResultPath) : undefined;
+
+  const receiptPath =
+    (env.NOTIFY_RECEIPT_PATH ?? '').trim() ||
+    (event === 'insider-publish' ? '.release/receipt/insider-receipt.json' : '');
+  const receiptSummary = receiptPath ? await readReceiptSummary(receiptPath) : undefined;
+
   const rawCount = (env.NOTIFY_PACKAGE_COUNT ?? '').trim();
   const parsedCount = rawCount ? Number(rawCount) : undefined;
   const packageCount =
     parsedCount !== undefined && Number.isInteger(parsedCount) && parsedCount >= 0
       ? parsedCount
-      : undefined;
+      : receiptSummary?.packageCount;
+
+  const version = (env.NOTIFY_VERSION ?? '').trim() || receiptSummary?.version || undefined;
 
   const payload = {
     event,
     status,
     product,
-    version: (env.NOTIFY_VERSION ?? '').trim() || undefined,
+    version,
     channel: (env.NOTIFY_CHANNEL ?? '').trim() || undefined,
     packageCount,
     batchStats,
