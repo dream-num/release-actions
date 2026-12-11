@@ -1,10 +1,11 @@
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {appendFile, mkdtemp, mkdir, readdir, readFile, rm, writeFile} from 'node:fs/promises';
+import {appendFile, copyFile, mkdtemp, mkdir, readdir, readFile, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {join, relative, resolve, sep} from 'node:path';
+import {basename, dirname, join, relative, resolve, sep} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {INSIDER, validatePackageName, validateVersion} from '../promote-npm/engine.mjs';
+import {buildFootprintObservationDocument, formatBytes, inspectTarballFootprint} from './footprint.mjs';
 import {loadReleaseUnits} from './units.mjs';
 
 const require = (ok, message) => { if (!ok) throw Error(message); };
@@ -55,12 +56,72 @@ export function resolveChannelAndDistTag({channel, version, ref}) {
   throw Error(`Unsupported channel "${channel}": expected candidate, insiders, or dev`);
 }
 
+const DEFAULT_UPLOAD_TIMEOUT_MS = 120_000;
+const DEFAULT_UPLOAD_ATTEMPTS = 2;
+
+function safeInspectFootprint(bytes) {
+  try {
+    return inspectTarballFootprint(bytes);
+  } catch {
+    return {
+      packageSizeBytes: bytes.byteLength,
+      unpackedSizeBytes: null,
+      fileCount: null,
+      topDirectories: [],
+      largestFiles: [],
+    };
+  }
+}
+
+export function isTransientPublishError(error) {
+  const name = error?.name ?? '';
+  const message = error?.message ?? String(error ?? '');
+  if (name === 'TimeoutError' || name === 'AbortError') return true;
+  if (/\bHTTP (408|429|5\d\d)\b/u.test(message)) return true;
+  if (/ETIMEDOUT|ECONNRESET|ECONNREFUSED|EPIPE|EAI_AGAIN|fetch failed|timed out|socket hang up|network/iu.test(message)) {
+    return true;
+  }
+  return false;
+}
+
+export async function checkAllPublishedWithMatchingIntegrity(items, fetcher = fetch) {
+  for (const item of items) {
+    let res;
+    try {
+      res = await fetcher(`${INSIDER}${encodeURIComponent(item.name)}`, {
+        method: 'GET',
+        headers: {accept: 'application/json'},
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch {
+      return false;
+    }
+    if (res.status === 404) return false;
+    if (!res.ok) return false;
+    let packument;
+    try {
+      packument = await res.json();
+    } catch {
+      return false;
+    }
+    const existing = packument?.versions?.[item.version]?.dist?.integrity;
+    if (!existing) return false;
+    if (existing !== item.integrity) {
+      throw Error(
+        `Registry already contains ${item.name}@${item.version} with different integrity (${existing} !== ${item.integrity})`,
+      );
+    }
+  }
+  return true;
+}
+
 function defaultExec(command, args, options) {
   const result = spawnSync(command, args, {
     cwd: options.cwd,
     env: options.env,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: options.timeout,
   });
   if (result.error) throw Error(`${command} failed to start: ${result.error.message}`);
   if (result.status !== 0) {
@@ -144,7 +205,8 @@ export async function publishInsiderBatch({
       const bytes = await readFile(tarballPath);
       require(bytes.length > 0, `Empty tarball produced for ${entry.name}`);
       const integrity = 'sha512-' + createHash('sha512').update(bytes).digest('base64');
-      packed.push({name: entry.name, version, integrity, tarballPath});
+      const footprint = safeInspectFootprint(bytes);
+      packed.push({name: entry.name, version, integrity, tarballPath, footprint});
     }
 
     const registryHost = new URL(INSIDER).host;
@@ -156,14 +218,30 @@ export async function publishInsiderBatch({
     };
 
     for (const item of packed) {
-      exec('npm', [
-        'publish',
-        item.tarballPath,
-        '--registry', INSIDER,
-        '--tag', distTag,
-        '--access', 'public',
-        '--ignore-scripts',
-      ], {cwd: root, env: publishEnv});
+      let published = false;
+      let lastErr;
+      for (let tryNum = 1; tryNum <= DEFAULT_UPLOAD_ATTEMPTS; tryNum++) {
+        try {
+          exec('npm', [
+            'publish',
+            item.tarballPath,
+            '--registry', INSIDER,
+            '--tag', distTag,
+            '--access', 'public',
+            '--ignore-scripts',
+          ], {cwd: root, env: publishEnv, timeout: DEFAULT_UPLOAD_TIMEOUT_MS});
+          published = true;
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (!isTransientPublishError(err)) throw err;
+          if (await checkAllPublishedWithMatchingIntegrity([item])) {
+            published = true;
+            break;
+          }
+        }
+      }
+      if (!published) throw lastErr;
     }
 
     const receipt = {
@@ -181,7 +259,21 @@ export async function publishInsiderBatch({
     const receiptPath = join(receiptDir, 'insider-receipt.json');
     await writeFile(receiptPath, JSON.stringify(receipt, null, 2) + '\n', 'utf8');
 
-    return {receipt, receiptPath, distTag, version};
+    const footprintDoc = buildFootprintObservationDocument({
+      repo,
+      runId: numericRunId,
+      attempt: numericAttempt,
+      ref,
+      commit,
+      channel,
+      distTag,
+      transport: 'direct-npm-publish',
+      packages: packed,
+    });
+    const footprintPath = join(receiptDir, 'package-footprint.observation.json');
+    await writeFile(footprintPath, JSON.stringify(footprintDoc, null, 2) + '\n', 'utf8');
+
+    return {receipt, receiptPath, receiptDir, footprintPath, footprints: packed, distTag, version, transport: 'direct-npm-publish'};
   } finally {
     for (const {manifestPath, raw} of originals) {
       await writeFile(manifestPath, raw, 'utf8');
@@ -382,6 +474,9 @@ export async function publishPrepackedTarballs({
   attempt,
   ref,
   commit,
+  uploadTimeoutMs = DEFAULT_UPLOAD_TIMEOUT_MS,
+  uploadAttempts = DEFAULT_UPLOAD_ATTEMPTS,
+  enablePullFallback = false,
 }, {exec = defaultExec, fetcher = fetch} = {}) {
   const root = resolve(workingDirectory);
   require(typeof tarballsDir === 'string' && tarballsDir.trim().length > 0, 'tarballs-dir is required');
@@ -423,7 +518,8 @@ export async function publishPrepackedTarballs({
     require(manifest.version === version,
       `Version mismatch in ${file} (${manifest.name}): tarball has "${manifest.version}", expected "${version}"`);
     const integrity = 'sha512-' + createHash('sha512').update(bytes).digest('base64');
-    inspected.push({name: manifest.name, version, integrity, tarballPath, manifest, bytes});
+    const footprint = safeInspectFootprint(bytes);
+    inspected.push({name: manifest.name, version, integrity, tarballPath, manifest, bytes, footprint});
   }
 
   const ordered = topologicalSortTarballs(inspected);
@@ -438,21 +534,49 @@ export async function publishPrepackedTarballs({
     }),
   );
 
-  // Atomic batch publish via PUT /-/pnpm/v1/publish: commits the exact pre-packed
-  // tarballs in a single OSS transaction so partial publication cannot occur and
-  // stored SHA-512 integrity matches insider-receipt.json byte-for-byte.
-  const response = await fetcher(`${INSIDER}-/pnpm/v1/publish`, {
-    method: 'PUT',
-    headers: {
-      authorization: `Bearer ${token.trim()}`,
-      'content-type': 'application/json',
-    },
-    body: JSON.stringify({packages: documents}),
-    signal: AbortSignal.timeout(300_000),
-  });
-  if (!response.ok) {
-    const detail = (await response.text()).trim().slice(0, 600);
-    throw Error(`Atomic batch publish failed with HTTP ${response.status}${detail ? `: ${detail}` : ''}`);
+  // Atomic batch publish via PUT /-/pnpm/v1/publish with bounded per-attempt
+  // timeout and idempotent integrity checks between retries. If cross-border
+  // direct upload exhausts transient retries and pull fallback is enabled,
+  // stage tarballs for artifact upload + server-side ingest.
+  const bodyPayload = JSON.stringify({packages: documents});
+  let publishedDirect = false;
+  let lastTransientError;
+  const maxAttempts = Math.max(1, Number(uploadAttempts) || DEFAULT_UPLOAD_ATTEMPTS);
+  const perAttemptTimeoutMs = Math.max(1_000, Number(uploadTimeoutMs) || DEFAULT_UPLOAD_TIMEOUT_MS);
+
+  for (let tryNum = 1; tryNum <= maxAttempts; tryNum++) {
+    try {
+      const response = await fetcher(`${INSIDER}-/pnpm/v1/publish`, {
+        method: 'PUT',
+        headers: {
+          authorization: `Bearer ${token.trim()}`,
+          'content-type': 'application/json',
+        },
+        body: bodyPayload,
+        signal: AbortSignal.timeout(perAttemptTimeoutMs),
+      });
+      if (response.ok) {
+        publishedDirect = true;
+        break;
+      }
+      const detail = (await response.text()).trim().slice(0, 600);
+      const err = Error(`Atomic batch publish failed with HTTP ${response.status}${detail ? `: ${detail}` : ''}`);
+      if (!isTransientPublishError(err)) {
+        throw err;
+      }
+      lastTransientError = err;
+    } catch (err) {
+      if (!isTransientPublishError(err)) {
+        throw err;
+      }
+      lastTransientError = err;
+    }
+
+    // Before retrying or falling back, verify whether Insider already committed the exact batch.
+    if (await checkAllPublishedWithMatchingIntegrity(ordered, fetcher)) {
+      publishedDirect = true;
+      break;
+    }
   }
 
   const receipt = {
@@ -470,7 +594,82 @@ export async function publishPrepackedTarballs({
   const receiptPath = join(receiptDir, 'insider-receipt.json');
   await writeFile(receiptPath, JSON.stringify(receipt, null, 2) + '\n', 'utf8');
 
-  return {receipt, receiptPath, distTag, version, channel};
+  const transport = publishedDirect ? 'direct-batch-publish' : 'artifact-pull-fallback';
+  const footprintDoc = buildFootprintObservationDocument({
+    repo,
+    runId: numericRunId,
+    attempt: numericAttempt,
+    ref,
+    commit,
+    channel,
+    distTag,
+    transport,
+    packages: ordered,
+  });
+  const footprintPath = join(receiptDir, 'package-footprint.observation.json');
+  await writeFile(footprintPath, JSON.stringify(footprintDoc, null, 2) + '\n', 'utf8');
+
+  if (!publishedDirect) {
+    if (!enablePullFallback) {
+      throw lastTransientError;
+    }
+    const fallbackDir = join(root, '.release', 'fallback-tarballs');
+    await rm(fallbackDir, {recursive: true, force: true});
+    await mkdir(fallbackDir, {recursive: true});
+    const fallbackPackages = [];
+    for (const item of ordered) {
+      const fileName = basename(item.tarballPath);
+      await copyFile(item.tarballPath, join(fallbackDir, fileName));
+      fallbackPackages.push({
+        name: item.name,
+        version: item.version,
+        integrity: item.integrity,
+        tarballFileName: fileName,
+        footprint: item.footprint,
+      });
+    }
+    await writeFile(
+      join(fallbackDir, 'fallback-plan.json'),
+      JSON.stringify({
+        schema: 1,
+        repo,
+        runId: numericRunId,
+        attempt: numericAttempt,
+        ref,
+        commit,
+        channel,
+        distTag,
+        packages: fallbackPackages,
+      }, null, 2) + '\n',
+      'utf8',
+    );
+    return {
+      receipt,
+      receiptPath,
+      receiptDir,
+      footprintPath,
+      footprints: ordered,
+      distTag,
+      version,
+      channel,
+      transport,
+      fallbackNeeded: true,
+      fallbackDir,
+    };
+  }
+
+  return {
+    receipt,
+    receiptPath,
+    receiptDir,
+    footprintPath,
+    footprints: ordered,
+    distTag,
+    version,
+    channel,
+    transport,
+    fallbackNeeded: false,
+  };
 }
 
 export async function resolvePublishToken(env = process.env, fetcher = fetch) {
@@ -510,6 +709,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const useConfig = Boolean(process.env.PUBLISH_CONFIG && process.env.PUBLISH_CONFIG.trim());
     require(!(useTarballsDir && useConfig), 'tarballs-dir cannot be combined with config');
     const resolvedToken = await resolvePublishToken(process.env);
+    const uploadTimeoutMs = Number(process.env.PUBLISH_UPLOAD_TIMEOUT_SECONDS || 120) * 1000;
+    const uploadAttempts = Number(process.env.PUBLISH_UPLOAD_ATTEMPTS || 2);
+    const enablePullFallback = process.env.PUBLISH_ENABLE_PULL_FALLBACK === 'true';
     const result = useTarballsDir
       ? await publishPrepackedTarballs({
           tarballsDir: process.env.PUBLISH_TARBALLS_DIR.trim(),
@@ -522,6 +724,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
           attempt: process.env.GITHUB_RUN_ATTEMPT,
           ref: process.env.GITHUB_REF,
           commit: process.env.GITHUB_SHA,
+          uploadTimeoutMs,
+          uploadAttempts,
+          enablePullFallback,
         })
       : useConfig
       ? await publishConfiguredUnits({
@@ -549,15 +754,30 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
           commit: process.env.GITHUB_SHA,
         });
     if (process.env.GITHUB_OUTPUT) {
+      const receiptDir = result.receiptDir ?? dirname(result.receiptPath);
       await appendFile(
         process.env.GITHUB_OUTPUT,
-        `receipt_path=${result.receiptPath}\ndist_tag=${result.distTag}\nversion=${result.version}\n`,
+        `receipt_path=${result.receiptPath}\n` +
+        `receipt_dir=${receiptDir}\n` +
+        `dist_tag=${result.distTag}\n` +
+        `version=${result.version}\n` +
+        `fallback_needed=${result.fallbackNeeded ? 'true' : 'false'}\n` +
+        `fallback_dir=${result.fallbackDir ?? ''}\n`,
       );
     }
-    if (process.env.GITHUB_STEP_SUMMARY) {
+    if (process.env.GITHUB_STEP_SUMMARY && !result.fallbackNeeded) {
       const channelLabel = result.channel ?? process.env.PUBLISH_CHANNEL;
+      const footprintByName = new Map((result.footprints ?? []).map(p => [p.name, p.footprint]));
       const rows = result.receipt.packages
-        .map(p => `| \`${p.name}\` | \`${p.version}\` | \`${p.integrity.slice(0, 24)}...\` |`)
+        .map(p => {
+          const fp = footprintByName.get(p.name);
+          const sizeCell = fp && fp.unpackedSizeBytes !== null
+            ? `${formatBytes(fp.packageSizeBytes)} / ${formatBytes(fp.unpackedSizeBytes)} (${fp.fileCount} files)`
+            : fp
+              ? formatBytes(fp.packageSizeBytes)
+              : '-';
+          return `| \`${p.name}\` | \`${p.version}\` | \`${p.integrity.slice(0, 24)}...\` | ${sizeCell} |`;
+        })
         .join('\n');
       await appendFile(
         process.env.GITHUB_STEP_SUMMARY,
@@ -565,7 +785,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         `- Channel: \`${channelLabel}\`\n` +
         `- Registry: \`${INSIDER}\`\n` +
         `- Commit: \`${result.receipt.commit}\`\n\n` +
-        `| Package | Version | Integrity (SHA-512) |\n| :--- | :--- | :--- |\n${rows}\n`,
+        `| Package | Version | Integrity (SHA-512) | Footprint (Pack / Unpacked) |\n| :--- | :--- | :--- | :--- |\n${rows}\n`,
       );
     }
   } catch (error) {
