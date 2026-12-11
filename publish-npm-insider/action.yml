@@ -24,7 +24,19 @@ inputs:
     required: false
     default: '.'
   upload-receipt:
-    description: Upload insider-release-v1-<attempt> receipt artifact automatically
+    description: Upload insider-release-v1-<attempt> receipt and package-footprint artifact automatically
+    required: false
+    default: 'true'
+  upload-timeout-seconds:
+    description: Per-attempt HTTP upload timeout in seconds before retrying or falling back
+    required: false
+    default: '120'
+  upload-attempts:
+    description: Maximum direct upload attempts before falling back to artifact pull ingest
+    required: false
+    default: '2'
+  enable-pull-fallback:
+    description: Fall back to uploading a temporary GitHub Artifact and asking Insider to pull it when direct upload times out
     required: false
     default: 'true'
 outputs:
@@ -50,13 +62,35 @@ runs:
         PUBLISH_CHANNEL: ${{ inputs.channel }}
         PUBLISH_VERSION: ${{ inputs.version }}
         PUBLISH_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        PUBLISH_UPLOAD_TIMEOUT_SECONDS: ${{ inputs.upload-timeout-seconds }}
+        PUBLISH_UPLOAD_ATTEMPTS: ${{ inputs.upload-attempts }}
+        PUBLISH_ENABLE_PULL_FALLBACK: ${{ inputs.enable-pull-fallback }}
       run: node "$GITHUB_ACTION_PATH/publish.mjs"
 
-    - name: Upload insider receipt artifact
+    - id: upload-fallback
+      name: Upload temporary tarball artifact for Insider pull fallback
+      if: steps.publish.outputs.fallback_needed == 'true'
+      uses: actions/upload-artifact@v4
+      with:
+        name: insider-fallback-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ steps.publish.outputs.fallback_dir }}
+        if-no-files-found: error
+        retention-days: 1
+
+    - name: Ingest tarballs via Insider pull fallback
+      if: steps.publish.outputs.fallback_needed == 'true'
+      shell: bash
+      env:
+        PUBLISH_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        FALLBACK_ARTIFACT_ID: ${{ steps.upload-fallback.outputs.artifact-id }}
+        GITHUB_TOKEN: ${{ github.token }}
+      run: node "$GITHUB_ACTION_PATH/ingest-fallback.mjs"
+
+    - name: Upload insider receipt and package footprint artifact
       if: inputs.upload-receipt == 'true'
       uses: actions/upload-artifact@v4
       with:
         name: insider-release-v1-${{ github.run_attempt }}
-        path: ${{ steps.publish.outputs.receipt_path }}
+        path: ${{ steps.publish.outputs.receipt_dir }}
         if-no-files-found: error
         retention-days: 30
