@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -361,8 +361,66 @@ export function npmTagArguments(packageName, version, registry = PUBLIC) {
   ];
 }
 
+const MAX_OIDC_DIAGNOSTIC_LINES = 10;
+const MAX_OIDC_DIAGNOSTIC_LINE_LENGTH = 300;
+const OIDC_DIAGNOSTIC_ALLOWLIST = [
+  /^\d+\s+http fetch POST \d{3} https:\/\/registry\.npmjs\.org\/-\/npm\/v1\/oidc\/token\/exchange\/[^\s]+/u,
+  /^\d+\s+verbose oidc Failed token exchange request\b/u,
+];
+
+function sanitizeOidcDiagnosticLine(line) {
+  const redacted = line
+    .replace(/\?[^\s"']+/gu, "")
+    .replace(/\bBearer\s+\S+/giu, "Bearer [REDACTED]")
+    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]*/gu, "[REDACTED_JWT]")
+    .replace(/\bnpm_[A-Za-z0-9]{10,}\b/gu, "[REDACTED_TOKEN]")
+    .replace(/(\b(?:_authToken|authorization|access_token|id_token|token)\b\s*[:=]\s*["']?)[^\s"',}]+/giu, "$1[REDACTED]")
+    .trim();
+  return redacted.length > MAX_OIDC_DIAGNOSTIC_LINE_LENGTH
+    ? `${redacted.slice(0, MAX_OIDC_DIAGNOSTIC_LINE_LENGTH)}...`
+    : redacted;
+}
+
+export function extractSanitizedOidcDiagnostics(logText) {
+  if (typeof logText !== "string" || logText.length === 0) return [];
+  const results = [];
+  for (const rawLine of logText.split(/\r?\n/u)) {
+    const trimmed = rawLine.trim();
+    if (!OIDC_DIAGNOSTIC_ALLOWLIST.some((pattern) => pattern.test(trimmed))) continue;
+    results.push(sanitizeOidcDiagnosticLine(trimmed));
+    if (results.length >= MAX_OIDC_DIAGNOSTIC_LINES) break;
+  }
+  return results;
+}
+
+export async function readSanitizedNpmOidcDiagnostics(cacheDirectory) {
+  const logsDirectory = join(cacheDirectory, "_logs");
+  let entries;
+  try {
+    entries = (await readdir(logsDirectory))
+      .filter((name) => name.endsWith("-debug-0.log") || name.includes("-debug-"))
+      .sort();
+  } catch {
+    return [];
+  }
+  const results = [];
+  for (const name of entries) {
+    try {
+      const content = await readFile(join(logsDirectory, name), "utf8");
+      for (const line of extractSanitizedOidcDiagnostics(content)) {
+        results.push(line);
+        if (results.length >= MAX_OIDC_DIAGNOSTIC_LINES) return results;
+      }
+    } catch {
+      // Best-effort diagnostic read only; never mask the original npm failure.
+    }
+  }
+  return results;
+}
+
 async function runPublicNpm(args, env) {
   const directory = await mkdtemp(join(tmpdir(), "insider-public-npm-"));
+  const cacheDirectory = join(directory, "cache");
   try {
     // Only runner/OIDC context reaches npm; no checkout .npmrc or token credentials.
     const cleanEnv = Object.fromEntries(
@@ -372,7 +430,7 @@ async function runPublicNpm(args, env) {
     );
     Object.assign(cleanEnv, {
       HOME: directory,
-      NPM_CONFIG_CACHE: join(directory, "cache"),
+      NPM_CONFIG_CACHE: cacheDirectory,
       NPM_CONFIG_GLOBALCONFIG: join(directory, "empty-global.npmrc"),
     });
     const { stdout, stderr } = await execute("npm", args, {
@@ -382,6 +440,12 @@ async function runPublicNpm(args, env) {
       maxBuffer: 1024 * 1024,
     });
     return { stdout, stderr };
+  } catch (error) {
+    const diagnostics = await readSanitizedNpmOidcDiagnostics(cacheDirectory);
+    if (diagnostics.length > 0 && error instanceof Error) {
+      error.message = `${error.message}\nOIDC diagnostics (redacted):\n${diagnostics.join("\n")}`;
+    }
+    throw error;
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
