@@ -540,11 +540,29 @@ export async function publishPromotion({
   if (existing) {
     assertPublicVersion(existing, record);
   } else {
-    // No blind retry on publish failure: its outcome may be uncertain.
-    if (provenance === false) {
-      await publisher(path, env, record.tag, { provenance: false });
-    } else {
-      await publisher(path, env, record.tag);
+    // Only retry when Sigstore transparency log (pre-upload provenance signing)
+    // fails with a transient 5xx error; never blindly retry uncertain registry writes.
+    const tlogDelaysMs = [5000, 10000];
+    for (let attempt = 0; attempt <= tlogDelaysMs.length; attempt += 1) {
+      try {
+        if (provenance === false) {
+          await publisher(path, env, record.tag, { provenance: false });
+        } else {
+          await publisher(path, env, record.tag);
+        }
+        break;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const isTlogTransient =
+          /TLOG_CREATE_ENTRY_ERROR|unexpected result from transparency log/u.test(msg);
+        if (!isTlogTransient || attempt >= tlogDelaysMs.length) {
+          throw err;
+        }
+        console.warn(
+          `::warning::Transient Sigstore transparency log error during provenance signing (attempt ${attempt + 1}/${tlogDelaysMs.length + 1}); retrying in ${tlogDelaysMs[attempt] / 1000}s...`,
+        );
+        await new Promise((resolveDelay) => setTimeout(resolveDelay, tlogDelaysMs[attempt]));
+      }
     }
     action = "submitted";
   }

@@ -39,6 +39,10 @@ inputs:
     description: Fall back to uploading a temporary GitHub Artifact and asking Insider to pull it when direct upload times out
     required: false
     default: 'true'
+  check-public-deps:
+    description: When channel=candidate, verify all external runtime dependencies already exist on public registry.npmjs.org before publishing to Insider (never restricts dev/insiders channels)
+    required: false
+    default: 'true'
 outputs:
   receipt-path:
     description: Path to generated insider-receipt.json
@@ -65,6 +69,7 @@ runs:
         PUBLISH_UPLOAD_TIMEOUT_SECONDS: ${{ inputs.upload-timeout-seconds }}
         PUBLISH_UPLOAD_ATTEMPTS: ${{ inputs.upload-attempts }}
         PUBLISH_ENABLE_PULL_FALLBACK: ${{ inputs.enable-pull-fallback }}
+        PUBLISH_CHECK_PUBLIC_DEPS: ${{ inputs.check-public-deps }}
       run: node "$GITHUB_ACTION_PATH/publish.mjs"
 
     - id: upload-fallback

@@ -17,6 +17,21 @@ inputs:
   provenance:
     description: Request npm --provenance=true (true for public repos on GitHub-hosted runners; false for private repos using OIDC without Sigstore provenance)
     default: 'true'
+  source-repo:
+    description: Optional source repository (owner/repo) where the promoted tarballs were originally built, for provenance summary links
+    default: ''
+  source-run-id:
+    description: Optional GitHub Actions run ID that built the promoted tarballs, for provenance summary links
+    default: ''
+  source-run-attempt:
+    description: Optional GitHub Actions run attempt number for source-run-id
+    default: ''
+  source-commit:
+    description: Optional exact 40-char Git commit SHA from which the promoted tarballs were built
+    default: ''
+  source-ref:
+    description: Optional Git ref (e.g. refs/heads/main) from which the promoted tarballs were built
+    default: ''
 outputs:
   report:
     description: Exact batch result from this request; validation is not a submission.
@@ -33,6 +48,12 @@ runs:
         ACTION_BATCH: ${{ inputs.batch }}
         ACTION_MODE: ${{ inputs.mode }}
         ACTION_PROVENANCE: ${{ inputs.provenance }}
+        ACTION_SOURCE_REPO: ${{ inputs.source-repo }}
+        ACTION_SOURCE_RUN_ID: ${{ inputs.source-run-id }}
+        ACTION_SOURCE_RUN_ATTEMPT: ${{ inputs.source-run-attempt }}
+        ACTION_SOURCE_COMMIT: ${{ inputs.source-commit }}
+        ACTION_SOURCE_REF: ${{ inputs.source-ref }}
+        ACTION_REPO_PRIVATE: ${{ github.event.repository.private }}
       run: |
         set -euo pipefail
         if [[ -n "$ACTION_BATCH" ]]; then

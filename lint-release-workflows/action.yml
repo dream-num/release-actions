@@ -1,0 +1,21 @@
+name: Lint release workflows
+description: Validate GitHub Actions workflows against dream-num/release-actions action.yml input contracts, OIDC permissions, and release notification standards.
+inputs:
+  workflows-dir:
+    description: Relative directory containing GitHub Actions workflows to lint
+    required: false
+    default: '.github/workflows'
+  working-directory:
+    description: Repository root directory
+    required: false
+    default: '.'
+runs:
+  using: composite
+  steps:
+    - name: Validate release workflow contracts
+      shell: bash
+      env:
+        LINT_WORKFLOWS_DIR: ${{ inputs.workflows-dir }}
+        LINT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        RELEASE_ACTIONS_ROOT: ${{ github.action_path }}/..
+      run: node "$GITHUB_ACTION_PATH/lint.mjs"
