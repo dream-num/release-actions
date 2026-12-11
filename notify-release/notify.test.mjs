@@ -87,3 +87,52 @@ test('dispatchNotification sends central OIDC release event when no webhook key 
   assert.equal(sentBody.product, 'univer-pro');
   assert.equal(sentBody.event, 'insider-publish');
 });
+
+test('dispatchNotification auto-populates version and packageCount from insider-receipt.json when omitted', async () => {
+  const { mkdtemp, writeFile, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = await mkdtemp(join(tmpdir(), 'notify-receipt-'));
+  try {
+    const receiptPath = join(dir, 'insider-receipt.json');
+    await writeFile(
+      receiptPath,
+      JSON.stringify({
+        schema: 1,
+        packages: [
+          { name: '@univerkit/binding-engine', version: '0.2.0', integrity: 'sha512-a' },
+          { name: '@univerkit/html-view', version: '0.2.0', integrity: 'sha512-b' },
+          { name: '@univerkit/unit-comparison-viewer', version: '0.1.3', integrity: 'sha512-c' },
+        ],
+      }),
+    );
+
+    let sentBody;
+    const fetcher = async (url, init) => {
+      if (url.includes('oidc-token')) {
+        return new Response(JSON.stringify({ value: 'oidc-jwt' }), { status: 200 });
+      }
+      sentBody = JSON.parse(init.body);
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    await dispatchNotification(
+      {
+        NOTIFY_EVENT: 'insider-publish',
+        NOTIFY_STATUS: 'success',
+        NOTIFY_PRODUCT: 'univerkit',
+        NOTIFY_CHANNEL: 'candidate',
+        NOTIFY_RECEIPT_PATH: receiptPath,
+        NOTIFY_EVENTS_ENDPOINT: 'https://insider-npm-registry.univer.work/-/insider/v1/release-events',
+        ACTIONS_ID_TOKEN_REQUEST_URL: 'https://token.actions.githubusercontent.com/oidc-token',
+        ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'req-tok',
+      },
+      fetcher,
+    );
+
+    assert.equal(sentBody.version, '0.2.0, 0.1.3');
+    assert.equal(sentBody.packageCount, 3);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
