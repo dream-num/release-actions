@@ -10,6 +10,7 @@ import { promisify } from "node:util";
 import {
   assertPublishContext,
   downloadInsiderTarball,
+  extractSanitizedOidcDiagnostics,
   INSIDER,
   npmPublishArguments,
   npmTagArguments,
@@ -18,6 +19,7 @@ import {
   PUBLIC,
   publishPromotion,
   publishTarball,
+  readSanitizedNpmOidcDiagnostics,
   retirePromoted,
   setLatest,
   validatePackageName,
@@ -710,4 +712,65 @@ test("retirePromoted authenticates via OIDC and retries transient failures", asy
   assert.equal(postAttempts, 2);
   assert.equal(calls[1].url, `${INSIDER}-/insider/v1/retire-promoted`);
   assert.equal(calls[1].init.headers.authorization, "Bearer eyJ.oidc.retire");
+});
+
+test("extractSanitizedOidcDiagnostics keeps only allowlisted OIDC failure lines and redacts secrets", () => {
+  const fakeJwt = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJyZXBvOmRyZWFtLW51bSJ9.sig1234567890";
+  const sampleLog = [
+    "29 http fetch GET https://token.actions.githubusercontent.com/idtoken?sig=supersecret&audience=npm 200 120ms",
+    "30 http fetch POST 404 https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/@univerjs-pro%2fcollaboration-service?debug=1&token=leak 526ms",
+    `31 verbose oidc Failed token exchange request with body message: OIDC token exchange error - package not found Bearer secret-bearer ${fakeJwt} npm_abcdefghijklmno _authToken=rawsecret token="quotedsecret"`,
+    "32 verbose oidc Successfully retrieved and set token",
+    "33 silly config _authToken=should-never-appear",
+    "34 http fetch PUT 404 https://registry.npmjs.org/@univerjs-pro%2fcollaboration-service 301ms",
+  ].join("\n");
+
+  const lines = extractSanitizedOidcDiagnostics(sampleLog);
+  assert.equal(lines.length, 2);
+  assert.equal(
+    lines[0],
+    "30 http fetch POST 404 https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/@univerjs-pro%2fcollaboration-service 526ms",
+  );
+  assert.match(lines[1], /^31 verbose oidc Failed token exchange request with body message: OIDC token exchange error - package not found/);
+  assert.doesNotMatch(lines.join("\n"), /supersecret|secret-bearer|eyJhbGci|npm_abcdefghijklmno|rawsecret|quotedsecret|should-never-appear|debug=1/);
+  assert.match(lines[1], /Bearer \[REDACTED\]/);
+  assert.match(lines[1], /\[REDACTED_JWT\]/);
+  assert.match(lines[1], /\[REDACTED_TOKEN\]/);
+});
+
+test("extractSanitizedOidcDiagnostics enforces line count and line length bounds", () => {
+  const longMessage = "x".repeat(400);
+  const logText = Array.from(
+    { length: 15 },
+    (_, i) => `${i + 1} verbose oidc Failed token exchange request ${longMessage}`,
+  ).join("\n");
+
+  const lines = extractSanitizedOidcDiagnostics(logText);
+  assert.equal(lines.length, 10);
+  assert.equal(lines[0].length, 303);
+  assert.ok(lines[0].endsWith("..."));
+});
+
+test("readSanitizedNpmOidcDiagnostics reads cache _logs safely and handles missing directories", async () => {
+  const tempRoot = await mkdtemp(join(tmpdir(), "promote-npm-oidc-diag-"));
+  try {
+    assert.deepEqual(await readSanitizedNpmOidcDiagnostics(join(tempRoot, "missing")), []);
+
+    const logsDir = join(tempRoot, "_logs");
+    await mkdir(logsDir, { recursive: true });
+    await writeFile(
+      join(logsDir, "2026-12-11T00_00_00_000Z-debug-0.log"),
+      [
+        "10 http fetch POST 404 https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/demo-pkg 400ms",
+        "11 verbose oidc Failed token exchange request with body message: OIDC token exchange error - package not found",
+      ].join("\n"),
+    );
+
+    const lines = await readSanitizedNpmOidcDiagnostics(tempRoot);
+    assert.equal(lines.length, 2);
+    assert.match(lines[0], /POST 404/);
+    assert.match(lines[1], /package not found/);
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true });
+  }
 });
