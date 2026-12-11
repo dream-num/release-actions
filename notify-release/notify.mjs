@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 
 export const ALLOWED_EVENTS = ['prepare-release', 'insider-publish', 'public-promote'];
 export const ALLOWED_STATUSES = ['success', 'failure', 'cancelled'];
+export const DEFAULT_EVENTS_ENDPOINT = 'https://insider-npm-registry.univer.work/-/insider/v1/release-events';
 
 const EVENT_LABELS = {
   'prepare-release': 'Prepare Release',
@@ -97,6 +98,38 @@ export async function sendWeComMarkdown(webhookKey, markdown, fetcher = fetch) {
   }
 }
 
+export async function sendCentralReleaseEvent(endpoint, payload, env, fetcher = fetch) {
+  const oidcUrl = new URL(env.ACTIONS_ID_TOKEN_REQUEST_URL);
+  oidcUrl.searchParams.set('audience', new URL(endpoint).origin);
+  const tokenRes = await fetcher(oidcUrl.href, {
+    method: 'GET',
+    headers: {
+      authorization: `Bearer ${env.ACTIONS_ID_TOKEN_REQUEST_TOKEN}`,
+      accept: 'application/json; api-version=2.0',
+    },
+  });
+  if (!tokenRes.ok) {
+    throw new Error(`GitHub Actions OIDC token request failed with HTTP ${tokenRes.status}`);
+  }
+  const tokenBody = await tokenRes.json();
+  if (typeof tokenBody?.value !== 'string' || !tokenBody.value) {
+    throw new Error('GitHub Actions OIDC token response did not contain a token value');
+  }
+  const eventRes = await fetcher(endpoint, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${tokenBody.value}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!eventRes.ok) {
+    const text = await eventRes.text().catch(() => '');
+    throw new Error(`Central release events endpoint returned HTTP ${eventRes.status}${text ? `: ${text.slice(0, 200)}` : ''}`);
+  }
+  return eventRes.json();
+}
+
 export async function dispatchNotification(env = process.env, fetcher = fetch) {
   const event = validateEvent((env.NOTIFY_EVENT ?? '').trim());
   const status = validateStatus((env.NOTIFY_STATUS ?? '').trim());
@@ -113,7 +146,7 @@ export async function dispatchNotification(env = process.env, fetcher = fetch) {
       ? parsedCount
       : undefined;
 
-  const markdown = formatWeComMarkdown({
+  const payload = {
     event,
     status,
     product,
@@ -125,19 +158,30 @@ export async function dispatchNotification(env = process.env, fetcher = fetch) {
     reportBaseUrl: (env.NOTIFY_REPORT_BASE_URL ?? 'https://insider-npm-registry.univer.work').trim() || undefined,
     runUrl: (env.NOTIFY_RUN_URL ?? '').trim() || undefined,
     actor: (env.NOTIFY_ACTOR ?? '').trim() || undefined,
-  });
+  };
+  const markdown = formatWeComMarkdown(payload);
 
   const wecomKey =
     event === 'public-promote'
       ? (env.WECOM_PUBLIC_WEBHOOK_KEY ?? '').trim() || (env.WECOM_WEBHOOK_KEY ?? '').trim()
       : (env.WECOM_INSIDER_WEBHOOK_KEY ?? '').trim() || (env.WECOM_WEBHOOK_KEY ?? '').trim();
-  if (!wecomKey) {
-    console.warn('::warning::notify-release skipped: no notification channel secret configured for this event');
-    return { sent: false, markdown };
+
+  if (wecomKey) {
+    console.warn(
+      '::warning::Passing wecom-*-webhook-key in business workflows is deprecated; remove it and grant id-token: write to route release events centrally.',
+    );
+    await sendWeComMarkdown(wecomKey, markdown, fetcher);
+    return { sent: true, mode: 'direct-wecom', markdown };
   }
 
-  await sendWeComMarkdown(wecomKey, markdown, fetcher);
-  return { sent: true, markdown };
+  if (env.ACTIONS_ID_TOKEN_REQUEST_URL && env.ACTIONS_ID_TOKEN_REQUEST_TOKEN) {
+    const endpoint = (env.NOTIFY_EVENTS_ENDPOINT ?? DEFAULT_EVENTS_ENDPOINT).trim() || DEFAULT_EVENTS_ENDPOINT;
+    const result = await sendCentralReleaseEvent(endpoint, payload, env, fetcher);
+    return { sent: result?.delivered === true, mode: 'central-oidc', result, markdown };
+  }
+
+  console.warn('::warning::notify-release skipped: grant id-token: write for central OIDC routing (or provide a webhook secret)');
+  return { sent: false, mode: 'skipped', markdown };
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
