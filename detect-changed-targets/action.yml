@@ -1,0 +1,48 @@
+name: Detect Changed Release Targets
+description: Deterministically determine which release targets changed between per-target or shared base refs and head using a declarative path map with fail-safe semantics.
+
+inputs:
+  config:
+    description: Path to a Schema 1 JSON target path-mapping configuration file.
+    required: true
+  head-ref:
+    description: Git commit or ref representing the release candidate HEAD.
+    required: false
+    default: HEAD
+  base-ref:
+    description: Optional shared base Git commit or ref when targets share a common baseline.
+    required: false
+    default: ''
+  target-bases:
+    description: Optional JSON object mapping target names to per-target base commits (e.g. {"formula_binding":"3473cf9"}). Missing or non-ancestor bases fail safe to changed=true.
+    required: false
+    default: '{}'
+  changed-files:
+    description: Optional explicit newline-separated list or JSON array of changed files (bypasses git diff).
+    required: false
+    default: ''
+
+outputs:
+  result:
+    description: Full JSON detection report ({ head, targets, changedTargets, anyChanged }).
+    value: ${{ steps.detect.outputs.result }}
+  changed-targets:
+    description: JSON array of target names that require rebuild/release.
+    value: ${{ steps.detect.outputs.changed-targets }}
+  any-changed:
+    description: "'true' if at least one target changed, otherwise 'false'."
+    value: ${{ steps.detect.outputs.any-changed }}
+
+runs:
+  using: composite
+  steps:
+    - id: detect
+      name: Detect changed targets
+      shell: bash
+      env:
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_HEAD_REF: ${{ inputs.head-ref }}
+        INPUT_BASE_REF: ${{ inputs.base-ref }}
+        INPUT_TARGET_BASES: ${{ inputs.target-bases }}
+        INPUT_CHANGED_FILES: ${{ inputs.changed-files }}
+      run: node "${{ github.action_path }}/cli.mjs"
