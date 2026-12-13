@@ -13,5 +13,6 @@ Caller repositories reference actions via the floating major tag `@v1` (exact re
 - `tag-release`: creates and pushes an immutable annotated Git tag at a verified 40-hex `commit` SHA (idempotent if already pointing to the same commit; fails closed if pointing elsewhere).
 - `assemble-npm-batch`: assembles a Batch v1 promotion plan from a verified selection payload.
 - `detect-changed-targets`: deterministically computes which release targets changed between per-target or shared base commits and `HEAD` using a declarative JSON path map with fail-safe and coupled-group semantics.
+- `sync-insiders-sdk`: syncs upstream Univer `-insiders` SDK dependencies onto a downstream `next` integration branch via a reusable PR, auto-merging when checks pass or notifying WeCom when adaptation fixes are needed.
 
 See [AGENTS.md](AGENTS.md) for detailed inputs, caller permissions, failure handling, and the no-publish test contract.
