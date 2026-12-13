@@ -1,0 +1,86 @@
+name: Sync Insiders SDK
+description: Sync an upstream Univer insiders SDK version onto the next integration branch via a single reusable PR, auto-merging when checks pass or notifying WeCom when adaptation fixes are required.
+
+inputs:
+  version:
+    description: Exact upstream Univer insiders SemVer (e.g. 1.7.0-insiders.20261213-d792742).
+    required: true
+  product:
+    description: Product name for failure notification (e.g. univer-collaboration-sdk).
+    required: true
+  update-command:
+    description: Shell command to update upstream SDK dependencies (TARGET_VERSION is exported in env).
+    required: true
+  check-command:
+    description: Shell command to verify build, typecheck, and tests against the synced SDK.
+    required: true
+  base-branch:
+    description: Target integration branch (created from origin/main if absent).
+    required: false
+    default: next
+  sync-branch:
+    description: Reusable PR branch name for insiders sync.
+    required: false
+    default: chore/sync-insiders
+  insider-registry:
+    description: Private Insider NPM registry URL configured for @univerjs/@univerjs-pro/@univer-cli scopes.
+    required: false
+    default: https://insider-npm-registry.univer.work/
+  token:
+    description: GitHub token with contents:write and pull-requests:write.
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  merged-version:
+    description: Exact insiders version auto-merged into base-branch (empty if unchanged or check failed).
+    value: ${{ steps.sync.outputs.merged-version }}
+  merged-sha:
+    description: Commit SHA of base-branch after auto-merge.
+    value: ${{ steps.sync.outputs.merged-sha }}
+  pr-url:
+    description: Created or updated PR URL.
+    value: ${{ steps.sync.outputs.pr-url }}
+  check-passed:
+    description: "'true' if check-command passed, otherwise 'false'."
+    value: ${{ steps.sync.outputs.check-passed }}
+
+runs:
+  using: composite
+  steps:
+    - id: sync
+      name: Sync insiders SDK onto integration branch
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_BASE_BRANCH: ${{ inputs.base-branch }}
+        INPUT_SYNC_BRANCH: ${{ inputs.sync-branch }}
+        INPUT_UPDATE_COMMAND: ${{ inputs.update-command }}
+        INPUT_CHECK_COMMAND: ${{ inputs.check-command }}
+        INPUT_INSIDER_REGISTRY: ${{ inputs.insider-registry }}
+        INPUT_TOKEN: ${{ inputs.token }}
+      run: node "${{ github.action_path }}/sync.mjs"
+
+    - name: Notify Insider channel on compatibility failure
+      if: steps.sync.outputs.check-passed == 'false'
+      continue-on-error: true
+      shell: bash
+      env:
+        NOTIFY_EVENT: insider-publish
+        NOTIFY_STATUS: failure
+        NOTIFY_PRODUCT: "${{ inputs.product }} (${{ inputs.base-branch }} sync)"
+        NOTIFY_VERSION: ${{ inputs.version }}
+        NOTIFY_CHANNEL: insiders
+        NOTIFY_SUMMARY: "Upstream insiders broke compatibility on ${{ inputs.base-branch }}; adaptation PR is open for fixes."
+        NOTIFY_REPORT_BASE_URL: https://insider-npm-registry.univer.work
+        NOTIFY_RUN_URL: ${{ steps.sync.outputs.pr-url || format('{0}/{1}/actions/runs/{2}', github.server_url, github.repository, github.run_id) }}
+        NOTIFY_ACTOR: ${{ github.actor }}
+        NOTIFY_EVENTS_ENDPOINT: https://insider-npm-registry.univer.work/-/insider/v1/release-events
+      run: node "${{ github.action_path }}/../notify-release/notify.mjs"
+
+    - name: Fail when adaptation is required
+      if: steps.sync.outputs.check-passed == 'false'
+      shell: bash
+      run: |
+        echo "Insiders sync checks failed for ${{ inputs.version }}. See PR: ${{ steps.sync.outputs.pr-url }}" >&2
+        exit 1
