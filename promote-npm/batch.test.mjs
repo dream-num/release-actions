@@ -5,7 +5,13 @@ import {mkdtemp,readFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {INSIDER} from './engine.mjs';
-import {formatBatchPromotionSummary,parseBatch,runBatch,runPromotion} from './batch.mjs';
+import {
+  formatBatchPromotionSummary,
+  formatPromotionEvidenceArtifactName,
+  parseBatch,
+  runBatch,
+  runPromotion,
+} from './batch.mjs';
 
 const h=(x)=>'sha512-'+createHash('sha512').update(x).digest('base64');
 const manifest={schema:1,batchId:'sdk-cohort-1',sourceRegistry:INSIDER,packages:[
@@ -230,4 +236,64 @@ test('runPromotion bounds readPublicLatest concurrency to at most 6 in-flight re
   });
   assert.ok(maxInFlight<=6,`expected <=6 concurrent reads, got ${maxInFlight}`);
   assert.ok(maxInFlight>=2);
+});
+
+test('formatPromotionEvidenceArtifactName produces collision-free, valid artifact names across units, repos, and anchors',()=>{
+  const a=formatPromotionEvidenceArtifactName({
+    runId:'123456',
+    attempt:'1',
+    sourceRepo:'dream-num/univer-rs',
+    unit:'exchange-node',
+    version:'v0.15.2',
+  });
+  const b=formatPromotionEvidenceArtifactName({
+    runId:'123456',
+    attempt:'1',
+    sourceRepo:'dream-num/univer-rs',
+    unit:'wasm',
+    version:'0.15.2',
+  });
+  const c=formatPromotionEvidenceArtifactName({
+    runId:'123456',
+    attempt:'1',
+    sourceRepo:'dream-num/univer-cli-sdk',
+    version:'0.15.2',
+  });
+  const d=formatPromotionEvidenceArtifactName({
+    runId:'123456',
+    attempt:'1',
+    sourceRepo:'dream-num/univer-rs',
+    anchorPackage:'@univerjs-pro/exchange-node',
+    version:'0.15.2',
+  });
+  const e=formatPromotionEvidenceArtifactName({
+    runId:'123456',
+    attempt:'1',
+    sourceRepo:'dream-num/univer-rs',
+    unit:'v2-runtime',
+    version:'v1.0.0',
+  });
+
+  assert.equal(a,'public-promotion-123456-1-dream-num-univer-rs-exchange-node-0.15.2');
+  assert.equal(b,'public-promotion-123456-1-dream-num-univer-rs-wasm-0.15.2');
+  assert.equal(c,'public-promotion-123456-1-dream-num-univer-cli-sdk-0.15.2');
+  assert.equal(d,'public-promotion-123456-1-dream-num-univer-rs-univerjs-pro-exchange-node-0.15.2');
+  assert.equal(e,'public-promotion-123456-1-dream-num-univer-rs-v2-runtime-1.0.0');
+  assert.equal(new Set([a,b,c,d,e]).size,5);
+
+  for (const name of [a,b,c,d,e]) {
+    assert.match(name,/^[A-Za-z0-9._-]+$/u);
+    assert.ok(name.length<=128);
+  }
+
+  const veryLong=formatPromotionEvidenceArtifactName({
+    runId:'99999999999',
+    attempt:'2',
+    sourceRepo:'dream-num/'+'very-long-repository-name-'.repeat(3),
+    unit:'unit-'+'segment-'.repeat(8),
+    anchorPackage:'@univerjs-pro/'+'package-'.repeat(8),
+    version:'1.2.3-rc.10',
+  });
+  assert.ok(veryLong.length<=128,`expected <=128 chars, got ${veryLong.length}`);
+  assert.match(veryLong,/^[A-Za-z0-9._-]+-[a-f0-9]{8}$/u);
 });

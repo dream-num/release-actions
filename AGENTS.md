@@ -37,6 +37,14 @@
   lightweight metadata preflight (`PUT /<package>?dryRun=true`), publishes
   topologically via standard npm `PUT /<package>` using OIDC, and emits
   Schema 1 `insider-receipt.json` + `package-footprint.observation.json`.
+- **Cross-border large-tarball pull fallback (`enable-pull-fallback`, default
+  `'true'`)**: when a package exhausts transient `PUT` retries (e.g. network
+  timeout) without committing, remaining unpublished tarballs are staged to a
+  temporary GitHub Artifact (`insider-fallback-<run_id>-<attempt>[-<unit>]`),
+  and `ingest-fallback.mjs` mints a fresh OIDC token via `_shared/oidc.mjs`
+  (never static `INSIDER_TOKEN`) to invoke `POST /-/insider/v1/ingest-artifact`,
+  then writes the full `insider-receipt.json` + `package-footprint.observation.json`
+  (`transport: 'artifact-pull-fallback'`).
 - Automatically uploads the receipt artifact named
   `insider-release-v1-<version>` (or `insider-release-v1-<version>-<unit>` when
   `unit` is set) with `overwrite: ${{ github.run_attempt != '1' }}`:
@@ -87,8 +95,11 @@
   4. Persists `.promotion/batch/batch-result.json` with full provenance
      (`sourceRepo`, `sourcePrivate`, `runId`, `attempt`, `commit`, `ref`,
      `version`, `distTag`) on both success and failure so the uploaded evidence
-     artifact matches `outputs.report`. Job Summary redacts source repository
-     links whenever `sourcePrivate` is true or `ACTION_REPO_PRIVATE === 'true'`.
+     artifact (`public-promotion-<run_id>-<attempt>-<scope>`, scoped by
+     `source-repo` / `unit` / `anchor-package` / `version` to prevent HTTP 409
+     collisions across multi-unit or multi-repo runs) matches `outputs.report`.
+     Job Summary redacts source repository links whenever `sourcePrivate` is
+     true or `ACTION_REPO_PRIVATE === 'true'`.
   5. On mid-batch failure, stop immediately: accepted prior packages remain
      accepted, the failing package may be uncertain, and later packages are not
      attempted. Never assume npm batch atomicity or blindly retry.
