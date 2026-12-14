@@ -162,3 +162,57 @@ test('readBatchStats counts reused packages alongside skipped_already_published'
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('dispatchNotification auto-populates bounded failure step summary when NOTIFY_SUMMARY is omitted', async () => {
+  let sentBody = null;
+  const fetcher = async (url, init) => {
+    if (String(url).includes('/actions/runs/49310989272/jobs')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          jobs: [
+            { name: 'sync', conclusion: 'success', steps: [{ name: 'Sync', conclusion: 'success' }] },
+            {
+              name: 'publish_after_auto_merge / publish',
+              status: 'in_progress',
+              conclusion: null,
+              steps: [
+                { name: 'Checkout', conclusion: 'success' },
+                { name: 'Build and gate exact package tarballs', conclusion: 'failure' },
+              ],
+            },
+          ],
+        }),
+      };
+    }
+    if (String(url).includes('oidc-token')) {
+      return { ok: true, status: 200, json: async () => ({ value: 'oidc-jwt' }) };
+    }
+    sentBody = JSON.parse(init.body);
+    return { ok: true, status: 200, text: async () => JSON.stringify({ delivered: true }) };
+  };
+
+  const res = await dispatchNotification(
+    {
+      NOTIFY_EVENT: 'insider-publish',
+      NOTIFY_STATUS: 'failure',
+      NOTIFY_PRODUCT: 'univer-collaboration-sdk',
+      NOTIFY_VERSION: '1.7.0-insiders.20261214-987c6e7',
+      NOTIFY_EVENTS_ENDPOINT: 'https://insider-npm-registry.univer.work/-/insider/v1/release-events',
+      ACTIONS_ID_TOKEN_REQUEST_URL: 'https://token.actions.githubusercontent.com/oidc-token',
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'req-tok',
+      GITHUB_TOKEN: 'ghs_test',
+      GITHUB_REPOSITORY: 'dream-num/univer-collaboration-sdk',
+      GITHUB_RUN_ID: '49310989272',
+    },
+    fetcher,
+  );
+
+  assert.equal(res.sent, true);
+  assert.equal(
+    sentBody.summary,
+    'Failed step: publish_after_auto_merge / publish → Build and gate exact package tarballs',
+  );
+  assert.ok(res.markdown.includes('Failed step: publish_after_auto_merge / publish → Build and gate exact package tarballs'));
+});
