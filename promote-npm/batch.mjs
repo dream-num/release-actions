@@ -1,79 +1,154 @@
-import {appendFile, mkdir, writeFile} from 'node:fs/promises';
-import {join,resolve} from 'node:path';
-import {pathToFileURL} from 'node:url';
-import {assertPublishContext, INSIDER, planPromotion, preparePromotion, publishPromotion, retirePromoted, validatePackageName, validateVersion} from './engine.mjs';
+import { appendFile, mkdir, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import {
+  assertPublishContext,
+  INSIDER,
+  isValidPromotionTag,
+  planPromotion,
+  preparePromotion,
+  publishPromotion,
+  readPublicLatestTag,
+  retirePromoted,
+  validatePackageName,
+  validateVersion,
+} from './engine.mjs';
+import { deriveTargetDistTag, resolveTrustedReceipt } from './receipt.mjs';
 
 const validHash = /^sha512-[A-Za-z0-9+/]{86}==$/u;
-const tags = new Set(['latest','alpha','beta','rc','promoted']);
+
 export function parseBatch(raw) {
-  if (typeof raw !== 'string' || Buffer.byteLength(raw)>128*1024) throw Error('Batch manifest missing or too large');
-  const m=JSON.parse(raw);
-  if (m?.schema !== 1 || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/u.test(m.batchId ?? '') || m.sourceRegistry !== INSIDER ||
-      !Array.isArray(m.packages) || m.packages.length<1 || m.packages.length>100 ||
-      Object.keys(m).some(k=>!['schema','batchId','sourceRegistry','packages'].includes(k))) throw Error('Invalid batch manifest');
-  const names=new Set();
+  if (typeof raw !== 'string' || Buffer.byteLength(raw) > 128 * 1024) {
+    throw Error('Batch manifest missing or too large');
+  }
+  const m = JSON.parse(raw);
+  if (
+    m?.schema !== 1 ||
+    !/^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/u.test(m.batchId ?? '') ||
+    m.sourceRegistry !== INSIDER ||
+    !Array.isArray(m.packages) ||
+    m.packages.length < 1 ||
+    m.packages.length > 100 ||
+    Object.keys(m).some((k) => !['schema', 'batchId', 'sourceRegistry', 'packages'].includes(k))
+  ) {
+    throw Error('Invalid batch manifest');
+  }
+  const names = new Set();
   for (const p of m.packages) {
-    if (!p || Object.keys(p).some(k=>!['name','version','integrity','tag'].includes(k))) throw Error('Invalid batch package');
-    validatePackageName(p.name); validateVersion(p.version);
-    if(names.has(p.name) || !validHash.test(p.integrity ?? '') || !tags.has(p.tag) ||
-       (p.tag==='latest' && /[-+]/u.test(p.version))) throw Error('Duplicate package, invalid integrity, or invalid tag/version');
+    if (!p || Object.keys(p).some((k) => !['name', 'version', 'integrity', 'tag'].includes(k))) {
+      throw Error('Invalid batch package');
+    }
+    validatePackageName(p.name);
+    validateVersion(p.version);
+    if (
+      names.has(p.name) ||
+      !validHash.test(p.integrity ?? '') ||
+      !isValidPromotionTag(p.tag) ||
+      (p.tag === 'latest' && /[-+]/u.test(p.version))
+    ) {
+      throw Error('Duplicate package, invalid integrity, or invalid tag/version');
+    }
     names.add(p.name);
   }
   return m;
 }
-export async function runBatch({ raw, mode='validate', directory, env=process.env, deps={} }) {
-  const m=parseBatch(raw);
-  if (!['validate','submit'].includes(mode)) throw Error('Invalid batch mode');
-  if (mode==='submit') assertPublishContext(env);
-  const { plan=planPromotion, prepare=preparePromotion, publish=publishPromotion, retire=retirePromoted,
-    save=async (report)=>writeFile(join(directory,'batch-result.json'),JSON.stringify(report,null,2)+'\n') }=deps;
-  await mkdir(directory,{recursive:true});
-  const report={batchId:m.batchId,mode,phase:'validating',packages:m.packages.map(p=>({...p,status:'not_attempted'}))};
+
+export async function runBatch({ raw, mode = 'validate', directory, env = process.env, deps = {} }) {
+  const m = parseBatch(raw);
+  if (!['validate', 'submit'].includes(mode)) throw Error('Invalid batch mode');
+  if (mode === 'submit') assertPublishContext(env);
+  const {
+    plan = planPromotion,
+    prepare = preparePromotion,
+    publish = publishPromotion,
+    retire = retirePromoted,
+    save = async (report) =>
+      writeFile(join(directory, 'batch-result.json'), JSON.stringify(report, null, 2) + '\n'),
+  } = deps;
+  await mkdir(directory, { recursive: true });
+  const report = {
+    batchId: m.batchId,
+    mode,
+    phase: 'validating',
+    packages: m.packages.map((p) => ({ ...p, status: 'not_attempted' })),
+  };
   await save(report);
-  const options=[];
+  const options = [];
   try {
     // One registry plan covers the complete dependency cohort; separate one-package dry-runs do not.
-    const p=await plan({packages:m.packages.map(({name,version})=>({name,version})),env});
-    if(p?.status!=='completed'||p.dryRun!==true||p.publicRegistryWriteVerified!==false||
-       p.packageCount!==m.packages.length||!Array.isArray(p.packages)||p.packages.length!==m.packages.length) throw Error('Batch dry-run did not return an exact plan');
-    const requested=new Map(m.packages.map((x,i)=>[x.name,{x,i}]));
-    const seen=new Set();
-    for (let position=0;position<p.packages.length;position++) {
-      const entry=p.packages[position], target=requested.get(entry?.name);
-      if(!target||seen.has(entry.name)||entry.version!==target.x.version||!['publish','reuse'].includes(entry.publicVersion)) throw Error('Batch dry-run plan mismatch');
+    const p = await plan({ packages: m.packages.map(({ name, version }) => ({ name, version })), env });
+    if (
+      p?.status !== 'completed' ||
+      p.dryRun !== true ||
+      p.publicRegistryWriteVerified !== false ||
+      p.packageCount !== m.packages.length ||
+      !Array.isArray(p.packages) ||
+      p.packages.length !== m.packages.length
+    ) {
+      throw Error('Batch dry-run did not return an exact plan');
+    }
+    const requested = new Map(m.packages.map((x, i) => [x.name, { x, i }]));
+    const seen = new Set();
+    for (let position = 0; position < p.packages.length; position += 1) {
+      const entry = p.packages[position];
+      const target = requested.get(entry?.name);
+      if (
+        !target ||
+        seen.has(entry.name) ||
+        entry.version !== target.x.version ||
+        !['publish', 'reuse'].includes(entry.publicVersion)
+      ) {
+        throw Error('Batch dry-run plan mismatch');
+      }
       seen.add(entry.name);
-      options.push({i:target.i,opts:{packageName:target.x.name,version:target.x.version,latest:target.x.tag==='latest',
-        targetTag:target.x.tag,directory:join(directory,'package-'+position),env,
-        batchPlan:{...p,packageCount:1,packages:[entry]}}});
+      options.push({
+        i: target.i,
+        opts: {
+          packageName: target.x.name,
+          version: target.x.version,
+          latest: target.x.tag === 'latest',
+          targetTag: target.x.tag,
+          directory: join(directory, 'package-' + position),
+          env,
+          batchPlan: { ...p, packageCount: 1, packages: [entry] },
+        },
+      });
     }
     // Every manifest and every tarball is checked before first write; the server order is used to submit.
-    for (const {i,opts} of options) {
-      const record=await prepare(opts);
-      if(record.integrity!==m.packages[i].integrity) throw Error('Batch artifact integrity mismatch');
-      report.packages[i].status='validated';
+    for (const { i, opts } of options) {
+      const record = await prepare(opts);
+      if (record.integrity !== m.packages[i].integrity) {
+        throw Error('Batch artifact integrity mismatch');
+      }
+      report.packages[i].status = 'validated';
     }
-  } catch(error) {
-    report.phase='validation_failed'; await save(report); throw error;
+  } catch (error) {
+    report.phase = 'validation_failed';
+    await save(report);
+    throw error;
   }
-  report.phase=mode==='validate'?'validated':'submitting';
+  report.phase = mode === 'validate' ? 'validated' : 'submitting';
   await save(report);
-  if (mode==='validate') return report;
-  for (const {i,opts} of options) {
-    report.packages[i].status='attempting'; await save(report);
+  if (mode === 'validate') return report;
+  for (const { i, opts } of options) {
+    report.packages[i].status = 'attempting';
+    await save(report);
     try {
-      const result=await publish(opts);
-      report.packages[i].status=result.action;
-      report.packages[i].tagUpdated=result.tagUpdated;
-    } catch(error) {
-      report.packages[i].status='failed_or_unknown'; report.phase='incomplete';
-      await save(report); throw error;
+      const result = await publish(opts);
+      report.packages[i].status = result.action;
+      report.packages[i].tagUpdated = result.tagUpdated;
+    } catch (error) {
+      report.packages[i].status = 'failed_or_unknown';
+      report.phase = 'incomplete';
+      await save(report);
+      throw error;
     }
     await save(report);
   }
-  report.phase='submission_complete';
+  report.phase = 'submission_complete';
   try {
     const retired = await retire({
-      packages: m.packages.map(({name, version}) => ({name, version})),
+      packages: m.packages.map(({ name, version }) => ({ name, version })),
       env,
     });
     report.retirement = {
@@ -86,16 +161,100 @@ export async function runBatch({ raw, mode='validate', directory, env=process.en
     console.warn(`::warning::Public npm promotion succeeded, but Insider retirement failed: ${message}`);
     report.retirement = { status: 'failed', error: message };
   }
-  await save(report); return report;
+  await save(report);
+  return report;
+}
+
+export async function runPromotion({
+  sourceRepo,
+  version,
+  sourceWorkflow = 'release.yml',
+  publishJob = 'publish',
+  allowedRefs = 'refs/heads/main,refs/heads/release/*',
+  anchorPackage = '',
+  token,
+  mode = 'validate',
+  directory,
+  env = process.env,
+  deps = {},
+}) {
+  if (!['validate', 'submit'].includes(mode)) throw Error('Invalid promotion mode');
+  if (mode === 'submit') assertPublishContext(env);
+
+  const {
+    resolveReceipt = resolveTrustedReceipt,
+    readPublicLatest = readPublicLatestTag,
+    fetcher = fetch,
+    now = Date.now(),
+    ...batchDeps
+  } = deps;
+
+  const resolved = await resolveReceipt(
+    {
+      sourceRepo,
+      version,
+      sourceWorkflow,
+      publishJob,
+      allowedRefs,
+      anchorPackage,
+      token,
+    },
+    {
+      fetcher,
+      now,
+      callerRepository: env.GITHUB_REPOSITORY,
+      callerRepositoryId: env.GITHUB_REPOSITORY_ID,
+    },
+  );
+
+  // Only stable X.Y.Z versions need public latest readback for anti-regression checking.
+  let publicLatestVersions = [];
+  if (!resolved.version.includes('-')) {
+    publicLatestVersions = await Promise.all(
+      resolved.packages.map((pkg) => readPublicLatest(pkg.name, fetcher)),
+    );
+  }
+
+  const distTag = deriveTargetDistTag({
+    version: resolved.version,
+    ref: resolved.ref,
+    publicLatestVersions,
+  });
+
+  const manifest = {
+    schema: 1,
+    batchId: `gh-${resolved.repositoryId}-${resolved.runId}-${resolved.attempt}`,
+    sourceRegistry: INSIDER,
+    packages: resolved.packages.map((pkg) => ({ ...pkg, tag: distTag })),
+  };
+
+  const report = await runBatch({
+    raw: JSON.stringify(manifest),
+    mode,
+    directory,
+    env,
+    deps: batchDeps,
+  });
+
+  return {
+    ...report,
+    sourceRepo: resolved.sourceRepo,
+    runId: resolved.runId,
+    attempt: resolved.attempt,
+    commit: resolved.commit,
+    ref: resolved.ref,
+    version: resolved.version,
+    distTag,
+  };
 }
 
 export function formatBatchPromotionSummary(result, env = process.env) {
   const modeLabel = result.mode === 'submit' ? 'Public npm Promotion' : 'Public npm Promotion (Dry Run)';
-  const sourceRepo = (env.ACTION_SOURCE_REPO || env.GITHUB_REPOSITORY || '').trim();
-  const sourceRunId = (env.ACTION_SOURCE_RUN_ID || '').trim();
-  const sourceRunAttempt = (env.ACTION_SOURCE_RUN_ATTEMPT || '').trim();
-  const sourceCommit = (env.ACTION_SOURCE_COMMIT || '').trim();
-  const sourceRef = (env.ACTION_SOURCE_REF || '').trim();
+  const sourceRepo = (result.sourceRepo || env.ACTION_SOURCE_REPO || env.GITHUB_REPOSITORY || '').trim();
+  const sourceRunId = String(result.runId ?? env.ACTION_SOURCE_RUN_ID ?? '').trim();
+  const sourceRunAttempt = String(result.attempt ?? env.ACTION_SOURCE_RUN_ATTEMPT ?? '').trim();
+  const sourceCommit = (result.commit || env.ACTION_SOURCE_COMMIT || '').trim();
+  const sourceRef = (result.ref || env.ACTION_SOURCE_REF || '').trim();
   const isPrivate = env.ACTION_REPO_PRIVATE === 'true';
 
   const lines = [`## ${modeLabel}`, ''];
@@ -158,11 +317,36 @@ export function formatBatchPromotionSummary(result, env = process.env) {
   return `${lines.join('\n')}\n`;
 }
 
-if (process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
-    const result=await runBatch({raw:process.env.ACTION_BATCH,mode:process.env.ACTION_MODE,directory:resolve('.promotion','batch')});
-    if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT,'report='+JSON.stringify(result)+'\n');
-    if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, formatBatchPromotionSummary(result, process.env));
+    const result = await runPromotion({
+      sourceRepo: process.env.ACTION_SOURCE_REPO || process.env.GITHUB_REPOSITORY,
+      version: process.env.ACTION_VERSION,
+      sourceWorkflow: process.env.ACTION_SOURCE_WORKFLOW || 'release.yml',
+      publishJob: process.env.ACTION_PUBLISH_JOB || 'publish',
+      allowedRefs: process.env.ACTION_ALLOWED_REFS || 'refs/heads/main,refs/heads/release/*',
+      anchorPackage: process.env.ACTION_ANCHOR_PACKAGE || '',
+      token: process.env.ACTION_TOKEN,
+      mode: process.env.ACTION_MODE || 'validate',
+      directory: resolve('.promotion', 'batch'),
+    });
+    if (process.env.GITHUB_OUTPUT) {
+      await appendFile(
+        process.env.GITHUB_OUTPUT,
+        `report=${JSON.stringify(result)}\n` +
+          `version=${result.version}\n` +
+          `commit=${result.commit}\n` +
+          `run_id=${result.runId}\n` +
+          `attempt=${result.attempt}\n` +
+          `dist_tag=${result.distTag}\n`,
+      );
+    }
+    if (process.env.GITHUB_STEP_SUMMARY) {
+      await appendFile(process.env.GITHUB_STEP_SUMMARY, formatBatchPromotionSummary(result, process.env));
+    }
     console.log(JSON.stringify(result));
-  } catch(error) {console.error(error.message); process.exitCode=1;}
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
+  }
 }
