@@ -42,8 +42,8 @@ export function resolveChannelAndDistTag({channel, version, ref}) {
     return {mode: 'assert', distTag: pre[4]};
   }
   if (channel === 'insiders') {
-    require(ref === 'refs/heads/main' || ref === 'refs/heads/next',
-      `insiders snapshots must run from refs/heads/main or refs/heads/next; got ${ref}`);
+    require(ref === 'refs/heads/main',
+      `insiders snapshots must run from refs/heads/main; got ${ref}`);
     require(/-insiders(?:\.[0-9A-Za-z.-]+)?$/u.test(version),
       `insiders channel requires a -insiders.<suffix> SemVer; got ${version}`);
     return {mode: 'override', distTag: 'insiders'};
