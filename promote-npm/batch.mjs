@@ -142,7 +142,7 @@ export function formatBatchPromotionSummary(result, env = process.env) {
     const pkgUrl = `https://www.npmjs.com/package/${pkg.name}/v/${pkg.version}`;
     const digest = typeof pkg.integrity === 'string' ? `\`${pkg.integrity.slice(0, 24)}...\`` : '-';
     lines.push(
-      `| \`${pkg.name}\` | \`${pkg.version}\` | \`${pkg.tag}\` | \`${pkg.action}\` | ${digest} | [npmjs](${pkgUrl}) |`,
+      `| \`${pkg.name}\` | \`${pkg.version}\` | \`${pkg.tag}\` | \`${pkg.status}\` | ${digest} | [npmjs](${pkgUrl}) |`,
     );
   }
   lines.push('');

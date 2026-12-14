@@ -102,3 +102,42 @@ jobs:
   const findings = lintWorkflowContent('.github/workflows/release.yml', goodWorkflow, schemas);
   assert.deepEqual(findings, []);
 });
+
+test('lint-release-workflows enforces id-token: write for sync-insiders-sdk', async () => {
+  const schemas = await loadActionSchemas(actionsRoot);
+
+  const missingOidc = `
+name: Sync Insiders
+on:
+  workflow_dispatch:
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: dream-num/release-actions/sync-insiders-sdk@v1
+        with:
+          version: 1.7.0-insiders.20261214-abcdef0
+          product: univer-cli-sdk
+          update-command: echo update
+          check-command: echo check
+`;
+
+  const findings = lintWorkflowContent('.github/workflows/sync-insiders.yml', missingOidc, schemas);
+  assert.ok(
+    findings.some(
+      (f) =>
+        f.rule === 'release-actions-oidc-permission' &&
+        /sync-insiders-sdk/u.test(f.message),
+    ),
+    `Expected sync-insiders-sdk OIDC finding, got: ${JSON.stringify(findings)}`,
+  );
+
+  const withOidc = missingOidc.replace(
+    '      pull-requests: write\n',
+    '      pull-requests: write\n      id-token: write\n',
+  );
+  assert.deepEqual(lintWorkflowContent('.github/workflows/sync-insiders.yml', withOidc, schemas), []);
+});
