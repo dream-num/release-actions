@@ -16,15 +16,36 @@ const DEFAULT_UPLOAD_ATTEMPTS = 2;
 const PREFLIGHT_CONCURRENCY = 6;
 const PUBLIC_NPM_REGISTRY = 'https://registry.npmjs.org/';
 const EXACT_SEMVER_RE = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/u;
+const RELEASE_BRANCH_RE = /^refs\/heads\/release\/([A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*)$/u;
+const UNIT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
+
+export function normalizeReleaseUnit(raw) {
+  if (raw === undefined || raw === null || raw === '') return '';
+  require(typeof raw === 'string', 'Invalid release unit');
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  require(UNIT_PATTERN.test(trimmed), `Invalid release unit "${raw}": expected 1-64 chars matching [A-Za-z0-9._-]`);
+  return trimmed;
+}
+
+export function formatReceiptArtifactName(version, unit = '') {
+  validateVersion(version);
+  const normalizedUnit = normalizeReleaseUnit(unit);
+  return normalizedUnit ? `insider-release-v1-${version}-${normalizedUnit}` : `insider-release-v1-${version}`;
+}
 
 export function resolveChannelAndDistTag({channel, version, ref}) {
   validateVersion(version);
   require(typeof ref === 'string' && /^refs\/heads\/[A-Za-z0-9_./-]+$/u.test(ref),
     `Release must run from a Git branch ref; got ${ref ?? '<empty>'}`);
   if (channel === 'candidate') {
-    require(ref === 'refs/heads/main' || ref.startsWith('refs/heads/release/'),
+    const releaseBranchMatch = RELEASE_BRANCH_RE.exec(ref);
+    require(ref === 'refs/heads/main' || Boolean(releaseBranchMatch),
       `candidate releases must run from refs/heads/main or refs/heads/release/*; got ${ref}`);
     if (/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/u.test(version)) {
+      if (releaseBranchMatch) {
+        return {distTag: `release-${releaseBranchMatch[1].replace(/\//gu, '-')}`};
+      }
       return {distTag: 'latest'};
     }
     const pre = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-(rc|beta|alpha)\.[0-9A-Za-z.-]+$/u.exec(version);
@@ -376,6 +397,7 @@ export async function publishPrepackedTarballs({
   channel,
   version,
   workingDirectory = '.',
+  unit = '',
   token,
   repo,
   runId,
@@ -396,7 +418,9 @@ export async function publishPrepackedTarballs({
   require(relDir !== '' && relDir !== '..' && !relDir.startsWith(`..${sep}`),
     `tarballs-dir escapes workspace: ${trimmedDir}`);
 
+  const normalizedUnit = normalizeReleaseUnit(unit);
   const {distTag} = resolveChannelAndDistTag({channel, version, ref});
+  const receiptArtifactName = formatReceiptArtifactName(version, normalizedUnit);
   require(typeof token === 'string' && token.trim().length > 0, 'Insider OIDC token is required');
   require(typeof repo === 'string' && repoPattern.test(repo), 'Invalid GITHUB_REPOSITORY');
   const numericRunId = Number(runId);
@@ -480,7 +504,9 @@ export async function publishPrepackedTarballs({
     packages: ordered.map(({name, version: v, integrity}) => ({name, version: v, integrity})),
   };
 
-  const receiptDir = join(root, '.release', 'receipt');
+  const receiptDir = normalizedUnit
+    ? join(root, '.release', 'receipt', normalizedUnit)
+    : join(root, '.release', 'receipt');
   await mkdir(receiptDir, {recursive: true});
   const receiptPath = join(receiptDir, 'insider-receipt.json');
   await writeFile(receiptPath, JSON.stringify(receipt, null, 2) + '\n', 'utf8');
@@ -504,6 +530,7 @@ export async function publishPrepackedTarballs({
     receipt,
     receiptPath,
     receiptDir,
+    receiptArtifactName,
     footprintPath,
     footprints: ordered,
     distTag,
@@ -548,6 +575,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       channel: process.env.PUBLISH_CHANNEL,
       version: process.env.PUBLISH_VERSION,
       workingDirectory: process.env.PUBLISH_WORKING_DIRECTORY || '.',
+      unit: process.env.PUBLISH_UNIT || '',
       token: resolvedToken,
       repo: process.env.GITHUB_REPOSITORY,
       runId: process.env.GITHUB_RUN_ID,
@@ -564,6 +592,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         process.env.GITHUB_OUTPUT,
         `receipt_path=${result.receiptPath}\n` +
         `receipt_dir=${receiptDir}\n` +
+        `receipt_artifact_name=${result.receiptArtifactName}\n` +
         `dist_tag=${result.distTag}\n` +
         `version=${result.version}\n`,
       );

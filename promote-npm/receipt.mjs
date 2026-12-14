@@ -5,8 +5,11 @@ import { validatePackageName, validateVersion } from './engine.mjs';
 
 const GITHUB_API = 'https://api.github.com';
 const RECEIPT_LIMIT = 64 * 1024;
+const JSON_BODY_LIMIT = 4 * 1024 * 1024;
+const PAGE_SIZE = 30;
+const MAX_ARTIFACT_PAGES = 5;
 const MAX_RUN_PAGES = 5;
-const MAX_UNMATCHED_INSPECTIONS = 25;
+const MAX_JOB_PAGES = 5;
 
 const safeID = (value) => typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 const repositoryPattern = /^[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+$/u;
@@ -18,7 +21,8 @@ const allowedBranchPattern = /^refs\/heads\/(?:[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-
 const stableSemverPattern = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/u;
 const promotablePrereleasePattern =
   /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-(alpha|beta|rc)\.[0-9A-Za-z.-]+$/u;
-const releaseBranchPattern = /^refs\/heads\/release\/([A-Za-z0-9._-]+)$/u;
+const releaseBranchPattern = /^refs\/heads\/release\/([A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*)$/u;
+const unitPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
 
 const sha256 = (data) => 'sha256:' + createHash('sha256').update(data).digest('hex');
 const require = (ok, message) => {
@@ -31,6 +35,21 @@ const keysAre = (value, keys) =>
   Object.keys(value).length === keys.length &&
   keys.every((key) => Object.hasOwn(value, key));
 const validDate = (value) => typeof value === 'string' && Number.isFinite(Date.parse(value));
+
+export function normalizeReleaseUnit(raw) {
+  if (raw === undefined || raw === null || raw === '') return '';
+  require(typeof raw === 'string', 'Invalid release unit');
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  require(unitPattern.test(trimmed), `Invalid release unit "${raw}": expected 1-64 chars matching [A-Za-z0-9._-]`);
+  return trimmed;
+}
+
+export function formatReceiptArtifactName(version, unit = '') {
+  validateVersion(version);
+  const normalizedUnit = normalizeReleaseUnit(unit);
+  return normalizedUnit ? `insider-release-v1-${version}-${normalizedUnit}` : `insider-release-v1-${version}`;
+}
 
 export function normalizePromotableVersion(raw) {
   require(typeof raw === 'string' && raw.trim().length > 0, 'version is required');
@@ -100,6 +119,17 @@ export function compareSemver(a, b) {
   return 0;
 }
 
+export function deriveExpectedInsiderDistTag({ version, ref }) {
+  const normalized = normalizePromotableVersion(version);
+  const pre = promotablePrereleasePattern.exec(normalized);
+  if (pre) return pre[4];
+  const branchMatch = typeof ref === 'string' ? releaseBranchPattern.exec(ref) : null;
+  if (branchMatch) {
+    return `release-${branchMatch[1].replace(/\//gu, '-')}`;
+  }
+  return 'latest';
+}
+
 export function deriveTargetDistTag({ version, ref, publicLatestVersions = [] }) {
   const normalized = normalizePromotableVersion(version);
   const pre = promotablePrereleasePattern.exec(normalized);
@@ -124,7 +154,7 @@ export function deriveTargetDistTag({ version, ref, publicLatestVersions = [] })
 
   const branchMatch = typeof ref === 'string' ? releaseBranchPattern.exec(ref) : null;
   if (branchMatch) {
-    return `release-${branchMatch[1]}`;
+    return `release-${branchMatch[1].replace(/\//gu, '-')}`;
   }
 
   throw Error(
@@ -173,12 +203,15 @@ export async function resolveTrustedReceipt(
     sourceWorkflow = 'release.yml',
     publishJob = 'publish',
     allowedRefs: rawAllowedRefs = 'refs/heads/main,refs/heads/release/*',
+    unit: rawUnit = '',
     anchorPackage = '',
     token,
   },
   { fetcher = fetch, now = Date.now(), callerRepository, callerRepositoryId } = {},
 ) {
   const version = normalizePromotableVersion(rawVersion);
+  const unit = normalizeReleaseUnit(rawUnit);
+  const artifactName = formatReceiptArtifactName(version, unit);
   require(
     typeof sourceRepo === 'string' &&
       repositoryPattern.test(sourceRepo) &&
@@ -227,7 +260,7 @@ export async function resolveTrustedReceipt(
   async function json(path) {
     const result = await request(GITHUB_API + path, { headers });
     require(result.status === 200, `GitHub source API returned HTTP ${result.status} for ${path}`);
-    const bytes = await readBody(result, 1024 * 1024);
+    const bytes = await readBody(result, JSON_BODY_LIMIT);
     try {
       return JSON.parse(bytes);
     } catch {
@@ -255,12 +288,62 @@ export async function resolveTrustedReceipt(
       workflowRecord?.path === workflowPath && safeID(workflowRecord.id),
       'GitHub did not confirm the exact source workflow',
     );
-    return { repositoryId: repo.id, ownerId: repo.owner.id, workflowId: workflowRecord.id };
+    return {
+      repositoryId: repo.id,
+      ownerId: repo.owner.id,
+      workflowId: workflowRecord.id,
+      sourcePrivate: Boolean(repo.private),
+    };
   }
 
   const source = await sourceIdentity();
 
-  async function listCandidateRuns() {
+  async function listMatchingArtifacts() {
+    const found = new Map();
+    for (let page = 1; page <= MAX_ARTIFACT_PAGES; page += 1) {
+      const path =
+        root +
+        '/actions/artifacts?' +
+        new URLSearchParams({
+          name: artifactName,
+          per_page: String(PAGE_SIZE),
+          page: String(page),
+        });
+      const result = await json(path);
+      require(Array.isArray(result?.artifacts), 'Artifact list is invalid');
+      for (const artifact of result.artifacts) {
+        if (!safeID(artifact?.id) || found.has(artifact.id)) continue;
+        if (
+          artifact.name !== artifactName ||
+          artifact.expired !== false ||
+          !validDate(artifact.expires_at) ||
+          Date.parse(artifact.expires_at) <= now ||
+          !validDate(artifact.created_at) ||
+          !safeID(artifact.size_in_bytes) ||
+          artifact.size_in_bytes > RECEIPT_LIMIT ||
+          typeof artifact.digest !== 'string' ||
+          !digestPattern.test(artifact.digest) ||
+          !safeID(artifact.workflow_run?.id) ||
+          artifact.workflow_run.repository_id !== source.repositoryId ||
+          artifact.workflow_run.head_repository_id !== source.repositoryId ||
+          typeof artifact.workflow_run.head_branch !== 'string' ||
+          typeof artifact.workflow_run.head_sha !== 'string' ||
+          !shaPattern.test(artifact.workflow_run.head_sha)
+        ) {
+          continue;
+        }
+        const fullRef = 'refs/heads/' + artifact.workflow_run.head_branch;
+        if (!matchesAllowedRef(fullRef, allowedRefs)) continue;
+        found.set(artifact.id, artifact);
+      }
+      if (result.artifacts.length < PAGE_SIZE) break;
+    }
+    return [...found.values()].sort(
+      (a, b) => Date.parse(b.created_at) - Date.parse(a.created_at) || b.id - a.id,
+    );
+  }
+
+  async function listWorkflowRunsForCommit(headSha, headBranch) {
     const found = new Map();
     for (let page = 1; page <= MAX_RUN_PAGES; page += 1) {
       const runsPath =
@@ -268,42 +351,62 @@ export async function resolveTrustedReceipt(
         '/actions/workflows/' +
         source.workflowId +
         '/runs?' +
-        new URLSearchParams({ event: 'workflow_dispatch', per_page: '100', page: String(page) });
+        new URLSearchParams({
+          event: 'workflow_dispatch',
+          head_sha: headSha,
+          per_page: String(PAGE_SIZE),
+          page: String(page),
+        });
       const result = await json(runsPath);
       require(Array.isArray(result?.workflow_runs), 'Branch run list is invalid');
       for (const run of result.workflow_runs) {
-        if (typeof run?.head_branch !== 'string') continue;
-        const fullRef = 'refs/heads/' + run.head_branch;
-        if (!matchesAllowedRef(fullRef, allowedRefs)) continue;
+        if (safeID(run?.id) && found.has(run.id)) continue;
+        if (typeof run?.head_branch !== 'string' || run.head_branch !== headBranch) continue;
+        if (run.path !== workflowPath) continue;
         require(
           safeID(run.id) &&
             safeID(run.run_attempt) &&
             typeof run.head_sha === 'string' &&
+            run.head_sha === headSha &&
             shaPattern.test(run.head_sha) &&
-            run.path === workflowPath &&
             run.workflow_id === source.workflowId &&
             run.event === 'workflow_dispatch' &&
             run.repository?.id === source.repositoryId &&
             run.repository.full_name === sourceRepo &&
             run.head_repository?.id === source.repositoryId &&
             run.head_repository.full_name === sourceRepo &&
-            validDate(run.created_at) &&
-            !found.has(run.id),
-          'Branch run list contains unverified or duplicate candidates',
+            validDate(run.created_at),
+          'Branch run list contains unverified candidates',
         );
         found.set(run.id, run);
       }
-      if (result.workflow_runs.length < 100) break;
+      if (result.workflow_runs.length < PAGE_SIZE) break;
     }
-    return [...found.values()].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+    return [...found.values()].sort(
+      (a, b) => Date.parse(b.created_at) - Date.parse(a.created_at) || b.id - a.id,
+    );
   }
 
-  const versionTitleRegex = new RegExp(
-    `(^|[^0-9A-Za-z._-])${version.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}($|[^0-9A-Za-z._-])`,
-    'u',
-  );
-  const titleMentionsVersion = (run) =>
-    typeof run.display_title === 'string' && versionTitleRegex.test(run.display_title);
+  async function listAttemptJobs(base, attempt) {
+    const found = new Map();
+    let totalCount = null;
+    for (let page = 1; page <= MAX_JOB_PAGES; page += 1) {
+      const result = await json(
+        `${base}/attempts/${attempt}/jobs?` + new URLSearchParams({ per_page: '100', page: String(page) }),
+      );
+      require(Array.isArray(result?.jobs), 'Source job list is invalid');
+      if (totalCount === null && typeof result.total_count === 'number') {
+        totalCount = result.total_count;
+      }
+      for (const job of result.jobs) {
+        const key = safeID(job?.id) ? job.id : `${page}:${found.size}`;
+        if (!found.has(key)) found.set(key, job);
+      }
+      if (result.jobs.length < 100 || (totalCount !== null && found.size >= totalCount)) break;
+    }
+    require(totalCount !== null && found.size === totalCount, 'Source job list is incomplete');
+    return [...found.values()];
+  }
 
   async function downloadVerifiedArtifactZip(artifact) {
     const dlRes = await request(GITHUB_API + root + '/actions/artifacts/' + artifact.id + '/zip', {
@@ -344,62 +447,54 @@ export async function resolveTrustedReceipt(
     return true;
   }
 
-  const seen = await listCandidateRuns();
-  const eligible = seen.filter((run) => !(run.status === 'completed' && run.conclusion === 'cancelled'));
-  const titledMatches = eligible.filter(titleMentionsVersion);
-  const toInspect = titledMatches.length > 0 ? titledMatches : eligible.slice(0, MAX_UNMATCHED_INSPECTIONS);
-
+  const candidateArtifacts = await listMatchingArtifacts();
   let chosen;
-  for (const run of toInspect) {
-    if (run.status !== 'completed' || run.conclusion !== 'success') {
-      if (titleMentionsVersion(run)) {
-        throw Error(
-          `Newest release run #${run.id} for version ${version} did not succeed (status=${run.status}, conclusion=${run.conclusion}); no older release selected`,
-        );
-      }
-      continue;
-    }
-    const artifactName = 'insider-release-v1-' + run.run_attempt;
-    const artifacts = await json(root + '/actions/runs/' + run.id + '/artifacts?per_page=100&name=' + artifactName);
-    const artifact = artifacts?.artifacts?.[0];
+
+  for (const artifact of candidateArtifacts) {
+    const run = await json(root + '/actions/runs/' + artifact.workflow_run.id);
     if (
-      !(
-        artifacts?.total_count === 1 &&
-        artifact?.name === artifactName &&
-        safeID(artifact.id) &&
-        artifact.expired === false &&
-        validDate(artifact.expires_at) &&
-        Date.parse(artifact.expires_at) > now &&
-        safeID(artifact.size_in_bytes) &&
-        artifact.size_in_bytes <= RECEIPT_LIMIT &&
-        typeof artifact.digest === 'string' &&
-        digestPattern.test(artifact.digest)
-      )
+      run?.workflow_id !== source.workflowId ||
+      run?.path !== workflowPath ||
+      run?.event !== 'workflow_dispatch' ||
+      run?.repository?.id !== source.repositoryId ||
+      run?.repository?.full_name !== sourceRepo ||
+      run?.head_repository?.id !== source.repositoryId ||
+      run?.head_repository?.full_name !== sourceRepo ||
+      typeof run?.head_branch !== 'string' ||
+      !matchesAllowedRef('refs/heads/' + run.head_branch, allowedRefs)
     ) {
-      if (titleMentionsVersion(run)) {
-        throw Error(
-          `Newest release run #${run.id} for version ${version} has no valid non-expired receipt artifact "${artifactName}"; no older release selected`,
-        );
-      }
       continue;
     }
+    if (run.status === 'completed' && run.conclusion === 'cancelled') {
+      continue;
+    }
+
     const zip = await downloadVerifiedArtifactZip(artifact);
     const receipt = readReceiptZip(zip);
-    if (receiptMatchesSelection(receipt)) {
-      chosen = run;
-      break;
+    if (!receiptMatchesSelection(receipt)) {
+      continue;
     }
+
+    if (run.status !== 'completed' || run.conclusion !== 'success') {
+      throw Error(
+        `Newest release run #${run.id} for version ${version} did not succeed (status=${run.status}, conclusion=${run.conclusion}); no older release selected`,
+      );
+    }
+
+    chosen = { run, artifact, receipt };
+    break;
   }
 
   require(
     chosen,
     `No successful publishing run in ${sourceRepo} (${workflowPath}) matched version ${version}` +
+      (unit ? ` (unit ${unit})` : '') +
       (anchor ? ` containing anchor package ${anchor}` : '') +
       ` on allowed refs [${allowedRefs.join(', ')}]`,
   );
 
-  const runId = chosen.id;
-  const expectedRef = 'refs/heads/' + chosen.head_branch;
+  const runId = chosen.run.id;
+  const expectedRef = 'refs/heads/' + chosen.run.head_branch;
   const base = root + '/actions/runs/' + runId;
 
   function verifyRunRecord(run) {
@@ -413,7 +508,7 @@ export async function resolveTrustedReceipt(
         run.path === workflowPath &&
         run.workflow_id === source.workflowId &&
         run.event === 'workflow_dispatch' &&
-        run.head_branch === chosen.head_branch &&
+        run.head_branch === chosen.run.head_branch &&
         typeof run.head_sha === 'string' &&
         shaPattern.test(run.head_sha),
       'Source run does not match the trusted producer',
@@ -425,18 +520,13 @@ export async function resolveTrustedReceipt(
     return run;
   }
 
-  const latest = verifyRunRecord(await json(base));
+  const latest = verifyRunRecord(chosen.run);
   const attempt = latest.run_attempt;
-  require(
-    latest.head_sha === chosen.head_sha && attempt === chosen.run_attempt,
-    'Selected release run changed before verification',
-  );
   const exact = verifyRunRecord(await json(base + '/attempts/' + attempt));
   require(exact.run_attempt === attempt && exact.head_sha === latest.head_sha, 'Source attempt changed');
 
-  const jobs = await json(base + '/attempts/' + attempt + '/jobs?per_page=100');
-  require(Array.isArray(jobs?.jobs) && jobs.jobs.length === jobs.total_count, 'Source job list is incomplete');
-  const jobMatches = jobs.jobs.filter((j) => j.name === publishJob);
+  const jobs = await listAttemptJobs(base, attempt);
+  const jobMatches = jobs.filter((j) => j.name === publishJob);
   require(
     jobMatches.length === 1 &&
       jobMatches[0].run_attempt === attempt &&
@@ -448,14 +538,17 @@ export async function resolveTrustedReceipt(
   );
   const job = jobMatches[0];
 
-  const artifactName = 'insider-release-v1-' + attempt;
-  const artifactResult = await json(base + '/artifacts?per_page=100&name=' + artifactName);
+  const artifactResult = await json(
+    base + '/artifacts?' + new URLSearchParams({ per_page: String(PAGE_SIZE), name: artifactName }),
+  );
   const artifact = artifactResult?.artifacts?.[0];
   require(
     artifactResult?.total_count === 1 &&
       Array.isArray(artifactResult.artifacts) &&
       artifactResult.artifacts.length === 1 &&
       artifact?.name === artifactName &&
+      artifact.id === chosen.artifact.id &&
+      artifact.digest === chosen.artifact.digest &&
       safeID(artifact.id) &&
       artifact.expired === false &&
       validDate(artifact.expires_at) &&
@@ -475,8 +568,8 @@ export async function resolveTrustedReceipt(
     'Expected one current source receipt with verified artifact identity',
   );
 
-  const zip = await downloadVerifiedArtifactZip(artifact);
-  const receipt = readReceiptZip(zip);
+  // Reuse the already SHA-256-verified receipt parsed during candidate selection.
+  const receipt = chosen.receipt;
   require(
     keysAre(receipt, ['schema', 'repo', 'runId', 'attempt', 'ref', 'commit', 'packages']) &&
       receipt.schema === 1 &&
@@ -512,30 +605,45 @@ export async function resolveTrustedReceipt(
     require(seenNames.has(anchor), `Receipt does not contain required anchor package ${anchor}`);
   }
 
-  // Anti-TOCTOU re-verification
+  // Anti-regression for same commit + Anti-TOCTOU re-verification
+  const commitRuns = await listWorkflowRunsForCommit(exact.head_sha, exact.head_branch);
+  const runIdx = commitRuns.findIndex((r) => r.id === runId);
+  require(runIdx !== -1, 'Selected branch run disappeared during verification');
+  const newerCommitConflict = commitRuns
+    .slice(0, runIdx)
+    .find((r) => !(r.status === 'completed' && r.conclusion === 'cancelled'));
+  if (newerCommitConflict) {
+    throw Error(
+      `Newer release run #${newerCommitConflict.id} for commit ${exact.head_sha} exists (status=${newerCommitConflict.status}, conclusion=${newerCommitConflict.conclusion}); no older release selected`,
+    );
+  }
+
   const current = verifyRunRecord(await json(base));
   require(
     current.run_attempt === attempt && current.head_sha === exact.head_sha,
     'Source attempt changed during verification',
   );
-  const finalRuns = await listCandidateRuns();
-  const idx = finalRuns.findIndex((r) => r.id === runId);
-  require(idx !== -1, 'Selected branch run disappeared during verification');
-  const newerConflict = finalRuns
-    .slice(0, idx)
-    .some((r) => !(r.status === 'completed' && r.conclusion === 'cancelled') && titleMentionsVersion(r));
-  require(!newerConflict, 'A newer release run for this version appeared during verification');
+
+  const finalArtifacts = await listMatchingArtifacts();
+  const artifactIdx = finalArtifacts.findIndex((a) => a.id === artifact.id);
+  require(artifactIdx !== -1, 'Selected receipt artifact disappeared during verification');
+  const newerArtifactAppeared = finalArtifacts
+    .slice(0, artifactIdx)
+    .some((a) => !candidateArtifacts.some((prev) => prev.id === a.id));
+  require(!newerArtifactAppeared, 'A newer release receipt for this version appeared during verification');
 
   const currentSource = await sourceIdentity();
   require(
     currentSource.repositoryId === source.repositoryId &&
       currentSource.ownerId === source.ownerId &&
-      currentSource.workflowId === source.workflowId,
+      currentSource.workflowId === source.workflowId &&
+      currentSource.sourcePrivate === source.sourcePrivate,
     'Source repository or workflow identity changed during verification',
   );
 
   return {
     sourceRepo,
+    sourcePrivate: source.sourcePrivate,
     repositoryId: source.repositoryId,
     version,
     commit: exact.head_sha,

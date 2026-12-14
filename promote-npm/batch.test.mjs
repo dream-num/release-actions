@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {createHash} from 'node:crypto';
-import {mkdtemp,rm} from 'node:fs/promises';
+import {mkdtemp,readFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {INSIDER} from './engine.mjs';
@@ -93,8 +93,9 @@ test('runPromotion resolves receipt, derives maintenance release-* dist-tag on h
     return {status:'completed',dryRun:true,publicRegistryWriteVerified:false,packageCount:1,
       packages:[{name:pkg.name,version:pkg.version,publicVersion:'publish'}]};
   };
-  f.deps.prepare=async ({targetTag})=>{
+  f.deps.prepare=async ({targetTag,insiderTag})=>{
     assert.equal(targetTag,'release-0.15');
+    assert.equal(insiderTag,'release-0.15');
     return {integrity:pkg.integrity};
   };
   const result=await runPromotion({
@@ -107,6 +108,7 @@ test('runPromotion resolves receipt, derives maintenance release-* dist-tag on h
       ...f.deps,
       resolveReceipt:async ()=>({
         sourceRepo:'dream-num/example-sdk',
+        sourcePrivate:false,
         repositoryId:1001,
         version:'0.15.2',
         commit:'a'.repeat(40),
@@ -124,4 +126,108 @@ test('runPromotion resolves receipt, derives maintenance release-* dist-tag on h
   assert.equal(result.runId,777);
   assert.equal(result.attempt,2);
   assert.equal(result.version,'0.15.2');
+});
+
+test('B3: formatBatchPromotionSummary redacts private sourceRepo even when caller repo is public',()=>{
+  const md=formatBatchPromotionSummary({
+    mode:'submit',
+    sourceRepo:'dream-num/univer-pro',
+    sourcePrivate:true,
+    runId:888,
+    attempt:1,
+    commit:'b'.repeat(40),
+    ref:'refs/heads/main',
+    packages:[{name:'@univerjs-pro/core',version:'1.0.0',tag:'latest',status:'submitted',integrity:h('pro')}],
+  },{ACTION_REPO_PRIVATE:'false'});
+  assert.doesNotMatch(md,/https:\/\/github\.com\/dream-num\/univer-pro/);
+  assert.match(md,/`dream-num\/univer-pro`/);
+  assert.match(md,/`run 888 \(attempt 1\)`/);
+});
+
+test('B4: runPromotion writes complete provenance metadata to batch-result.json on disk',async t=>{
+  const f=await setup(t);
+  const pkg={name:'@synthetic/cli',version:'1.2.0',integrity:h('cli-120')};
+  // Use default disk save instead of in-memory spy
+  delete f.deps.save;
+  f.deps.plan=async ()=>({status:'completed',dryRun:true,publicRegistryWriteVerified:false,packageCount:1,
+    packages:[{name:pkg.name,version:pkg.version,publicVersion:'publish'}]});
+  let seenInsiderTag;
+  f.deps.prepare=async ({targetTag,insiderTag})=>{
+    assert.equal(targetTag,'latest');
+    seenInsiderTag=insiderTag;
+    return {integrity:pkg.integrity};
+  };
+  const result=await runPromotion({
+    sourceRepo:'dream-num/private-sdk',
+    version:'1.2.0',
+    mode:'validate',
+    directory:f.directory,
+    env,
+    deps:{
+      ...f.deps,
+      resolveReceipt:async ()=>({
+        sourceRepo:'dream-num/private-sdk',
+        sourcePrivate:true,
+        repositoryId:2002,
+        version:'1.2.0',
+        commit:'c'.repeat(40),
+        runId:999,
+        attempt:3,
+        ref:'refs/heads/release/core/1.2',
+        packages:[pkg],
+      }),
+      readPublicLatest:async ()=>'1.1.0',
+    },
+  });
+  assert.equal(seenInsiderTag,'release-core-1.2');
+  const onDisk=JSON.parse(await readFile(join(f.directory,'batch-result.json'),'utf8'));
+  assert.deepEqual(onDisk,result);
+  assert.equal(onDisk.sourceRepo,'dream-num/private-sdk');
+  assert.equal(onDisk.sourcePrivate,true);
+  assert.equal(onDisk.runId,999);
+  assert.equal(onDisk.attempt,3);
+  assert.equal(onDisk.commit,'c'.repeat(40));
+  assert.equal(onDisk.ref,'refs/heads/release/core/1.2');
+  assert.equal(onDisk.version,'1.2.0');
+  assert.equal(onDisk.distTag,'latest');
+});
+
+test('runPromotion bounds readPublicLatest concurrency to at most 6 in-flight requests',async t=>{
+  const f=await setup(t);
+  const pkgs=Array.from({length:15},(_,i)=>({name:`@synthetic/pkg-${i}`,version:'2.0.0',integrity:h(`p-${i}`)}));
+  f.deps.plan=async ()=>({status:'completed',dryRun:true,publicRegistryWriteVerified:false,packageCount:pkgs.length,
+    packages:pkgs.map(({name,version})=>({name,version,publicVersion:'publish'}))});
+  f.deps.prepare=async ({packageName})=>({integrity:pkgs.find(x=>x.name===packageName).integrity});
+  let inFlight=0;
+  let maxInFlight=0;
+  await runPromotion({
+    sourceRepo:'dream-num/example-sdk',
+    version:'2.0.0',
+    mode:'validate',
+    directory:f.directory,
+    env,
+    deps:{
+      ...f.deps,
+      resolveReceipt:async ()=>({
+        sourceRepo:'dream-num/example-sdk',
+        sourcePrivate:false,
+        repositoryId:1001,
+        version:'2.0.0',
+        commit:'d'.repeat(40),
+        runId:123,
+        attempt:1,
+        ref:'refs/heads/main',
+        packages:pkgs,
+      }),
+      readPublicLatest:async ()=>{
+        inFlight+=1;
+        maxInFlight=Math.max(maxInFlight,inFlight);
+        await new Promise((r)=>setTimeout(r,5));
+        inFlight-=1;
+        return '1.9.0';
+      },
+    },
+  });
+  assert.ok(maxInFlight<=6,`expected <=6 concurrent reads, got ${maxInFlight}`);
+  assert.ok(maxInFlight>=2);
 });

@@ -4,13 +4,17 @@ import { createHash } from 'node:crypto';
 import test from 'node:test';
 import {
   compareSemver,
+  deriveExpectedInsiderDistTag,
   deriveTargetDistTag,
+  formatReceiptArtifactName,
   normalizePromotableVersion,
+  normalizeReleaseUnit,
   parseAllowedRefs,
   resolveTrustedReceipt,
 } from './receipt.mjs';
 
 const sha = 'a'.repeat(40);
+const sha2 = 'b'.repeat(40);
 const hash512 = (x) => 'sha512-' + createHash('sha512').update(x).digest('base64');
 const sha256 = (buf) => 'sha256:' + createHash('sha256').update(buf).digest('hex');
 
@@ -35,11 +39,13 @@ sys.stdout.buffer.write(buf.getvalue())
 function makeMockGitHub({
   repo = 'dream-num/example-sdk',
   repoId = 1001,
+  repoPrivate = false,
   ownerId = 500,
   workflow = 'release.yml',
   workflowId = 2002,
   publishJob = 'publish',
   runs = [],
+  artifacts = null,
   artifactsByRun = {},
   jobsByRun = {},
   zipsByArtifact = {},
@@ -49,11 +55,20 @@ function makeMockGitHub({
   const workflowPath = `.github/workflows/${workflow}`;
   const seenUrls = [];
   let runChecks = 0;
+  let zipDownloads = 0;
 
-  const fetcher = async (url, opts = {}) => {
+  const allArtifactsFlat = () =>
+    artifacts
+      ? Array.isArray(artifacts[0])
+        ? artifacts.flat()
+        : artifacts
+      : Object.values(artifactsByRun).flat();
+
+  const fetcher = async (url) => {
     const u = new URL(String(url));
     seenUrls.push(u.pathname + u.search);
     if (u.hostname === 'storage.blob.core.windows.net') {
+      zipDownloads += 1;
       const id = Number(u.pathname.slice(1));
       const zip = zipsByArtifact[id];
       return zip ? new Response(zip, { status: 200 }) : new Response('not found', { status: 404 });
@@ -63,17 +78,31 @@ function makeMockGitHub({
     if (path === `/repos/${repo}`) {
       const override = mutateOnRecheck?.repo?.();
       return Response.json(
-        override ?? { id: repoId, full_name: repo, owner: { login: owner, id: ownerId } },
+        override ?? { id: repoId, full_name: repo, private: repoPrivate, owner: { login: owner, id: ownerId } },
       );
     }
     if (path === `/repos/${repo}/actions/workflows/${encodeURIComponent(workflow)}`) {
       return Response.json({ id: workflowId, path: workflowPath });
     }
+    if (path === `/repos/${repo}/actions/artifacts`) {
+      const nameFilter = u.searchParams.get('name');
+      const page = Number(u.searchParams.get('page') || '1');
+      const baseList = Array.isArray(artifacts?.[0])
+        ? (artifacts[page - 1] ?? [])
+        : page === 1
+          ? allArtifactsFlat()
+          : [];
+      const extra = page === 1 ? (mutateOnRecheck?.artifacts?.() ?? []) : [];
+      const filtered = [...extra, ...baseList].filter((a) => !nameFilter || a.name === nameFilter);
+      return Response.json({ total_count: filtered.length, artifacts: filtered });
+    }
     if (path === `/repos/${repo}/actions/workflows/${workflowId}/runs`) {
       const page = Number(u.searchParams.get('page') || '1');
+      const headSha = u.searchParams.get('head_sha');
       const pageRuns = Array.isArray(runs[0]) ? (runs[page - 1] ?? []) : page === 1 ? runs : [];
-      const extra = mutateOnRecheck?.runs?.() ?? [];
-      return Response.json({ workflow_runs: page === 1 ? [...extra, ...pageRuns] : pageRuns });
+      const extra = page === 1 ? (mutateOnRecheck?.runs?.() ?? []) : [];
+      const combined = [...extra, ...pageRuns].filter((r) => !headSha || r.head_sha === headSha);
+      return Response.json({ workflow_runs: combined });
     }
     const runMatch = /^\/repos\/[^/]+\/[^/]+\/actions\/runs\/(\d+)$/u.exec(path);
     if (runMatch) {
@@ -95,8 +124,15 @@ function makeMockGitHub({
     if (jobsMatch) {
       const id = Number(jobsMatch[1]);
       const attempt = Number(jobsMatch[2]);
-      const jobs = jobsByRun[id] ?? [
+      const page = Number(u.searchParams.get('page') || '1');
+      const configured = jobsByRun[id];
+      if (configured && Array.isArray(configured[0])) {
+        const total = configured.flat().length;
+        return Response.json({ total_count: total, jobs: configured[page - 1] ?? [] });
+      }
+      const jobs = configured ?? [
         {
+          id: 9000 + id,
           name: publishJob,
           run_attempt: attempt,
           status: 'completed',
@@ -105,12 +141,15 @@ function makeMockGitHub({
           completed_at: '2026-12-14T10:05:00Z',
         },
       ];
-      return Response.json({ total_count: jobs.length, jobs });
+      return Response.json({ total_count: jobs.length, jobs: page === 1 ? jobs : [] });
     }
     const artifactsMatch = /^\/repos\/[^/]+\/[^/]+\/actions\/runs\/(\d+)\/artifacts$/u.exec(path);
     if (artifactsMatch) {
       const id = Number(artifactsMatch[1]);
-      const list = artifactsByRun[id] ?? [];
+      const nameFilter = u.searchParams.get('name');
+      const list = (artifactsByRun[id] ?? allArtifactsFlat().filter((a) => a.workflow_run?.id === id)).filter(
+        (a) => !nameFilter || a.name === nameFilter,
+      );
       return Response.json({ total_count: list.length, artifacts: list });
     }
     const zipMatch = /^\/repos\/[^/]+\/[^/]+\/actions\/artifacts\/(\d+)\/zip$/u.exec(path);
@@ -124,7 +163,7 @@ function makeMockGitHub({
     throw Error(`Unexpected GitHub mock path: ${path}`);
   };
 
-  return { fetcher, seenUrls };
+  return { fetcher, seenUrls, getZipDownloads: () => zipDownloads };
 }
 
 function makeRun({
@@ -139,7 +178,7 @@ function makeRun({
   status = 'completed',
   conclusion = 'success',
   createdAt = '2026-12-14T10:00:00Z',
-  title = 'Release candidate 1.2.3',
+  title = 'Manual dispatch',
 } = {}) {
   return {
     id,
@@ -161,7 +200,8 @@ function makeRun({
 function makeArtifact({
   id = 301,
   runId = 101,
-  attempt = 1,
+  version = '1.0.0',
+  unit = '',
   repoId = 1001,
   branch = 'main',
   headSha = sha,
@@ -172,7 +212,7 @@ function makeArtifact({
 } = {}) {
   return {
     id,
-    name: `insider-release-v1-${attempt}`,
+    name: formatReceiptArtifactName(version, unit),
     expired,
     expires_at: expiresAt,
     created_at: createdAt,
@@ -197,15 +237,17 @@ test('normalizePromotableVersion strips leading v and rejects non-promotable cha
   assert.throws(() => normalizePromotableVersion('1.2.3-dev.1'), /Promotable version/);
 });
 
-test('parseAllowedRefs accepts comma and newline lists and rejects invalid refs', () => {
+test('parseAllowedRefs and normalizeReleaseUnit validate inputs', () => {
   assert.deepEqual(parseAllowedRefs('refs/heads/main, refs/heads/release/*'), [
     'refs/heads/main',
     'refs/heads/release/*',
   ]);
   assert.throws(() => parseAllowedRefs('refs/tags/v1.0.0'), /allowed-refs/);
+  assert.equal(normalizeReleaseUnit('exchange-node'), 'exchange-node');
+  assert.throws(() => normalizeReleaseUnit('bad/unit'), /Invalid release unit/);
 });
 
-test('deriveTargetDistTag handles prerelease, latest, release/* maintenance hotfix, and blocks main regression', () => {
+test('deriveTargetDistTag and deriveExpectedInsiderDistTag handle prerelease, latest, nested release/*, and block main regression', () => {
   assert.equal(compareSemver('0.15.2', '0.16.0'), -1);
   assert.equal(compareSemver('1.0.0', '1.0.0-rc.1'), 1);
 
@@ -223,7 +265,7 @@ test('deriveTargetDistTag handles prerelease, latest, release/* maintenance hotf
     'latest',
   );
 
-  // Older maintenance branch hotfix -> release-<branch>
+  // Older maintenance branch hotfix (including nested path) -> release-<normalized>
   assert.equal(
     deriveTargetDistTag({
       version: '0.15.2',
@@ -232,6 +274,23 @@ test('deriveTargetDistTag handles prerelease, latest, release/* maintenance hotf
     }),
     'release-0.15',
   );
+  assert.equal(
+    deriveTargetDistTag({
+      version: '0.15.2',
+      ref: 'refs/heads/release/core/0.15',
+      publicLatestVersions: ['0.16.0'],
+    }),
+    'release-core-0.15',
+  );
+
+  // Expected Insider dist-tag isolates release/* from main latest
+  assert.equal(deriveExpectedInsiderDistTag({ version: '0.15.2', ref: 'refs/heads/main' }), 'latest');
+  assert.equal(deriveExpectedInsiderDistTag({ version: '0.15.2', ref: 'refs/heads/release/0.15' }), 'release-0.15');
+  assert.equal(
+    deriveExpectedInsiderDistTag({ version: '0.15.2', ref: 'refs/heads/release/core/0.15' }),
+    'release-core-0.15',
+  );
+  assert.equal(deriveExpectedInsiderDistTag({ version: '0.15.2-rc.1', ref: 'refs/heads/release/0.15' }), 'rc');
 
   // Lower version from main -> blocked!
   assert.throws(
@@ -245,81 +304,104 @@ test('deriveTargetDistTag handles prerelease, latest, release/* maintenance hotf
   );
 });
 
-test('resolveTrustedReceipt resolves multi-package receipt, supports anchor-package disambiguation, and binds caller repo', async () => {
-  const pkgA = { name: '@univerkit/binding-engine', version: '1.0.0', integrity: hash512('a') };
-  const pkgB = { name: '@univerkit/unit-comparison-viewer', version: '1.0.0', integrity: hash512('b') };
+test('B2 & B3: resolveTrustedReceipt locates version-named artifact, supports unit + reusable workflow publish-job, downloads ZIP once, and returns sourcePrivate', async () => {
+  const pkgNode = { name: '@univerjs-pro/exchange-node', version: '1.0.0', integrity: hash512('node') };
+  const pkgWasm = { name: '@univerjs-pro/exchange-wasm', version: '1.0.0', integrity: hash512('wasm') };
 
-  const zipViewer = makeReceiptZip({
+  // Same run_id (reusable workflows) publishing same version for two different units
+  const zipNode = makeReceiptZip({
     'insider-receipt.json': JSON.stringify({
       schema: 1,
-      repo: 'dream-num/univerkit',
-      runId: 202,
-      attempt: 1,
+      repo: 'dream-num/univer-rs',
+      runId: 500,
+      attempt: 2,
       ref: 'refs/heads/main',
       commit: sha,
-      packages: [pkgB],
+      packages: [pkgNode],
     }),
   });
-  const zipBinding = makeReceiptZip({
+  const zipWasm = makeReceiptZip({
     'insider-receipt.json': JSON.stringify({
       schema: 1,
-      repo: 'dream-num/univerkit',
-      runId: 201,
-      attempt: 1,
+      repo: 'dream-num/univer-rs',
+      runId: 500,
+      attempt: 2,
       ref: 'refs/heads/main',
       commit: sha,
-      packages: [pkgA],
+      packages: [pkgWasm],
     }),
-    'package-footprint.observation.json': JSON.stringify({ schema: 'univer.eval.package-footprint.v1' }),
   });
 
-  const runViewer = makeRun({
-    id: 202,
-    repo: 'dream-num/univerkit',
-    createdAt: '2026-12-14T11:00:00Z',
-    title: 'Release candidate (unit-comparison-viewer)',
-  });
-  const runBinding = makeRun({
-    id: 201,
-    repo: 'dream-num/univerkit',
+  const sharedRun = makeRun({
+    id: 500,
+    attempt: 2,
+    repo: 'dream-num/univer-rs',
     createdAt: '2026-12-14T10:00:00Z',
-    title: 'Release candidate (html-binding)',
+    title: 'Completely unrelated run title',
   });
 
   const mock = makeMockGitHub({
-    repo: 'dream-num/univerkit',
-    runs: [runViewer, runBinding],
-    artifactsByRun: {
-      202: [makeArtifact({ id: 302, runId: 202, zip: zipViewer })],
-      201: [makeArtifact({ id: 301, runId: 201, zip: zipBinding })],
+    repo: 'dream-num/univer-rs',
+    repoPrivate: true,
+    runs: [sharedRun],
+    jobsByRun: {
+      500: [
+        {
+          id: 91,
+          name: 'exchange-node / publish',
+          run_attempt: 2,
+          status: 'completed',
+          conclusion: 'success',
+          started_at: '2026-12-14T10:00:00Z',
+          completed_at: '2026-12-14T10:05:00Z',
+        },
+        {
+          id: 92,
+          name: 'wasm / publish',
+          run_attempt: 2,
+          status: 'completed',
+          conclusion: 'success',
+          started_at: '2026-12-14T10:00:00Z',
+          completed_at: '2026-12-14T10:05:00Z',
+        },
+      ],
     },
-    zipsByArtifact: { 302: zipViewer, 301: zipBinding },
+    artifactsByRun: {
+      500: [
+        makeArtifact({ id: 301, runId: 500, version: '1.0.0', unit: 'exchange-node', zip: zipNode }),
+        makeArtifact({ id: 302, runId: 500, version: '1.0.0', unit: 'wasm', zip: zipWasm }),
+      ],
+    },
+    zipsByArtifact: { 301: zipNode, 302: zipWasm },
   });
 
   const resolved = await resolveTrustedReceipt(
     {
-      sourceRepo: 'dream-num/univerkit',
+      sourceRepo: 'dream-num/univer-rs',
       version: 'v1.0.0',
-      anchorPackage: '@univerkit/binding-engine',
+      unit: 'exchange-node',
+      publishJob: 'exchange-node / publish',
       token: 'short-lived-token',
     },
     {
       fetcher: mock.fetcher,
       now: Date.parse('2026-12-14T12:00:00Z'),
-      callerRepository: 'dream-num/univerkit',
+      callerRepository: 'dream-num/univer-rs',
       callerRepositoryId: '1001',
     },
   );
 
-  assert.equal(resolved.runId, 201);
+  assert.equal(resolved.runId, 500);
+  assert.equal(resolved.attempt, 2);
   assert.equal(resolved.version, '1.0.0');
-  assert.equal(resolved.commit, sha);
-  assert.deepEqual(resolved.packages, [pkgA]);
+  assert.equal(resolved.sourcePrivate, true);
+  assert.deepEqual(resolved.packages, [pkgNode]);
+  assert.equal(mock.getZipDownloads(), 1, 'receipt ZIP should be downloaded only once');
 });
 
-test('resolveTrustedReceipt fails closed when newest run mentioning version failed (no fallback to older run)', async () => {
+test('B2: resolveTrustedReceipt fails closed when newest run for version failed on re-run or same commit (zero display_title guessing)', async () => {
   const pkg = { name: '@univer-cli/config', version: '1.7.0', integrity: hash512('cfg') };
-  const zip = makeReceiptZip({
+  const zipOld = makeReceiptZip({
     'insider-receipt.json': JSON.stringify({
       schema: 1,
       repo: 'dream-num/example-sdk',
@@ -330,25 +412,61 @@ test('resolveTrustedReceipt fails closed when newest run mentioning version fail
       packages: [pkg],
     }),
   });
-  const mock = makeMockGitHub({
+  const zipFailedRerun = makeReceiptZip({
+    'insider-receipt.json': JSON.stringify({
+      schema: 1,
+      repo: 'dream-num/example-sdk',
+      runId: 101,
+      attempt: 1,
+      ref: 'refs/heads/main',
+      commit: sha2,
+      packages: [pkg],
+    }),
+  });
+
+  // Case 1: Newer run #101 had a failed attempt 2 -> must NOT fall back to older run #100
+  const mock1 = makeMockGitHub({
     runs: [
-      makeRun({ id: 101, conclusion: 'failure', createdAt: '2026-12-14T11:00:00Z', title: 'Release 1.7.0' }),
-      makeRun({ id: 100, conclusion: 'success', createdAt: '2026-12-14T10:00:00Z', title: 'Release 1.7.0' }),
+      makeRun({ id: 101, attempt: 2, headSha: sha2, conclusion: 'failure', createdAt: '2026-12-14T11:00:00Z' }),
+      makeRun({ id: 100, attempt: 1, headSha: sha, conclusion: 'success', createdAt: '2026-12-14T10:00:00Z' }),
     ],
-    artifactsByRun: { 100: [makeArtifact({ id: 300, runId: 100, zip })] },
-    zipsByArtifact: { 300: zip },
+    artifactsByRun: {
+      101: [makeArtifact({ id: 301, runId: 101, version: '1.7.0', headSha: sha2, createdAt: '2026-12-14T11:02:00Z', zip: zipFailedRerun })],
+      100: [makeArtifact({ id: 300, runId: 100, version: '1.7.0', headSha: sha, createdAt: '2026-12-14T10:02:00Z', zip: zipOld })],
+    },
+    zipsByArtifact: { 301: zipFailedRerun, 300: zipOld },
   });
 
   await assert.rejects(
     resolveTrustedReceipt(
       { sourceRepo: 'dream-num/example-sdk', version: '1.7.0' },
-      { fetcher: mock.fetcher, now: Date.parse('2026-12-14T12:00:00Z') },
+      { fetcher: mock1.fetcher, now: Date.parse('2026-12-14T12:00:00Z') },
     ),
     /did not succeed/,
   );
+
+  // Case 2: Same commit has a newer failed run #102 (no artifact uploaded) -> must block
+  const mock2 = makeMockGitHub({
+    runs: [
+      makeRun({ id: 102, attempt: 1, headSha: sha, conclusion: 'failure', createdAt: '2026-12-14T11:00:00Z' }),
+      makeRun({ id: 100, attempt: 1, headSha: sha, conclusion: 'success', createdAt: '2026-12-14T10:00:00Z' }),
+    ],
+    artifactsByRun: {
+      100: [makeArtifact({ id: 300, runId: 100, version: '1.7.0', headSha: sha, createdAt: '2026-12-14T10:02:00Z', zip: zipOld })],
+    },
+    zipsByArtifact: { 300: zipOld },
+  });
+
+  await assert.rejects(
+    resolveTrustedReceipt(
+      { sourceRepo: 'dream-num/example-sdk', version: '1.7.0' },
+      { fetcher: mock2.fetcher, now: Date.parse('2026-12-14T12:00:00Z') },
+    ),
+    /Newer release run #102 for commit/,
+  );
 });
 
-test('resolveTrustedReceipt detects TOCTOU when a newer conflicting run appears during verification', async () => {
+test('B1: resolveTrustedReceipt uses per_page=30, deduplicates paged runs/artifacts, and skips historically renamed workflow paths', async () => {
   const pkg = { name: '@univer-cli/config', version: '1.7.0', integrity: hash512('cfg') };
   const zip = makeReceiptZip({
     'insider-receipt.json': JSON.stringify({
@@ -361,16 +479,62 @@ test('resolveTrustedReceipt detects TOCTOU when a newer conflicting run appears 
       packages: [pkg],
     }),
   });
-  let listCalls = 0;
+  const art = makeArtifact({ id: 300, runId: 100, version: '1.7.0', zip });
+  const goodRun = makeRun({ id: 100, headSha: sha, createdAt: '2026-12-14T10:00:00Z' });
+  const renamedOldRun = makeRun({
+    id: 99,
+    headSha: sha,
+    workflow: 'old-release-name.yml',
+    createdAt: '2026-12-14T09:00:00Z',
+  });
+
+  // Pad page 1 to 30 entries with duplicates across page 1 & page 2 + renamed workflow path
+  const page1Runs = [
+    goodRun,
+    ...Array.from({ length: 29 }, () => renamedOldRun),
+  ];
+  const page2Runs = [goodRun]; // duplicate run.id across pagination boundary
+
   const mock = makeMockGitHub({
-    runs: [makeRun({ id: 100, createdAt: '2026-12-14T10:00:00Z', title: 'Release 1.7.0' })],
-    artifactsByRun: { 100: [makeArtifact({ id: 300, runId: 100, zip })] },
+    runs: [page1Runs, page2Runs],
+    artifacts: [[art], [art]], // duplicate artifact.id across pages
+    artifactsByRun: { 100: [art] },
+    zipsByArtifact: { 300: zip },
+  });
+
+  const resolved = await resolveTrustedReceipt(
+    { sourceRepo: 'dream-num/example-sdk', version: '1.7.0' },
+    { fetcher: mock.fetcher, now: Date.parse('2026-12-14T12:00:00Z') },
+  );
+
+  assert.equal(resolved.runId, 100);
+  assert.ok(mock.seenUrls.some((u) => u.includes('/actions/artifacts?') && u.includes('per_page=30')));
+  assert.ok(mock.seenUrls.some((u) => u.includes('/runs?') && u.includes('per_page=30')));
+});
+
+test('resolveTrustedReceipt detects TOCTOU when a newer receipt artifact appears during verification', async () => {
+  const pkg = { name: '@univer-cli/config', version: '1.7.0', integrity: hash512('cfg') };
+  const zip = makeReceiptZip({
+    'insider-receipt.json': JSON.stringify({
+      schema: 1,
+      repo: 'dream-num/example-sdk',
+      runId: 100,
+      attempt: 1,
+      ref: 'refs/heads/main',
+      commit: sha,
+      packages: [pkg],
+    }),
+  });
+  let artifactListCalls = 0;
+  const mock = makeMockGitHub({
+    runs: [makeRun({ id: 100, createdAt: '2026-12-14T10:00:00Z' })],
+    artifactsByRun: { 100: [makeArtifact({ id: 300, runId: 100, version: '1.7.0', zip })] },
     zipsByArtifact: { 300: zip },
     mutateOnRecheck: {
-      runs: () => {
-        listCalls += 1;
-        return listCalls > 1
-          ? [makeRun({ id: 102, createdAt: '2026-12-14T11:30:00Z', title: 'Release 1.7.0' })]
+      artifacts: () => {
+        artifactListCalls += 1;
+        return artifactListCalls > 1
+          ? [makeArtifact({ id: 305, runId: 105, version: '1.7.0', createdAt: '2026-12-14T11:30:00Z', zip })]
           : [];
       },
     },
@@ -381,6 +545,6 @@ test('resolveTrustedReceipt detects TOCTOU when a newer conflicting run appears 
       { sourceRepo: 'dream-num/example-sdk', version: '1.7.0' },
       { fetcher: mock.fetcher, now: Date.parse('2026-12-14T12:00:00Z') },
     ),
-    /newer release run/,
+    /newer release receipt/,
   );
 });
