@@ -190,7 +190,7 @@ test('dispatchNotification auto-populates bounded failure step summary when NOTI
       return { ok: true, status: 200, json: async () => ({ value: 'oidc-jwt' }) };
     }
     sentBody = JSON.parse(init.body);
-    return { ok: true, status: 200, text: async () => JSON.stringify({ delivered: true }) };
+    return { ok: true, status: 200, json: async () => ({ delivered: true }) };
   };
 
   const res = await dispatchNotification(
