@@ -146,6 +146,56 @@ async function readReceiptSummary(filePath) {
   }
 }
 
+export const MAX_AUTO_FAILURE_SUMMARY_CHARS = 240;
+
+export function truncateSummary(text, maxChars = MAX_AUTO_FAILURE_SUMMARY_CHARS) {
+  const normalized = String(text ?? '').replace(/\s+/g, ' ').trim();
+  if (!normalized) return undefined;
+  if (normalized.length <= maxChars) return normalized;
+  return `${normalized.slice(0, Math.max(1, maxChars - 1))}…`;
+}
+
+export async function resolveFailureSummary(env = process.env, fetcher = fetch) {
+  const token = (env.GITHUB_TOKEN ?? '').trim();
+  const repo = (env.GITHUB_REPOSITORY ?? '').trim();
+  const runId = (env.GITHUB_RUN_ID ?? '').trim();
+  if (!token || !repo || !runId) return undefined;
+
+  const apiBase = ((env.GITHUB_API_URL ?? 'https://api.github.com').trim() || 'https://api.github.com').replace(/\/+$/, '');
+  try {
+    const res = await fetcher(`${apiBase}/repos/${repo}/actions/runs/${encodeURIComponent(runId)}/jobs?per_page=50`, {
+      headers: {
+        accept: 'application/vnd.github+json',
+        authorization: `Bearer ${token}`,
+        'user-agent': 'release-actions-notify',
+      },
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!res.ok) return undefined;
+    const data = await res.json();
+    const jobs = Array.isArray(data?.jobs) ? data.jobs : [];
+    const items = [];
+    for (const job of jobs) {
+      const steps = Array.isArray(job?.steps) ? job.steps : [];
+      const failedSteps = steps
+        .filter((s) => s?.conclusion === 'failure' || s?.conclusion === 'timed_out')
+        .map((s) => String(s.name ?? '').trim())
+        .filter(Boolean);
+      if (failedSteps.length > 0) {
+        const jobLabel = String(job?.name ?? '').trim();
+        items.push(jobLabel ? `${jobLabel} → ${failedSteps.join(', ')}` : failedSteps.join(', '));
+      } else if (job?.conclusion === 'failure' || job?.conclusion === 'timed_out') {
+        const jobLabel = String(job?.name ?? '').trim();
+        if (jobLabel) items.push(jobLabel);
+      }
+    }
+    if (items.length === 0) return undefined;
+    return truncateSummary(`Failed step: ${items.join('; ')}`, MAX_AUTO_FAILURE_SUMMARY_CHARS);
+  } catch {
+    return undefined;
+  }
+}
+
 export async function dispatchNotification(env = process.env, fetcher = fetch) {
   const event = validateEvent((env.NOTIFY_EVENT ?? '').trim());
   const status = validateStatus((env.NOTIFY_STATUS ?? '').trim());
@@ -171,6 +221,11 @@ export async function dispatchNotification(env = process.env, fetcher = fetch) {
 
   const version = (env.NOTIFY_VERSION ?? '').trim() || receiptSummary?.version || undefined;
 
+  const explicitSummary = (env.NOTIFY_SUMMARY ?? '').trim() || undefined;
+  const summary =
+    explicitSummary ||
+    (status === 'failure' ? await resolveFailureSummary(env, fetcher) : undefined);
+
   const payload = {
     event,
     status,
@@ -179,7 +234,7 @@ export async function dispatchNotification(env = process.env, fetcher = fetch) {
     channel: (env.NOTIFY_CHANNEL ?? '').trim() || undefined,
     packageCount,
     batchStats,
-    summary: (env.NOTIFY_SUMMARY ?? '').trim() || undefined,
+    summary,
     reportBaseUrl: (env.NOTIFY_REPORT_BASE_URL ?? 'https://insider-npm-registry.univer.work').trim() || undefined,
     runUrl: (env.NOTIFY_RUN_URL ?? '').trim() || undefined,
     actor: (env.NOTIFY_ACTOR ?? '').trim() || undefined,

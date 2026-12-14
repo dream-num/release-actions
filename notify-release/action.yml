@@ -86,4 +86,5 @@ runs:
         WECOM_PUBLIC_WEBHOOK_KEY: ${{ inputs.wecom-public-webhook-key }}
         WECOM_INSIDER_WEBHOOK_KEY: ${{ inputs.wecom-insider-webhook-key }}
         WECOM_WEBHOOK_KEY: ${{ inputs.wecom-webhook-key }}
+        GITHUB_TOKEN: ${{ github.token }}
       run: node "${{ github.action_path }}/notify.mjs"
