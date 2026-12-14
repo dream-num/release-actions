@@ -36,7 +36,7 @@ const env = {
   BASE_BRANCH: "main",
   GITHUB_REF: "refs/heads/main",
   GITHUB_WORKFLOW_REF:
-    "dream-num/univer-workspace/.github/workflows/promote-cli-public.yml@refs/heads/main",
+    "dream-num/univer-workspace/.github/workflows/promote-public.yml@refs/heads/main",
   GITHUB_SHA: "a".repeat(40),
   GITHUB_RUN_ID: "12",
   GITHUB_RUN_ATTEMPT: "1",
@@ -51,6 +51,7 @@ async function fixture(
     packageName = PACKAGE,
     selectedVersion = version,
     latest = false,
+    targetTag = latest ? "latest" : "release-0.7",
     manifest = {},
     context = env,
   } = {},
@@ -101,7 +102,7 @@ async function fixture(
       return Response.json(plan);
     if (value === `${INSIDER}artifact.tgz`) return new Response(bytes);
     if (value === `${INSIDER}${encoded}`)
-      return Response.json({ name: packageName, versions: { [selectedVersion]: metadata }, "dist-tags": { latest: state.sourceLatest } });
+      return Response.json({ name: packageName, versions: { [selectedVersion]: metadata }, "dist-tags": { latest: state.sourceLatest, rc: selectedVersion } });
     if (value === `${PUBLIC}${encoded}/${selectedVersion}`)
       return state.exists ? Response.json(metadata) : new Response(null, { status: 404 });
     if (value === `${PUBLIC}${encoded}`)
@@ -127,6 +128,7 @@ async function fixture(
     packageName,
     version: selectedVersion,
     latest,
+    targetTag,
     directory,
     env: context,
     fetcher,
@@ -206,7 +208,7 @@ test("dry-run validates only one package and retains bytes without public regist
     const f = await fixture(t, { latest });
     const record = await preparePromotion(f);
     assert.equal(record.integrity, f.hash);
-    assert.equal(record.tag, latest ? "latest" : "promoted");
+    assert.equal(record.tag, latest ? "latest" : "release-0.7");
     assert.deepEqual(await readFile(join(f.directory, record.tarball)), f.bytes);
     assert.deepEqual(f.state.writes, []);
     assert.equal(record.plan.publicRegistryWriteVerified, false);
@@ -226,7 +228,7 @@ test("copies to another repository and scoped package without code changes", asy
     BASE_BRANCH: "trunk",
     GITHUB_REF: "refs/heads/trunk",
     GITHUB_WORKFLOW_REF:
-      "other-org/other-repo/.github/workflows/promote-cli-public.yml@refs/heads/trunk",
+      "other-org/other-repo/.github/workflows/promote-public.yml@refs/heads/trunk",
   };
   const f = await prepared(t, { packageName: "@other-scope/tool", context, latest: true });
   f.state.exists = false;
@@ -253,9 +255,9 @@ test("latest requires a stable version matching insider latest; non-latest can u
   f.state.sourceLatest = "0.8.0";
   await assert.rejects(preparePromotion(f), /current insider latest/u);
   assert.ok(f.calls.every(({ url }) => !url.endsWith(".tgz")));
-  const prerelease = await fixture(t, { selectedVersion: "1.2.3-rc.1", latest: true });
+  const prerelease = await fixture(t, { selectedVersion: "1.2.3-rc.1", latest: true, targetTag: "latest" });
   await assert.rejects(preparePromotion(prerelease), /stable X.Y.Z/u);
-  await preparePromotion({ ...prerelease, latest: false });
+  await preparePromotion({ ...prerelease, latest: false, targetTag: "rc" });
 });
 
 test("policy, dependency and auth rejection stops immediately without retry and deletes stale record", async (t) => {
@@ -318,7 +320,7 @@ test("new versions and first publication submit an explicit tag without claiming
       assert.equal(result.action, "submitted");
       assert.equal(result.latestVerified, false);
       assert.equal(result.publicRegistryWriteVerified, false);
-      assert.deepEqual(f.state.writes, [`publish:${latest ? "latest" : "promoted"}`]);
+      assert.deepEqual(f.state.writes, [`publish:${latest ? "latest" : "release-0.7"}`]);
       assert.equal(f.state.tags.latest, latest ? version : newPackage ? undefined : "0.6.0");
     }
 });
@@ -410,8 +412,8 @@ test("public npm upload and dist-tag subprocesses keep OIDC without token/config
   };
   for (const [result, args] of [
     [
-      await publishTarball(f.tarball, context, "promoted"),
-      npmPublishArguments(f.tarball, "promoted"),
+      await publishTarball(f.tarball, context, "release-0.7"),
+      npmPublishArguments(f.tarball, "release-0.7"),
     ],
     [await setLatest(PACKAGE, version, context), npmTagArguments(PACKAGE, version)],
   ]) {
@@ -456,7 +458,7 @@ test("real npm uploads unchanged tarball to loopback, overriding insider registr
   t.after(() => new Promise((done) => server.close(done)));
   const port = server.address().port;
   const registry = `http://127.0.0.1:${port}/`;
-  for (const tag of ["promoted", "latest"]) {
+  for (const tag of ["release-0.7", "latest"]) {
     await execute(
       "npm",
       [
@@ -627,8 +629,8 @@ test("public publication explicitly requests provenance by default and omits it 
   assert.ok(!alphaArgs.some((a) => a.startsWith("--provenance")));
 });
 
-test("assertPublishContext accepts promote-public.yml, promote-cli-public.yml, and promote-office-sdk-public.yml on default branch", () => {
-  for (const wf of ["promote-public.yml", "promote-cli-public.yml", "promote-office-sdk-public.yml"]) {
+test("assertPublishContext accepts promote-public.yml and temporary bridge promote-office-sdk-public.yml, and rejects promote-cli-public.yml", () => {
+  for (const wf of ["promote-public.yml", "promote-office-sdk-public.yml"]) {
     assertPublishContext({
       GITHUB_ACTIONS: "true",
       GITHUB_EVENT_NAME: "workflow_dispatch",
@@ -640,6 +642,21 @@ test("assertPublishContext accepts promote-public.yml, promote-cli-public.yml, a
       ACTIONS_ID_TOKEN_REQUEST_TOKEN: "oidc-token",
     });
   }
+  assert.throws(
+    () =>
+      assertPublishContext({
+        GITHUB_ACTIONS: "true",
+        GITHUB_EVENT_NAME: "workflow_dispatch",
+        GITHUB_REPOSITORY: "dream-num/univer-cli",
+        BASE_BRANCH: "main",
+        GITHUB_REF: "refs/heads/main",
+        GITHUB_WORKFLOW_REF: "dream-num/univer-cli/.github/workflows/promote-cli-public.yml@refs/heads/main",
+        ACTIONS_ID_TOKEN_REQUEST_URL: "https://token.actions.githubusercontent.com",
+        ACTIONS_ID_TOKEN_REQUEST_TOKEN: "oidc-token",
+      }),
+    /manual dispatch/u,
+  );
+  assert.throws(() => npmPublishArguments("original.tgz", "promoted"), /Unsupported promotion tag/u);
 });
 
 test("planPromotion mints a GitHub Actions OIDC JWT when INSIDER_TOKEN is omitted", async () => {

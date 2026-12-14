@@ -26,7 +26,7 @@ jobs:
     steps:
       - uses: dream-num/release-actions/promote-npm@v1
         with:
-          batch: '{}'
+          version: '1.0.0'
       - uses: dream-num/release-actions/notify-release@v1
         with:
           event: public-promote
@@ -169,4 +169,50 @@ jobs:
   assert.ok(findings.some((f) => f.rule === 'release-actions-input-contract' && /Unknown input "config"/u.test(f.message)));
   assert.ok(findings.some((f) => f.rule === 'release-actions-input-contract' && /Unknown input "inputs"/u.test(f.message)));
   assert.ok(findings.some((f) => f.rule === 'release-actions-input-contract' && /Missing required input "tarballs-dir"/u.test(f.message)));
+});
+
+test('lint-release-workflows forbids removed resolve-npm-source-run and static secrets in promote-npm token', async () => {
+  const schemas = await loadActionSchemas(actionsRoot);
+  assert.equal(schemas.has('resolve-npm-source-run'), false);
+
+  const legacyPromote = `
+name: Promote
+on:
+  workflow_dispatch:
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - uses: dream-num/release-actions/resolve-npm-source-run@v1
+        with:
+          repository: dream-num/example
+          producer: '{}'
+      - uses: dream-num/release-actions/promote-npm@v1
+        with:
+          version: 1.0.0
+          batch: '{}'
+          token: \${{ secrets.GH_TOKEN }}
+      - uses: dream-num/release-actions/notify-release@v1
+        with:
+          event: public-promote
+          status: success
+          product: example
+`;
+  const findings = lintWorkflowContent('.github/workflows/promote-public.yml', legacyPromote, schemas);
+  assert.ok(
+    findings.some((f) => f.rule === 'release-actions-removed-action' && /resolve-npm-source-run/u.test(f.message)),
+    `Expected removed action finding, got: ${JSON.stringify(findings)}`,
+  );
+  assert.ok(
+    findings.some((f) => f.rule === 'release-actions-input-contract' && /Unknown input "batch"/u.test(f.message)),
+    `Expected unknown batch input finding, got: ${JSON.stringify(findings)}`,
+  );
+  assert.ok(
+    findings.some((f) => f.rule === 'promote-npm-no-static-token'),
+    `Expected no-static-token finding, got: ${JSON.stringify(findings)}`,
+  );
 });

@@ -1,9 +1,8 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 const execute = promisify(execFile);
@@ -47,10 +46,24 @@ function validateSelection(packageName, version, latest) {
   if (latest && /[-+]/u.test(version)) throw new Error("latest requires a stable X.Y.Z version.");
 }
 
+const MAINTENANCE_TAG_RE = /^release-[A-Za-z0-9._-]+$/u;
+
+export function isValidPromotionTag(tag) {
+  return (
+    typeof tag === "string" &&
+    (["latest", "alpha", "beta", "rc"].includes(tag) || MAINTENANCE_TAG_RE.test(tag))
+  );
+}
+
+export function isMaintenanceDistTag(tag) {
+  return typeof tag === "string" && MAINTENANCE_TAG_RE.test(tag);
+}
+
 export function assertPublishContext(env) {
+  // Canonical entry is promote-public.yml.
+  // promote-office-sdk-public.yml is a temporary npm/cli#9969 cross-repo OIDC bridge exemption.
   const allowedWorkflowRefs = [
     `${env.GITHUB_REPOSITORY}/.github/workflows/promote-public.yml@refs/heads/${env.BASE_BRANCH}`,
-    `${env.GITHUB_REPOSITORY}/.github/workflows/promote-cli-public.yml@refs/heads/${env.BASE_BRANCH}`,
     `${env.GITHUB_REPOSITORY}/.github/workflows/promote-office-sdk-public.yml@refs/heads/${env.BASE_BRANCH}`,
   ];
   if (
@@ -64,7 +77,7 @@ export function assertPublishContext(env) {
     !env.ACTIONS_ID_TOKEN_REQUEST_TOKEN
   ) {
     throw new Error(
-      "Public publication requires manual dispatch of promote-public.yml or promote-cli-public.yml on the default branch with OIDC.",
+      "Public publication requires manual dispatch of promote-public.yml on the default branch with OIDC.",
     );
   }
 }
@@ -271,7 +284,7 @@ export async function readInsiderMetadata({ packageName, version, targetTag, fet
   if (packument.name !== packageName || metadata?.name !== packageName || metadata.version !== version) {
     throw new Error("Insider metadata does not match the selected version.");
   }
-  if (targetTag !== "promoted" && packument["dist-tags"]?.[targetTag] !== version) {
+  if (!isMaintenanceDistTag(targetTag) && packument["dist-tags"]?.[targetTag] !== version) {
     throw new Error(`${targetTag} requires the selected version to be the current insider ${targetTag}.`);
   }
   const tarballUrl = new URL(metadata.dist?.tarball);
@@ -302,7 +315,7 @@ export async function preparePromotion({
   env = process.env,
   fetcher = fetch,
   batchPlan,
-  targetTag = latest ? "latest" : "promoted",
+  targetTag = "latest",
 }) {
   validateSelection(packageName, version, latest);
   await mkdir(directory, { recursive: true });
@@ -333,7 +346,7 @@ export async function preparePromotion({
 
 // Explicit flags override publishConfig from the original manifest. No repacking.
 export function npmPublishArguments(tarball, tag, registry = PUBLIC, { provenance = true } = {}) {
-  if (!["latest", "promoted", "alpha", "beta", "rc"].includes(tag)) throw new Error("Unsupported promotion tag.");
+  if (!isValidPromotionTag(tag)) throw new Error("Unsupported promotion tag.");
   const args = [
     "publish",
     tarball,
@@ -494,6 +507,12 @@ function assertPublicVersion(metadata, record) {
   }
 }
 
+export async function readPublicLatestTag(packageName, fetcher = fetch) {
+  validatePackageName(packageName);
+  const tags = await publicTags(packageName, fetcher);
+  return typeof tags.latest === "string" ? tags.latest : undefined;
+}
+
 export async function publishPromotion({
   packageName,
   version,
@@ -503,7 +522,7 @@ export async function publishPromotion({
   fetcher = fetch,
   publisher = publishTarball,
   tagger = setLatest,
-  targetTag = latest ? "latest" : "promoted",
+  targetTag = "latest",
   provenance = env.ACTION_PROVENANCE !== "false",
 }) {
   // A failed new attempt must not leave a previous successful submission receipt.
@@ -574,79 +593,4 @@ export async function publishPromotion({
     latestVerified: false, publicRegistryWriteVerified: false };
   await writeFile(join(directory, "submission.json"), `${JSON.stringify(submission, null, 2)}\n`);
   return submission;
-}
-
-async function main() {
-  const args = process.argv.slice(2);
-  const options = { directory: resolve(".promotion") };
-  const keys = { package: "packageName", version: "version", latest: "latest" };
-  let publish = false;
-  const seen = new Set();
-  for (const arg of args) {
-    if (arg === "--publish" && !publish) {
-      publish = true;
-      continue;
-    }
-    const match = /^--(package|version|latest)=(.+)$/u.exec(arg);
-    if (!match || seen.has(match[1]))
-      throw new Error(
-        "Expected --package=<name> --version=<exact> --latest=true|false [--publish].",
-      );
-    seen.add(match[1]);
-    options[keys[match[1]]] =
-      match[1] === "latest"
-        ? match[2] === "true"
-          ? true
-          : match[2] === "false"
-            ? false
-            : undefined
-        : match[2];
-  }
-  const result = await (publish ? publishPromotion(options) : preparePromotion(options));
-  let retirement;
-  if (publish) {
-    try {
-      const retired = await retirePromoted({
-        packages: [{ name: result.package, version: result.version }],
-      });
-      retirement = {
-        status: "completed",
-        retiredCount: retired?.retiredCount ?? 0,
-        alreadyRetiredCount: retired?.alreadyRetiredCount ?? 0,
-      };
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      console.warn(`::warning::Public npm promotion succeeded, but Insider retirement failed: ${message}`);
-      retirement = { status: "failed", error: message };
-    }
-  }
-  const insiderSourceRetained = !publish || retirement?.status !== "completed";
-  const report = {
-    package: result.package,
-    version: result.version,
-    integrity: result.integrity,
-    latest: result.latest,
-    tag: result.tag,
-    tagUpdated: result.tagUpdated ?? false,
-    latestVerified: result.latestVerified ?? false,
-    mode: publish ? result.action : "validation-only",
-    publicRegistryWriteVerified: result.publicRegistryWriteVerified === true,
-    insiderSourceRetained,
-    ...(retirement ? { retirement } : {}),
-  };
-  await writeFile(join(options.directory, "result.json"), `${JSON.stringify(report, null, 2)}\n`);
-  if (process.env.GITHUB_STEP_SUMMARY) {
-    await appendFile(
-      process.env.GITHUB_STEP_SUMMARY,
-      `## Insider package public promotion\n\n\`\`\`json\n${JSON.stringify(report, null, 2)}\n\`\`\`\n\nSubmission is not public availability. Public availability is outside promotion; do not retry publication to resolve pending review. ${insiderSourceRetained ? "Insider source is retained." : "Insider source has been retired to the read-only promoted archive."}\n`,
-    );
-  }
-  console.log(JSON.stringify(report, null, 2));
-}
-
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  main().catch((error) => {
-    console.error(error.message);
-    process.exitCode = 1;
-  });
 }

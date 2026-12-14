@@ -29,20 +29,20 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-      - run: node --test assemble-npm-batch/*.test.mjs promote-npm/*.test.mjs check-npm-public/*.test.mjs resolve-npm-source-run/*.test.mjs publish-npm-insider/*.test.mjs bump-npm-versions/*.test.mjs tag-release/*.test.mjs sync-public-sdk/*.test.mjs sync-insiders-sdk/*.test.mjs notify-release/*.test.mjs detect-changed-targets/*.test.mjs lint-release-workflows/*.test.mjs
+      - run: node --test assemble-npm-batch/*.test.mjs promote-npm/*.test.mjs check-npm-public/*.test.mjs publish-npm-insider/*.test.mjs bump-npm-versions/*.test.mjs tag-release/*.test.mjs sync-public-sdk/*.test.mjs sync-insiders-sdk/*.test.mjs notify-release/*.test.mjs detect-changed-targets/*.test.mjs lint-release-workflows/*.test.mjs
       - id: validate
         continue-on-error: true
         uses: ./promote-npm
         with:
-          package: synthetic-demo
-          version: '1.0.0'
+          version: '1.0.0-insiders.20261214-abcdef0'
+          upload-evidence: 'false'
       - id: submit
         continue-on-error: true
         uses: ./promote-npm
         with:
-          package: synthetic-demo
           version: '1.0.0'
           mode: submit
+          upload-evidence: 'false'
       - id: check
         continue-on-error: true
         uses: ./check-npm-public
@@ -50,13 +50,6 @@ jobs:
           package: synthetic-demo
           version: '1.0.0'
           integrity: malformed
-      - id: bad_source
-        continue-on-error: true
-        uses: ./resolve-npm-source-run
-        with:
-          repository: synthetic/missing
-          run-id: invalid
-          producer: '{}'
       - id: bad_bump
         continue-on-error: true
         uses: ./bump-npm-versions
@@ -84,7 +77,6 @@ jobs:
           test '${{ steps.validate.outcome }}' = failure
           test '${{ steps.submit.outcome }}' = failure
           test '${{ steps.check.outcome }}' = failure
-          test '${{ steps.bad_source.outcome }}' = failure
           test '${{ steps.bad_bump.outcome }}' = failure
           test '${{ steps.bad_publish.outcome }}' = failure
           test '${{ steps.bad_tag.outcome }}' = failure
@@ -92,29 +84,33 @@ jobs:
         env:
           FIXTURE_DIRECTORY: ${{ runner.temp }}/action-batch-fixture
         run: node test/fixtures/make-batch.mjs
-      - id: assembled
-        uses: ./assemble-npm-batch
-        env:
-          FIXTURE_DIRECTORY: ${{ runner.temp }}/action-batch-fixture
-          NODE_OPTIONS: --import=${{ github.workspace }}/test/fixtures/batch-fetch.mjs
-          FIXTURE_NO_TARBALL: 'true'
-        with:
-          selection: ${{ steps.fixture.outputs.selection }}
-      - id: good_batch
+      - id: good_promote
         uses: ./promote-npm
         env:
           FIXTURE_DIRECTORY: ${{ runner.temp }}/action-batch-fixture
           INSIDER_TOKEN: synthetic-not-a-credential
           NODE_OPTIONS: --import=${{ github.workspace }}/test/fixtures/batch-fetch.mjs
         with:
-          batch: ${{ steps.assembled.outputs.batch }}
-      - name: Verify that promotion downloaded each tarball exactly once
+          source-repo: synthetic/sdk-fixture
+          version: '1.0.0-rc.1'
+          upload-evidence: 'false'
+      - name: Verify that promote-npm resolved receipt, derived dist-tag, and downloaded each tarball exactly once
         env:
           FIXTURE_DIRECTORY: ${{ runner.temp }}/action-batch-fixture
+          OUT_VERSION: ${{ steps.good_promote.outputs.version }}
+          OUT_COMMIT: ${{ steps.good_promote.outputs.commit }}
+          OUT_RUN_ID: ${{ steps.good_promote.outputs.run-id }}
+          OUT_ATTEMPT: ${{ steps.good_promote.outputs.attempt }}
+          OUT_DIST_TAG: ${{ steps.good_promote.outputs.dist-tag }}
         run: |
           test "$(sort "$FIXTURE_DIRECTORY/downloads.txt" | paste -sd ',' -)" = '/tar0,/tar1'
+          test "$OUT_VERSION" = '1.0.0-rc.1'
+          test "$OUT_COMMIT" = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+          test "$OUT_RUN_ID" = '4242'
+          test "$OUT_ATTEMPT" = '1'
+          test "$OUT_DIST_TAG" = 'rc'
           node -e 'const r=require("./.promotion/batch/batch-result.json"); if (r.phase!=="validated" || r.packages.length!==2 || r.packages.some(p=>p.status!=="validated")) process.exit(1)'
-      - id: bad_batch
+      - id: bad_promote
         continue-on-error: true
         uses: ./promote-npm
         env:
@@ -123,8 +119,10 @@ jobs:
           FIXTURE_MUTATE_TARBALL: 'true'
           NODE_OPTIONS: --import=${{ github.workspace }}/test/fixtures/batch-fetch.mjs
         with:
-          batch: ${{ steps.assembled.outputs.batch }}
+          source-repo: synthetic/sdk-fixture
+          version: '1.0.0-rc.1'
+          upload-evidence: 'false'
       - name: Verify an exact digest mismatch fails closed
         run: |
-          test '${{ steps.bad_batch.outcome }}' = failure
+          test '${{ steps.bad_promote.outcome }}' = failure
           node -e 'const r=require("./.promotion/batch/batch-result.json"); if (r.phase!=="validation_failed" || r.packages.some(p=>p.status==="submitted")) process.exit(1)'

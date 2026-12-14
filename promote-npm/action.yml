@@ -1,76 +1,105 @@
-name: Promote original Insider npm package
-description: Validate or submit the exact Insider artifact under the caller's publish identity.
+name: Promote verified Insider npm release
+description: Verify the trusted Insider build receipt, auto-derive dist-tag with anti-regression guardrails, verify SHA-512 bytes, publish to public npm via OIDC, and retire promoted Insider artifacts.
 inputs:
-  package:
-    description: Exact npm package name
   version:
-    description: Exact SemVer version
-  batch:
-    description: Exact package batch JSON; mutually exclusive with package/version.
-    default: ''
-  latest:
-    description: Whether to request npm latest
-    default: 'false'
+    description: Exact SemVer version to promote (leading "v" is stripped automatically)
+    required: true
   mode:
-    description: validate or submit (validate is the default)
+    description: validate (dry-run, default) or submit
+    required: false
     default: validate
   provenance:
     description: Request npm --provenance=true (true for public repos on GitHub-hosted runners; false for private repos using OIDC without Sigstore provenance)
+    required: false
+    default: 'true'
+  source-workflow:
+    description: Trusted source workflow filename under .github/workflows/
+    required: false
+    default: release.yml
+  publish-job:
+    description: Trusted publish job name in the source workflow
+    required: false
+    default: publish
+  allowed-refs:
+    description: Comma- or newline-separated allowed source branch refs (e.g. refs/heads/main,refs/heads/release/*)
+    required: false
+    default: 'refs/heads/main,refs/heads/release/*'
+  anchor-package:
+    description: Optional single package name to disambiguate multi-unit repositories when two units share the same version
+    required: false
+    default: ''
+  upload-evidence:
+    description: Automatically upload .promotion/batch/batch-result.json as a GitHub Actions artifact
+    required: false
     default: 'true'
   source-repo:
-    description: Optional source repository (owner/repo) where the promoted tarballs were originally built, for provenance summary links
-    default: ''
-  source-run-id:
-    description: Optional GitHub Actions run ID that built the promoted tarballs, for provenance summary links
-    default: ''
-  source-run-attempt:
-    description: Optional GitHub Actions run attempt number for source-run-id
-    default: ''
-  source-commit:
-    description: Optional exact 40-char Git commit SHA from which the promoted tarballs were built
-    default: ''
-  source-ref:
-    description: Optional Git ref (e.g. refs/heads/main) from which the promoted tarballs were built
-    default: ''
+    description: "[Temporary npm/cli#9969 bridge] Source repository (owner/repo) where the promoted tarballs were built; defaults to the calling repository"
+    required: false
+    default: ${{ github.repository }}
+  token:
+    description: "[Temporary npm/cli#9969 bridge] Short-lived read-only GitHub token for cross-repo Actions receipt lookup (never pass static secrets)"
+    required: false
+    default: ${{ github.token }}
 outputs:
   report:
-    description: Exact batch result from this request; validation is not a submission.
+    description: Exact batch promotion result JSON
     value: ${{ steps.promote.outputs.report }}
+  version:
+    description: Verified exact SemVer promoted from the receipt
+    value: ${{ steps.promote.outputs.version }}
+  commit:
+    description: Verified 40-hex Git commit SHA from the source build receipt
+    value: ${{ steps.promote.outputs.commit }}
+  run-id:
+    description: Verified source workflow run ID
+    value: ${{ steps.promote.outputs.run_id }}
+  attempt:
+    description: Verified source workflow run attempt
+    value: ${{ steps.promote.outputs.attempt }}
+  dist-tag:
+    description: Auto-derived target npm dist-tag
+    value: ${{ steps.promote.outputs.dist_tag }}
 runs:
   using: composite
   steps:
+    - name: Ensure npm >= 11.21.0 for OIDC dist-tag support
+      if: inputs.mode == 'submit'
+      shell: bash
+      working-directory: ${{ runner.temp }}
+      run: |
+        set -euo pipefail
+        current_npm="$(npm --version 2>/dev/null || echo '0.0.0')"
+        needs_install="$(node -e '
+          const [a, b, c] = (process.argv[1] || "0.0.0").split(".").map((n) => parseInt(n, 10) || 0);
+          const ok = a > 11 || (a === 11 && (b > 21 || (b === 21 && c >= 0)));
+          console.log(ok ? "false" : "true");
+        ' "$current_npm")"
+        if [[ "$needs_install" == "true" ]]; then
+          npm install --global npm@11.21.0 --registry=https://registry.npmjs.org/ --ignore-scripts --userconfig=/dev/null
+        fi
+
     - id: promote
       shell: bash
       env:
-        ACTION_PACKAGE: ${{ inputs.package }}
         ACTION_VERSION: ${{ inputs.version }}
-        ACTION_LATEST: ${{ inputs.latest }}
-        ACTION_BATCH: ${{ inputs.batch }}
         ACTION_MODE: ${{ inputs.mode }}
         ACTION_PROVENANCE: ${{ inputs.provenance }}
+        ACTION_SOURCE_WORKFLOW: ${{ inputs.source-workflow }}
+        ACTION_PUBLISH_JOB: ${{ inputs.publish-job }}
+        ACTION_ALLOWED_REFS: ${{ inputs.allowed-refs }}
+        ACTION_ANCHOR_PACKAGE: ${{ inputs.anchor-package }}
         ACTION_SOURCE_REPO: ${{ inputs.source-repo }}
-        ACTION_SOURCE_RUN_ID: ${{ inputs.source-run-id }}
-        ACTION_SOURCE_RUN_ATTEMPT: ${{ inputs.source-run-attempt }}
-        ACTION_SOURCE_COMMIT: ${{ inputs.source-commit }}
-        ACTION_SOURCE_REF: ${{ inputs.source-ref }}
+        ACTION_TOKEN: ${{ inputs.token }}
         ACTION_REPO_PRIVATE: ${{ github.event.repository.private }}
-      run: |
-        set -euo pipefail
-        if [[ -n "$ACTION_BATCH" ]]; then
-          if [[ -n "$ACTION_PACKAGE$ACTION_VERSION" || "$ACTION_LATEST" != false ]]; then
-            echo "batch cannot be combined with package, version, or latest" >&2; exit 2
-          fi
-          exec node "$GITHUB_ACTION_PATH/batch.mjs"
-        fi
-        args=( "--package=$ACTION_PACKAGE" "--version=$ACTION_VERSION" "--latest=$ACTION_LATEST" )
-        case "$ACTION_MODE" in
-          validate) ;;
-          submit)
-            node --input-type=module -e 'const m = await import(process.argv[1]); m.assertPublishContext(process.env)' "$GITHUB_ACTION_PATH/engine.mjs"
-            ;;
-          *) echo "mode must be validate or submit" >&2; exit 2 ;;
-        esac
-        node "$GITHUB_ACTION_PATH/engine.mjs" "${args[@]}"
-        if [[ "$ACTION_MODE" == submit ]]; then
-          node "$GITHUB_ACTION_PATH/engine.mjs" "${args[@]}" --publish
-        fi
+        BASE_BRANCH: ${{ env.BASE_BRANCH || github.event.repository.default_branch }}
+      run: node "$GITHUB_ACTION_PATH/batch.mjs"
+
+    - name: Upload promotion evidence (no tarballs)
+      if: always() && inputs.upload-evidence == 'true'
+      uses: actions/upload-artifact@v7
+      with:
+        name: public-promotion-${{ github.run_id }}-${{ github.run_attempt }}
+        path: .promotion/batch/batch-result.json
+        include-hidden-files: true
+        if-no-files-found: warn
+        retention-days: 30

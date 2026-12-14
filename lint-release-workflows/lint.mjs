@@ -3,6 +3,12 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const OIDC_ACTIONS = new Set(['publish-npm-insider', 'promote-npm', 'notify-release', 'sync-insiders-sdk']);
+const REMOVED_ACTIONS = new Map([
+  [
+    'resolve-npm-source-run',
+    'Action "dream-num/release-actions/resolve-npm-source-run" has been removed; call dream-num/release-actions/promote-npm@v1 directly with version',
+  ],
+]);
 const RELEASE_ACTIONS_USES_RE =
   /^\s*(?:-\s*)?uses\s*:\s*['"]?dream-num\/release-actions\/([A-Za-z0-9_.-]+)@([^\s'"]+)['"]?/u;
 
@@ -154,6 +160,17 @@ export function lintWorkflowContent(relPath, content, schemas) {
       usesOidcActionName = actionName;
     }
 
+    if (REMOVED_ACTIONS.has(actionName)) {
+      findings.push({
+        file: relPath,
+        line: usesLine,
+        rule: 'release-actions-removed-action',
+        severity: 'error',
+        message: REMOVED_ACTIONS.get(actionName),
+      });
+      continue;
+    }
+
     const schema = schemas.get(actionName);
     if (!schema) {
       findings.push({
@@ -199,16 +216,16 @@ export function lintWorkflowContent(relPath, content, schemas) {
         withKeyIndent = nextIndent;
       }
       if (nextIndent === withKeyIndent) {
-        const kv = /^([A-Za-z0-9_.-]+)\s*:/u.exec(nextTrimmed);
+        const kv = /^([A-Za-z0-9_.-]+)\s*:\s*(.*)$/u.exec(nextTrimmed);
         if (kv) {
-          providedInputs.set(kv[1], j + 1);
+          providedInputs.set(kv[1], { line: j + 1, value: kv[2].trim() });
         }
       }
     }
 
-    // Validate unknown inputs
+    // Validate unknown inputs and forbid static secrets in promote-npm token
     const validNames = [...schema.keys()].sort();
-    for (const [key, keyLine] of providedInputs.entries()) {
+    for (const [key, { line: keyLine, value: keyValue }] of providedInputs.entries()) {
       if (!schema.has(key)) {
         findings.push({
           file: relPath,
@@ -216,6 +233,19 @@ export function lintWorkflowContent(relPath, content, schemas) {
           rule: 'release-actions-input-contract',
           severity: 'error',
           message: `Unknown input "${key}" for dream-num/release-actions/${actionName}; valid inputs: [${validNames.join(', ')}]`,
+        });
+      }
+      if (
+        actionName === 'promote-npm' &&
+        key === 'token' &&
+        /\$\{\{\s*secrets\./u.test(keyValue)
+      ) {
+        findings.push({
+          file: relPath,
+          line: keyLine,
+          rule: 'promote-npm-no-static-token',
+          severity: 'error',
+          message: `Workflow "${relPath}" passes a static secret to promote-npm "token"; omit "token" for same-repo promotion or use a short-lived OIDC token for the temporary npm/cli#9969 bridge`,
         });
       }
     }
