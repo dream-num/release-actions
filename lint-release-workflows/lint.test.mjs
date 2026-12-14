@@ -244,7 +244,7 @@ jobs:
           version: 1.0.0
       - uses: dream-num/release-actions/notify-release@v1
         with:
-          event: insider-publish
+          event: sdk-sync
           status: failure
           product: demo
           wecom-webhook-key: \${{ secrets.WECOM_KEY }}

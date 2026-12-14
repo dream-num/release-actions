@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { hasGithubOidcEnv, mintGithubOidcToken } from '../_shared/oidc.mjs';
 
-export const ALLOWED_EVENTS = ['prepare-release', 'insider-publish', 'public-promote'];
+export const ALLOWED_EVENTS = ['prepare-release', 'insider-publish', 'public-promote', 'sdk-sync'];
 export const ALLOWED_STATUSES = ['success', 'failure', 'cancelled'];
 export const DEFAULT_EVENTS_ENDPOINT = 'https://insider-npm-registry.univer.work/-/insider/v1/release-events';
 
@@ -10,6 +10,7 @@ const EVENT_LABELS = {
   'prepare-release': 'Prepare Release',
   'insider-publish': 'Insider Publish',
   'public-promote': 'Public NPM Promotion',
+  'sdk-sync': 'SDK Sync',
 };
 
 const STATUS_BADGES = {

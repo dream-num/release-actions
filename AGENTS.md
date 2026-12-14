@@ -102,7 +102,8 @@
   workspace packages to a fixed target SemVer (`version`, auto-discovered from
   `pnpm-workspace.yaml`), and optionally opens/updates an auto-merge PR.
 - `notify-release`: OIDC-only release notification (`prepare-release`,
-  `insider-publish`, `public-promote`) routed centrally (no static webhook keys).
+  `insider-publish`, `public-promote`, `sdk-sync`) routed centrally (no static
+  webhook keys).
 - `lint-release-workflows`: enforces release workflow contracts (OIDC, no static
   tokens or webhook keys, valid action inputs, no removed actions such as
   `resolve-npm-source-run` or `check-npm-public`, no `actions/upload-artifact@v4`,

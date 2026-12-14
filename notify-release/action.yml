@@ -3,7 +3,7 @@ description: Send standardized release and public promotion notifications to con
 
 inputs:
   event:
-    description: "Release lifecycle event: prepare-release | insider-publish | public-promote"
+    description: "Release lifecycle event: prepare-release | insider-publish | public-promote | sdk-sync"
     required: true
   status:
     description: "Outcome status: success | failure | cancelled"

@@ -19,11 +19,11 @@ test('formatWeComMarkdown renders structured promotion summary with release repo
   assert.match(md, /https:\/\/insider-npm-registry\.univer\.work\/\?version=1\.7\.0-alpha\.1/);
 });
 
-test('dispatchNotification ignores legacy webhook keys without OIDC', async () => {
+test('dispatchNotification supports sdk-sync event and ignores legacy webhook keys without OIDC', async () => {
   let called = false;
   const skipped = await dispatchNotification(
     {
-      NOTIFY_EVENT: 'insider-publish',
+      NOTIFY_EVENT: 'sdk-sync',
       NOTIFY_STATUS: 'failure',
       NOTIFY_PRODUCT: 'univer-collaboration-sdk (main sync)',
       NOTIFY_VERSION: '1.7.0-insiders.20261214-abcdef0',
@@ -39,7 +39,7 @@ test('dispatchNotification ignores legacy webhook keys without OIDC', async () =
   assert.equal(called, false);
   assert.equal(skipped.mode, 'skipped');
   assert.equal(skipped.sent, false);
-  assert.match(skipped.markdown, /### Insider Publish —/);
+  assert.match(skipped.markdown, /### SDK Sync —/);
 });
 
 test('dispatchNotification sends central OIDC release event when no webhook key is provided', async () => {
