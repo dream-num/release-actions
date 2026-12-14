@@ -2,7 +2,7 @@ import { readdir, readFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const OIDC_ACTIONS = new Set(['publish-npm-insider', 'promote-npm', 'notify-release']);
+const OIDC_ACTIONS = new Set(['publish-npm-insider', 'promote-npm', 'notify-release', 'sync-insiders-sdk']);
 const RELEASE_ACTIONS_USES_RE =
   /^\s*(?:-\s*)?uses\s*:\s*['"]?dream-num\/release-actions\/([A-Za-z0-9_.-]+)@([^\s'"]+)['"]?/u;
 

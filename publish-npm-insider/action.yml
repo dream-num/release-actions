@@ -75,7 +75,7 @@ runs:
     - id: upload-fallback
       name: Upload temporary tarball artifact for Insider pull fallback
       if: steps.publish.outputs.fallback_needed == 'true'
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: insider-fallback-${{ github.run_id }}-${{ github.run_attempt }}
         path: ${{ steps.publish.outputs.fallback_dir }}
@@ -93,7 +93,7 @@ runs:
 
     - name: Upload insider receipt and package footprint artifact
       if: inputs.upload-receipt == 'true'
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: insider-release-v1-${{ github.run_attempt }}
         path: ${{ steps.publish.outputs.receipt_dir }}

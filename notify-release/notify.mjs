@@ -38,7 +38,7 @@ export async function readBatchStats(path) {
     let failed = 0;
     for (const pkg of parsed.packages) {
       if (pkg?.status === 'published' || pkg?.status === 'submitted') published += 1;
-      else if (pkg?.status === 'skipped_already_published') skipped += 1;
+      else if (pkg?.status === 'skipped_already_published' || pkg?.status === 'reused') skipped += 1;
       else if (pkg?.status === 'failed_or_unknown') failed += 1;
     }
     return { total: parsed.packages.length, published, skipped, failed };

@@ -5,7 +5,7 @@ import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {INSIDER} from './engine.mjs';
-import {parseBatch,runBatch} from './batch.mjs';
+import {formatBatchPromotionSummary,parseBatch,runBatch} from './batch.mjs';
 
 const h=(x)=>'sha512-'+createHash('sha512').update(x).digest('base64');
 const manifest={schema:1,batchId:'sdk-cohort-1',sourceRegistry:INSIDER,packages:[
@@ -70,4 +70,17 @@ test('rejects duplicate package, extra member, and wrong source registry',async 
   const f=await setup(t);f.deps.plan=async()=>({...exact,packages:[entries[0],{...entries[1],name:'unexpected'}]});
   await assert.rejects(runBatch({...f,raw,mode:'submit',env}),/plan mismatch/);
   assert.equal(f.steps.length,0);
+});
+test('formatBatchPromotionSummary renders package status in Action column without undefined',()=>{
+  const md=formatBatchPromotionSummary({
+    mode:'submit',
+    packages:[
+      {name:'@synthetic/cli',version:'1.0.0-rc.1',tag:'rc',status:'submitted',integrity:h('cli')},
+      {name:'@synthetic/collab',version:'2.0.0-rc.1',tag:'rc',status:'reused',integrity:h('collab')},
+    ],
+    retirement:{status:'completed',retiredCount:2,alreadyRetiredCount:0},
+  },{});
+  assert.match(md,/\| `@synthetic\/cli` \| `1\.0\.0-rc\.1` \| `rc` \| `submitted` \|/);
+  assert.match(md,/\| `@synthetic\/collab` \| `2\.0\.0-rc\.1` \| `rc` \| `reused` \|/);
+  assert.doesNotMatch(md,/`undefined`/);
 });
