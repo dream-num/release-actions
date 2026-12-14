@@ -5,7 +5,7 @@ Caller repositories reference actions via the floating major tag `@v1` (exact re
 
 ## Available Actions
 
-- `publish-npm-insider`: reads `.github/release-units.json` + `${{ toJSON(inputs) }}` (or legacy `packages` + `version`), enforces that every non-`private` package under `packages/` is assigned to a unit, packs with `pnpm pack` to resolve `workspace:` dependencies and compute local SHA-512 digests, publishes to Insider NPM via native `npm publish`, and uploads a merged Schema 1 `insider-receipt.json` artifact (`insider-release-v1-<attempt>`).
+- `publish-npm-insider`: single-path Insider publisher that accepts pre-packed tarballs (`tarballs-dir`, `channel`, `version`), validates manifests and candidate public runtime dependencies, runs lightweight metadata preflight (`PUT /<package>?dryRun=true`), publishes topologically package-by-package via standard npm `PUT /<package>` using GitHub Actions OIDC, and uploads Schema 1 `insider-receipt.json` + `package-footprint.observation.json` (`insider-release-v1-<attempt>`).
 - `bump-npm-versions`: bumps `package.json` versions for selected units in `.github/release-units.json` (`unchanged | patch | minor | major | custom`, blocking ambiguous auto-bumps from prereleases), writes a Job Summary, and opens/updates an auto-merge PR.
 - `resolve-npm-source-run`: resolves a trusted producer's newest successful run attempt (by tagless `allowedRefs` + `version`, `tag`, or `run-id`) into an exact Batch v1 JSON and verified `commit` SHA without registry access.
 - `promote-npm`: downloads exact Insider tarballs, verifies SHA-512 integrity against the receipt, and publishes them to public `registry.npmjs.org` via native `npm` with OIDC Provenance (`--provenance`).

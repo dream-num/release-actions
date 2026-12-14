@@ -1,7 +1,7 @@
 import {appendFile, readFile, writeFile} from 'node:fs/promises';
 import {join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {loadReleaseUnits} from '../publish-npm-insider/units.mjs';
+import {loadReleaseUnits} from './units.mjs';
 
 const require = (ok, message) => { if (!ok) throw Error(message); };
 const stableSemver = /^(\d+)\.(\d+)\.(\d+)$/u;

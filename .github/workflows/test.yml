@@ -68,8 +68,9 @@ jobs:
         continue-on-error: true
         uses: ./publish-npm-insider
         with:
-          config: synthetic-missing.json
-          inputs: '{}'
+          tarballs-dir: synthetic-missing-dir
+          channel: candidate
+          version: 1.0.0
           upload-receipt: 'false'
       - id: bad_tag
         continue-on-error: true
