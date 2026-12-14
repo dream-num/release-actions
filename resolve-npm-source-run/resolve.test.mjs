@@ -337,3 +337,86 @@ test('branch+version mode ignores runs from branches outside allowedRefs', async
   });
   await assert.rejects(f.run(), /No successful publishing run matched version 1\.2\.3/);
 });
+
+test('producerFile loads static policy from default branch and derives dist-tag for 1-per-line string package arrays', async () => {
+  const policyJson = JSON.stringify({
+    repository,
+    workflow,
+    event: 'workflow_dispatch',
+    allowedRefs: ['refs/heads/main', 'refs/heads/release/*'],
+    publishJob: 'publish',
+    versionPackage: 'example-cli',
+    packages: ['example-cli', '@univer-cli/config'],
+  }, null, 2);
+  const policySha = 'e'.repeat(40);
+  const base = branchVersionFixture({
+    runs: [{ ...run, head_branch: 'main', display_title: 'Release 1.7.0-alpha.1', created_at: '2026-01-01T00:05:00Z' }],
+    receiptOverrides: {
+      packages: [
+        { name: 'example-cli', version: '1.7.0-alpha.1', integrity: hash },
+        { name: '@univer-cli/config', version: '1.7.0-alpha.1', integrity: hash },
+      ],
+    },
+  });
+  const baseFixture = fixture({
+    headBranch: 'main',
+    repository: { default_branch: 'main' },
+    receipt: {
+      ref: 'refs/heads/main',
+      packages: [
+        { name: 'example-cli', version: '1.7.0-alpha.1', integrity: hash },
+        { name: '@univer-cli/config', version: '1.7.0-alpha.1', integrity: hash },
+      ],
+    },
+  });
+  const fetcher = async (url, init) => {
+    if (url === root + '/contents/.github/promote-policy.json?ref=refs%2Fheads%2Fmain') {
+      return Response.json({
+        type: 'file',
+        encoding: 'base64',
+        sha: policySha,
+        content: Buffer.from(policyJson, 'utf8').toString('base64'),
+      });
+    }
+    if (url === home + '/workflows/' + workflowId + '/runs?event=workflow_dispatch&per_page=30') {
+      return Response.json({
+        total_count: 1,
+        workflow_runs: [{ ...run, head_branch: 'main', display_title: 'Release 1.7.0-alpha.1', created_at: '2026-01-01T00:05:00Z' }],
+      });
+    }
+    return baseFixture.fetcher(url, init);
+  };
+
+  const result = await resolveRun(
+    {
+      repository,
+      workflow: 'release.yml',
+      version: 'v1.7.0-alpha.1',
+      producerFile: '.github/promote-policy.json',
+      token,
+    },
+    { fetcher, now: Date.parse('2026-01-01T12:00:00Z') },
+  );
+  assert.equal(result.version, '1.7.0-alpha.1');
+  assert.deepEqual(
+    result.batch.packages.map((p) => ({ name: p.name, tag: p.tag })),
+    [
+      { name: 'example-cli', tag: 'alpha' },
+      { name: '@univer-cli/config', tag: 'alpha' },
+    ],
+  );
+  assert.ok(base);
+
+  await assert.rejects(
+    resolveRun({ repository, workflow: 'release.yml', version: '1.7.0', producer: '{}', producerFile: '.github/promote-policy.json' }, { fetcher }),
+    /Provide either producer JSON or producer-file/,
+  );
+  await assert.rejects(
+    resolveRun({ repository, workflow: 'release.yml', version: '1.7.0', producerFile: 'packages/foo/policy.json' }, { fetcher }),
+    /Invalid producer policy file path/,
+  );
+  await assert.rejects(
+    resolveRun({ repository, workflow: 'release.yml', version: '1.7.0-insiders.1', producerFile: '.github/promote-policy.json', token }, { fetcher }),
+    /Promotable version must be/,
+  );
+});

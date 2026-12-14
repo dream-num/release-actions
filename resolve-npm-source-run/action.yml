@@ -17,8 +17,13 @@ inputs:
     description: Exact npm version, resolved using the reviewed producer's tag convention
     required: false
   producer:
-    description: Trusted caller JSON defining repository, workflow, ref, publish job and allowed packages
-    required: true
+    description: Trusted caller JSON defining repository, workflow, ref, publish job and allowed packages (mutually exclusive with producer-file)
+    required: false
+    default: ''
+  producer-file:
+    description: Repository-relative path (.github/*.json) to a static JSON producer policy on the source repository's default branch (mutually exclusive with producer)
+    required: false
+    default: ''
   token:
     description: Optional source repository read token (defaults to github.token for same-repo private/public lookups)
     required: false
@@ -51,5 +56,6 @@ runs:
         SOURCE_TAG: ${{ inputs.tag }}
         SOURCE_VERSION: ${{ inputs.version }}
         SOURCE_PRODUCER: ${{ inputs.producer }}
+        SOURCE_PRODUCER_FILE: ${{ inputs.producer-file }}
         SOURCE_ACTIONS_TOKEN: ${{ inputs.token }}
       run: node "$GITHUB_ACTION_PATH/resolve.mjs"

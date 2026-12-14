@@ -1,0 +1,61 @@
+name: Prepare SDK Cohort Release
+description: Validate target SemVer, align upstream SDK dependencies, bump non-private Release Cohort manifests, verify checks, and open or update a release preparation PR.
+
+inputs:
+  target-version:
+    description: Exact formal or prerelease SemVer (e.g. 1.7.0-alpha.1 or 1.7.0); optional leading v is stripped.
+    required: true
+  package-dirs:
+    description: Comma- or space-separated workspace directories containing Release Cohort packages (e.g. "packages,packages-community").
+    required: false
+    default: packages
+  update-command:
+    description: Shell command to install workspace dependencies and align upstream Univer SDK versions (TARGET_VERSION is exported in env).
+    required: true
+  check-command:
+    description: Shell command to verify build, typecheck, and release contracts after bumping manifests.
+    required: true
+  base-branch:
+    description: Base branch for the release preparation PR.
+    required: false
+    default: ${{ github.ref_name }}
+  branch-prefix:
+    description: Head branch prefix for the release preparation PR.
+    required: false
+    default: chore/prepare-release-
+  pr-title:
+    description: Optional custom PR title (defaults to "chore(release): prepare SDK release <target-version>").
+    required: false
+    default: ''
+  token:
+    description: GitHub token with contents:write and pull-requests:write (pass a GitHub App token such as dream-num/private-actions/github-token@v1 so the PR triggers pull_request CI).
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  target-version:
+    description: Normalized target SemVer without leading v.
+    value: ${{ steps.prepare.outputs.target-version }}
+  bumped-count:
+    description: Number of non-private Release Cohort package manifests updated.
+    value: ${{ steps.prepare.outputs.bumped-count }}
+  pr-url:
+    description: Created or updated release preparation PR URL (empty when already aligned).
+    value: ${{ steps.prepare.outputs.pr-url }}
+
+runs:
+  using: composite
+  steps:
+    - id: prepare
+      name: Align upstream SDK, bump cohort versions, and open release PR
+      shell: bash
+      env:
+        INPUT_TARGET_VERSION: ${{ inputs.target-version }}
+        INPUT_PACKAGE_DIRS: ${{ inputs.package-dirs }}
+        INPUT_UPDATE_COMMAND: ${{ inputs.update-command }}
+        INPUT_CHECK_COMMAND: ${{ inputs.check-command }}
+        INPUT_BASE_BRANCH: ${{ inputs.base-branch }}
+        INPUT_BRANCH_PREFIX: ${{ inputs.branch-prefix }}
+        INPUT_PR_TITLE: ${{ inputs.pr-title }}
+        INPUT_TOKEN: ${{ inputs.token }}
+      run: node "${{ github.action_path }}/prepare.mjs"

@@ -232,6 +232,21 @@ export function lintWorkflowContent(relPath, content, schemas) {
         });
       }
     }
+
+    if (actionName === 'resolve-npm-source-run') {
+      const hasProducer = providedInputs.has('producer');
+      const hasProducerFile = providedInputs.has('producer-file');
+      if (hasProducer === hasProducerFile) {
+        findings.push({
+          file: relPath,
+          line: usesLine,
+          rule: 'release-actions-input-contract',
+          severity: 'error',
+          message:
+            'dream-num/release-actions/resolve-npm-source-run requires exactly one of "producer" or "producer-file"',
+        });
+      }
+    }
   }
 
   if (usesOidcActionLine > 0 && !hasIdTokenWrite) {

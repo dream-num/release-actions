@@ -29,8 +29,18 @@ async function body(response, limit) {
 }
 
 const workflowPath = /^\.github\/workflows\/([A-Za-z0-9._-]+\.ya?ml)$/u;
+const producerFilePath = /^\.github\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*\.json$/u;
 const exactTag = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$/u;
 const allowedBranchPattern = /^refs\/heads\/(?:[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*)(?:\/\*)?$/u;
+const stableSemverPattern = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/u;
+const promotablePrereleasePattern = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-(alpha|beta|rc)\.[0-9A-Za-z.-]+$/u;
+
+export function derivePromotableDistTag(version) {
+  if (stableSemverPattern.test(version)) return 'latest';
+  const pre = promotablePrereleasePattern.exec(version);
+  if (pre) return pre[4];
+  throw Error(`Promotable version must be X.Y.Z or X.Y.Z-(alpha|beta|rc).<n>; got ${version}`);
+}
 
 function matchesAllowedRef(ref, allowedRefs) {
   return allowedRefs.some(pattern =>
@@ -218,15 +228,70 @@ function readReceipt(zip) {
   try { return JSON.parse(child.stdout); } catch { throw Error('Invalid receipt JSON'); }
 }
 
-export async function resolveRun({repository, runId, producer, token, workflow, tag, version}, {fetcher=fetch, now=Date.now(), callerRepository, callerRepositoryId}={}) {
+export async function resolveRun({repository, runId, producer, producerFile, token, workflow, tag, version}, {fetcher=fetch, now=Date.now(), callerRepository, callerRepositoryId}={}) {
   const byVersion = version !== undefined && version !== '';
   const byTag = byVersion || !!tag || !!workflow;
   require(byTag ? (!runId && typeof workflow==='string' && workflowPath.test('.github/workflows/'+workflow) &&
     (byVersion ? !tag : typeof tag==='string' && exactTag.test(tag) && !tag.includes('..')))
     : (typeof runId==='string' && /^[1-9][0-9]*$/u.test(runId) && safeID(Number(runId))),
     'Provide either an exact run ID or a workflow filename and Git tag or version');
-  if (byVersion) validateVersion(version);
+  if (byVersion) {
+    if (typeof version === 'string' && /^v[0-9]/u.test(version)) version = version.slice(1);
+    validateVersion(version);
+  }
   require(typeof repository === 'string' && repositoryPattern.test(repository) && !/\/(?:\.|\.\.)$/u.test(repository) && repository.length <= 150, 'Invalid source repository');
+  const hasProducer = producer !== undefined && producer !== '';
+  const hasProducerFile = producerFile !== undefined && producerFile !== '';
+  require(hasProducer !== hasProducerFile, 'Provide either producer JSON or producer-file');
+  const root = '/repos/' + repository;
+  const sourceOwner = repository.split('/')[0];
+  const headers = {accept:'application/vnd.github+json','x-github-api-version':'2022-11-28',
+    ...(token ? {authorization:'Bearer '+token} : {})};
+  async function request(url, options) {
+    try { return await fetcher(url,{...options,redirect:'manual',cache:'no-store',signal:AbortSignal.timeout(10000)}); }
+    catch { throw Error('GitHub source request failed'); }
+  }
+  async function json(path) {
+    const result = await request(api + path,{headers});
+    require(result.status === 200,'GitHub source API did not return the requested record');
+    const bytes = await body(result,1024*1024);
+    try { return JSON.parse(bytes); } catch { throw Error('Invalid GitHub source metadata'); }
+  }
+  function verifyRepositoryRecord(repo) {
+    require(repo?.full_name === repository && safeID(repo.id) && repo.owner?.login === sourceOwner &&
+      safeID(repo.owner.id), 'GitHub did not confirm the exact source repository and owner');
+    if (callerRepository === repository) {
+      require(typeof callerRepositoryId === 'string' && String(repo.id) === callerRepositoryId,
+        'Source repository does not match the running workflow repository');
+    }
+  }
+  let preFetchedRepo;
+  let policyFileCheck;
+  if (hasProducerFile) {
+    require(typeof producerFile === 'string' && producerFilePath.test(producerFile) &&
+      !producerFile.includes('..') && producerFile.length <= 200, 'Invalid producer policy file path');
+    preFetchedRepo = await json(root);
+    verifyRepositoryRecord(preFetchedRepo);
+    require(typeof preFetchedRepo.default_branch === 'string' && /^[A-Za-z0-9._/-]{1,128}$/u.test(preFetchedRepo.default_branch),
+      'GitHub did not return a valid default branch for source repository');
+    const defaultBranch = preFetchedRepo.default_branch;
+    const policyApiPath = root + '/contents/' + producerFile.split('/').map(encodeURIComponent).join('/') +
+      '?ref=' + encodeURIComponent('refs/heads/' + defaultBranch);
+    const readPolicyRecord = async () => {
+      const record = await json(policyApiPath);
+      require(record?.type === 'file' && record?.encoding === 'base64' &&
+        typeof record.content === 'string' && typeof record.sha === 'string' && sha.test(record.sha),
+        'GitHub did not return a valid producer policy file');
+      return record;
+    };
+    const initialPolicy = await readPolicyRecord();
+    producer = Buffer.from(initialPolicy.content.replace(/\s+/gu, ''), 'base64').toString('utf8');
+    policyFileCheck = async (currentRepo) => {
+      require(currentRepo.default_branch === defaultBranch, 'Source repository default branch changed during verification');
+      const latestPolicy = await readPolicyRecord();
+      require(latestPolicy.sha === initialPolicy.sha, 'Producer policy file changed during verification');
+    };
+  }
   require(typeof producer === 'string' && Buffer.byteLength(producer) <= 32 * 1024,'Invalid producer policy');
   let p;
   try { p = JSON.parse(producer); } catch { throw Error('Invalid producer policy JSON'); }
@@ -268,40 +333,31 @@ export async function resolveRun({repository, runId, producer, token, workflow, 
     Array.isArray(p.packages) && p.packages.length >= 1 && p.packages.length <= 100,
     'Source repository is not allowed by caller policy');
   const packages = new Map();
+  const derivedTag = p.packages.some(entry => typeof entry === 'string')
+    ? (require(byVersion, 'String package entries require a version input to derive dist-tag'), derivePromotableDistTag(version))
+    : undefined;
   for (const entry of p.packages) {
-    require(keysAre(entry,['name','tag']) && !packages.has(entry.name) &&
-      ['latest','alpha','beta','rc','promoted'].includes(entry.tag), 'Invalid producer package policy');
-    validatePackageName(entry.name);
-    packages.set(entry.name,entry.tag);
+    if (typeof entry === 'string') {
+      require(!packages.has(entry), 'Invalid producer package policy');
+      validatePackageName(entry);
+      packages.set(entry, derivedTag);
+    } else {
+      require(keysAre(entry,['name','tag']) && !packages.has(entry.name) &&
+        ['latest','alpha','beta','rc','promoted'].includes(entry.tag), 'Invalid producer package policy');
+      validatePackageName(entry.name);
+      packages.set(entry.name,entry.tag);
+    }
   }
   require(!(checkTagVersion || byBranchVersion) || packages.has(p.versionPackage),'Version package is not allowed by caller policy');
-  const root = '/repos/' + repository;
-  const headers = {accept:'application/vnd.github+json','x-github-api-version':'2022-11-28',
-    ...(token ? {authorization:'Bearer '+token} : {})};
-  async function request(url, options) {
-    try { return await fetcher(url,{...options,redirect:'manual',cache:'no-store',signal:AbortSignal.timeout(10000)}); }
-    catch { throw Error('GitHub source request failed'); }
-  }
-  async function json(path) {
-    const result = await request(api + path,{headers});
-    require(result.status === 200,'GitHub source API did not return the requested record');
-    const bytes = await body(result,1024*1024);
-    try { return JSON.parse(bytes); } catch { throw Error('Invalid GitHub source metadata'); }
-  }
   const workflowFile = workflowPath.exec(p.workflow)[1];
-  const sourceOwner = repository.split('/')[0];
-  async function sourceIdentity() {
+  async function sourceIdentity(checkPolicyFile = false) {
     // Follow no redirect: a moved or renamed producer must be reviewed under its new name.
-    const repo = await json(root);
-    require(repo?.full_name === repository && safeID(repo.id) && repo.owner?.login === sourceOwner &&
-      safeID(repo.owner.id), 'GitHub did not confirm the exact source repository and owner');
-    // Inside the producer's own repository, bind to GitHub's immutable job context.
-    if (callerRepository === repository) {
-      require(typeof callerRepositoryId === 'string' && String(repo.id) === callerRepositoryId,
-        'Source repository does not match the running workflow repository');
-    }
+    const repo = preFetchedRepo ?? await json(root);
+    preFetchedRepo = undefined;
+    verifyRepositoryRecord(repo);
     require(p.repositoryId === undefined || repo.id === p.repositoryId,
       'Source repository no longer matches its previous identity pin');
+    if (checkPolicyFile && policyFileCheck) await policyFileCheck(repo);
     const workflowRecord = await json(root+'/actions/workflows/'+encodeURIComponent(workflowFile));
     require(workflowRecord?.path === p.workflow && safeID(workflowRecord.id),
       'GitHub did not confirm the exact source workflow');
@@ -381,7 +437,7 @@ export async function resolveRun({repository, runId, producer, token, workflow, 
   const current = identity(await json(base));
   require(current.run_attempt === attempt && current.head_sha === exact.head_sha,'Source attempt changed during verification');
   await selected?.assertUnchanged();
-  const currentSource = await sourceIdentity();
+  const currentSource = await sourceIdentity(true);
   require(currentSource.repositoryId === source.repositoryId && currentSource.ownerId === source.ownerId &&
     currentSource.workflowId === source.workflowId,'Source repository or workflow identity changed during verification');
   return {batch,attempt,runId:Number(runId),commit:exact.head_sha,...((checkTagVersion || byBranchVersion) ? {version} : {})};
@@ -391,7 +447,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   try {
     const {batch,attempt,runId,version,commit} = await resolveRun({repository:process.env.SOURCE_REPOSITORY,runId:process.env.SOURCE_RUN_ID,
       workflow:process.env.SOURCE_WORKFLOW,tag:process.env.SOURCE_TAG,version:process.env.SOURCE_VERSION,
-      producer:process.env.SOURCE_PRODUCER,token:process.env.SOURCE_ACTIONS_TOKEN},
+      producer:process.env.SOURCE_PRODUCER,producerFile:process.env.SOURCE_PRODUCER_FILE,token:process.env.SOURCE_ACTIONS_TOKEN},
       {callerRepository:process.env.GITHUB_REPOSITORY,callerRepositoryId:process.env.GITHUB_REPOSITORY_ID});
     await appendFile(process.env.GITHUB_OUTPUT,'batch='+JSON.stringify(batch)+'\nattempt='+attempt+'\nrun_id='+runId+'\nversion='+(version??'')+'\ncommit='+commit+'\n');
   } catch (error) {

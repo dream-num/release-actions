@@ -102,3 +102,45 @@ jobs:
   const findings = lintWorkflowContent('.github/workflows/release.yml', goodWorkflow, schemas);
   assert.deepEqual(findings, []);
 });
+
+test('lint-release-workflows requires resolve-npm-source-run to specify exactly one of producer or producer-file', async () => {
+  const schemas = await loadActionSchemas(actionsRoot);
+  assert.ok(schemas.has('prepare-sdk-release'));
+
+  const validPromote = `
+name: Promote
+on:
+  workflow_dispatch:
+jobs:
+  promote:
+    runs-on: [spot, io]
+    permissions:
+      contents: write
+      id-token: write
+      actions: read
+    steps:
+      - uses: dream-num/release-actions/resolve-npm-source-run@v1
+        with:
+          repository: dream-num/univer-cli-sdk
+          workflow: release.yml
+          version: 1.7.0
+          producer-file: .github/promote-policy.json
+      - uses: dream-num/release-actions/promote-npm@v1
+        with:
+          batch: '{}'
+      - uses: dream-num/release-actions/notify-release@v1
+        with:
+          event: public-promote
+          status: success
+          product: univer-cli-sdk
+          version: 1.7.0
+`;
+  assert.deepEqual(lintWorkflowContent('.github/workflows/promote-public.yml', validPromote, schemas), []);
+
+  const missingBoth = validPromote.replace('          producer-file: .github/promote-policy.json\n', '');
+  assert.ok(
+    lintWorkflowContent('.github/workflows/promote-public.yml', missingBoth, schemas).some((f) =>
+      /exactly one of "producer" or "producer-file"/u.test(f.message),
+    ),
+  );
+});
