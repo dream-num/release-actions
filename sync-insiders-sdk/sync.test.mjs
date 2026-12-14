@@ -19,7 +19,7 @@ test('buildSyncPrCopy formats passed and failed adaptation PR bodies with versio
     updateCommand: 'pnpm update:sdk -- "$TARGET_VERSION"',
   });
   assert.equal(ok.title, 'chore(insiders): sync Univer SDK to 1.7.0-insiders.20261213-d792742');
-  assert.match(ok.body, /auto-merging into `next`/);
+  assert.match(ok.body, /auto-merging into `main`/);
   assert.match(ok.body, /<!-- univer-insiders-version:1\.7\.0-insiders\.20261213-d792742 -->/);
 
   const fail = buildSyncPrCopy({
@@ -28,7 +28,8 @@ test('buildSyncPrCopy formats passed and failed adaptation PR bodies with versio
     updateCommand: 'pnpm update:sdk -- "$TARGET_VERSION"',
   });
   assert.match(fail.body, /Checks FAILED/);
-  assert.match(fail.body, /Commit adaptation fixes directly to this PR/);
+  assert.match(fail.body, /Commit adaptation fixes directly to this PR; once merged into `main`/);
+  assert.doesNotMatch(fail.body, /\(or `next`\)/);
 });
 
 test('configurePrivateScopes appends @univerjs, @univerjs-pro, and @univer-cli registries', () => {

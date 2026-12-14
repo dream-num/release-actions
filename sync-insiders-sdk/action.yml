@@ -1,5 +1,5 @@
 name: Sync Insiders SDK
-description: Sync an upstream Univer insiders SDK version onto the next integration branch via a single reusable PR, auto-merging when checks pass or notifying WeCom when adaptation fixes are required.
+description: Sync an upstream Univer insiders SDK version onto the target trunk branch (default main) via a single reusable PR, auto-merging when checks pass or notifying WeCom when adaptation fixes are required.
 
 inputs:
   version:
@@ -15,9 +15,9 @@ inputs:
     description: Shell command to verify build, typecheck, and tests against the synced SDK.
     required: true
   base-branch:
-    description: Target integration branch (created from origin/main if absent).
+    description: Target branch for insiders sync (defaults to main; created from origin/main if absent).
     required: false
-    default: next
+    default: main
   sync-branch:
     description: Reusable PR branch name for insiders sync.
     required: false

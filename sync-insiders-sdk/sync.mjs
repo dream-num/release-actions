@@ -14,11 +14,11 @@ export function validateInsidersVersion(raw) {
   return version;
 }
 
-export function buildSyncPrCopy({ version, checkPassed, updateCommand }) {
+export function buildSyncPrCopy({ version, checkPassed, updateCommand, baseBranch = 'main' }) {
   const title = `chore(insiders): sync Univer SDK to ${version}`;
   const statusNote = checkPassed
-    ? 'Checks passed; auto-merging into `next` and triggering insiders release.'
-    : `Checks FAILED against upstream \`${version}\`. Commit adaptation fixes directly to this PR (or \`next\`); once merged into \`next\`, insiders release will trigger automatically.`;
+    ? `Checks passed; auto-merging into \`${baseBranch}\` and triggering insiders release.`
+    : `Checks FAILED against upstream \`${version}\`. Commit adaptation fixes directly to this PR; once merged into \`${baseBranch}\`, insiders release will trigger automatically.`;
   const body = [
     `Automated insiders SDK sync for \`${version}\`:`,
     '',
@@ -59,7 +59,7 @@ export function configurePrivateScopes(npmrcPath = join(homedir(), '.npmrc'), re
 
 export function runSync(env = process.env) {
   const version = validateInsidersVersion(env.INPUT_VERSION);
-  const baseBranch = String(env.INPUT_BASE_BRANCH ?? 'next').trim() || 'next';
+  const baseBranch = String(env.INPUT_BASE_BRANCH ?? 'main').trim() || 'main';
   const syncBranch = String(env.INPUT_SYNC_BRANCH ?? 'chore/sync-insiders').trim() || 'chore/sync-insiders';
   const updateCommand = String(env.INPUT_UPDATE_COMMAND ?? '').trim();
   const checkCommand = String(env.INPUT_CHECK_COMMAND ?? '').trim();
@@ -105,7 +105,7 @@ export function runSync(env = process.env) {
   runCommand('git', ['commit', '-m', `chore(insiders): sync Univer SDK to ${version}`]);
   runCommand('git', ['push', '--force-with-lease', 'origin', syncBranch]);
 
-  const { title, body } = buildSyncPrCopy({ version, checkPassed, updateCommand });
+  const { title, body } = buildSyncPrCopy({ version, checkPassed, updateCommand, baseBranch });
   const ghEnv = { ...env, GH_TOKEN: env.INPUT_TOKEN || env.GH_TOKEN || '' };
   let prUrl = runCommand(
     'gh',
