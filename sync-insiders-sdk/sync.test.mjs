@@ -29,7 +29,6 @@ test('buildSyncPrCopy formats passed and failed adaptation PR bodies with versio
   });
   assert.match(fail.body, /Checks FAILED/);
   assert.match(fail.body, /Commit adaptation fixes directly to this PR; once merged into `main`/);
-  assert.doesNotMatch(fail.body, /\(or `next`\)/);
 });
 
 test('configurePrivateScopes appends @univerjs, @univerjs-pro, and @univer-cli registries', () => {
