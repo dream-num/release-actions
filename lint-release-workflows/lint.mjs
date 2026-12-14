@@ -8,6 +8,10 @@ const REMOVED_ACTIONS = new Map([
     'resolve-npm-source-run',
     'Action "dream-num/release-actions/resolve-npm-source-run" has been removed; call dream-num/release-actions/promote-npm@v1 directly with version',
   ],
+  [
+    'check-npm-public',
+    'Action "dream-num/release-actions/check-npm-public" has been removed; promote-npm already verifies public registry readback and exact SHA-512 integrity',
+  ],
 ]);
 const RELEASE_ACTIONS_USES_RE =
   /^\s*(?:-\s*)?uses\s*:\s*['"]?dream-num\/release-actions\/([A-Za-z0-9_.-]+)@([^\s'"]+)['"]?/u;
@@ -83,7 +87,7 @@ export async function loadActionSchemas(actionsRoot) {
   const entries = await readdir(actionsRoot, { withFileTypes: true });
   const schemas = new Map();
   for (const entry of entries) {
-    if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+    if (!entry.isDirectory() || entry.name.startsWith('.') || entry.name.startsWith('_')) continue;
     const actionYmlPath = join(actionsRoot, entry.name, 'action.yml');
     try {
       const content = await readFile(actionYmlPath, 'utf8');
@@ -95,7 +99,7 @@ export async function loadActionSchemas(actionsRoot) {
   return schemas;
 }
 
-export function lintWorkflowContent(relPath, content, schemas) {
+export function lintWorkflowContent(relPath, content, schemas, { repoPrivate } = {}) {
   const findings = [];
   const lines = content.split(/\r?\n/u);
   const allowNoNotify = /lint-release-workflows\s*:\s*allow-no-notify/u.test(content);
@@ -116,13 +120,36 @@ export function lintWorkflowContent(relPath, content, schemas) {
       hasIdTokenWrite = true;
     }
 
-    if (/\bINSIDER_TOKEN\s*:\s*\$\{\{\s*secrets\.(?:NPM_TOKEN|GH_TOKEN|GITHUB_TOKEN|CLI_INSIDER_NPM_TOKEN)\b/u.test(trimmed)) {
+    if (/^\s*INSIDER_TOKEN\s*:/u.test(code)) {
       findings.push({
         file: relPath,
         line: i + 1,
         rule: 'prefer-insider-oidc',
         severity: 'error',
         message: `Workflow "${relPath}" passes a static token to INSIDER_TOKEN; remove INSIDER_TOKEN and grant "id-token: write" to authenticate via GitHub Actions OIDC`,
+      });
+    }
+
+    if (/^\s*(?:-\s*)?uses\s*:\s*['"]?actions\/upload-artifact@v4(?:\b|$)/u.test(code)) {
+      findings.push({
+        file: relPath,
+        line: i + 1,
+        rule: 'no-deprecated-node20-actions',
+        severity: 'error',
+        message: `Workflow "${relPath}" uses deprecated Node 20 action "actions/upload-artifact@v4"; upgrade to "actions/upload-artifact@v7"`,
+      });
+    }
+
+    if (
+      repoPrivate === false &&
+      /^\s*(?:-\s*)?uses\s*:\s*['"]?dream-num\/(?:private-actions|agent-actions|setup-actions)\//u.test(code)
+    ) {
+      findings.push({
+        file: relPath,
+        line: i + 1,
+        rule: 'no-private-actions-in-public-repo',
+        severity: 'error',
+        message: `Public repository workflow "${relPath}" must not reference private organization actions (dream-num/private-actions, agent-actions, or setup-actions)`,
       });
     }
 
@@ -291,6 +318,7 @@ export async function lintWorkflowsDirectory({
   workingDirectory = '.',
   workflowsDir = '.github/workflows',
   actionsRoot,
+  repoPrivate,
 }) {
   const root = resolve(workingDirectory);
   const absWorkflowsDir = resolve(root, workflowsDir);
@@ -315,7 +343,7 @@ export async function lintWorkflowsDirectory({
     const absPath = join(absWorkflowsDir, file);
     const relPath = relative(root, absPath);
     const content = await readFile(absPath, 'utf8');
-    findings.push(...lintWorkflowContent(relPath, content, schemas));
+    findings.push(...lintWorkflowContent(relPath, content, schemas, { repoPrivate }));
   }
 
   return { filesChecked: files.length, findings };
@@ -323,10 +351,13 @@ export async function lintWorkflowsDirectory({
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
+    const rawPrivate = (process.env.LINT_REPO_PRIVATE ?? '').trim().toLowerCase();
+    const repoPrivate = rawPrivate === 'false' ? false : rawPrivate === 'true' ? true : undefined;
     const { filesChecked, findings } = await lintWorkflowsDirectory({
       workingDirectory: process.env.LINT_WORKING_DIRECTORY || '.',
       workflowsDir: process.env.LINT_WORKFLOWS_DIR || '.github/workflows',
       actionsRoot: process.env.RELEASE_ACTIONS_ROOT || undefined,
+      repoPrivate,
     });
 
     for (const f of findings) {

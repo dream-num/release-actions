@@ -216,3 +216,46 @@ jobs:
     `Expected no-static-token finding, got: ${JSON.stringify(findings)}`,
   );
 });
+
+test('lint-release-workflows forbids removed check-npm-public, upload-artifact@v4, and private actions in public repos', async () => {
+  const schemas = await loadActionSchemas(actionsRoot);
+  assert.equal(schemas.has('check-npm-public'), false);
+  assert.equal(schemas.has('_shared'), false);
+
+  const workflow = `
+name: Public Release
+on:
+  workflow_dispatch:
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: dream-num/private-actions/upload-artifact@v1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: report
+          path: report.json
+      - uses: dream-num/release-actions/check-npm-public@v1
+        with:
+          package: demo
+          version: 1.0.0
+      - uses: dream-num/release-actions/notify-release@v1
+        with:
+          event: sdk-sync
+          status: failure
+          product: demo
+          wecom-webhook-key: \${{ secrets.WECOM_KEY }}
+`;
+  const findings = lintWorkflowContent('.github/workflows/release.yml', workflow, schemas, { repoPrivate: false });
+  const rules = new Set(findings.map((f) => f.rule));
+  assert.ok(rules.has('no-private-actions-in-public-repo'));
+  assert.ok(rules.has('no-deprecated-node20-actions'));
+  assert.ok(rules.has('release-actions-removed-action'));
+  assert.ok(rules.has('no-workflow-wecom-webhook-key'));
+  assert.ok(
+    findings.some((f) => f.rule === 'release-actions-input-contract' && /Unknown input "wecom-webhook-key"/u.test(f.message)),
+  );
+});

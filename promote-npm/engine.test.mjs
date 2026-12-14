@@ -44,7 +44,6 @@ const env = {
   GITHUB_RUN_ATTEMPT: "1",
   ACTIONS_ID_TOKEN_REQUEST_URL: "https://example.invalid/oidc",
   ACTIONS_ID_TOKEN_REQUEST_TOKEN: "synthetic-oidc",
-  INSIDER_TOKEN: "synthetic-insider",
 };
 
 async function fixture(
@@ -100,6 +99,8 @@ async function fixture(
   const fetcher = async (url, options) => {
     const value = String(url);
     calls.push({ url: value, options });
+    if (value.startsWith("https://example.invalid/oidc"))
+      return Response.json({ value: "synthetic-oidc-jwt" });
     if (value === `${INSIDER}-/insider/v1/promotions?wait=true&dryRun=true`)
       return Response.json(plan);
     if (value === `${INSIDER}artifact.tgz`) return new Response(bytes);
@@ -218,11 +219,11 @@ test("dry-run validates only one package and retains bytes without public regist
     assert.deepEqual(await readFile(join(f.directory, record.tarball)), f.bytes);
     assert.deepEqual(f.state.writes, []);
     assert.equal(record.plan.publicRegistryWriteVerified, false);
-    assert.ok(f.calls.every(({ url }) => url.startsWith(INSIDER)));
-    const request = f.calls[0];
+    assert.ok(f.calls.every(({ url }) => url.startsWith(INSIDER) || url.startsWith("https://example.invalid/oidc")));
+    const request = f.calls[1];
     assert.deepEqual(JSON.parse(request.options.body), { packages: [{ name: PACKAGE, version }] });
-    assert.equal(request.options.headers.authorization, "Bearer synthetic-insider");
-    assert.ok(!JSON.stringify(record).includes("synthetic-insider"));
+    assert.equal(request.options.headers.authorization, "Bearer synthetic-oidc-jwt");
+    assert.ok(!JSON.stringify(record).includes("synthetic-oidc"));
     assert.equal(f.calls.at(-1).options.headers, undefined);
   }
 });
@@ -274,7 +275,10 @@ test("policy, dependency and auth rejection stops immediately without retry and 
     await assert.rejects(
       preparePromotion({
         ...f,
-        fetcher: async () => {
+        fetcher: async (url) => {
+          if (String(url).startsWith("https://example.invalid/oidc")) {
+            return Response.json({ value: "synthetic-oidc-jwt" });
+          }
           calls += 1;
           return Response.json(
             { error: "REJECTED", message: "policy or public dependency rejected" },
@@ -291,7 +295,11 @@ test("policy, dependency and auth rejection stops immediately without retry and 
 
 test("rejects missing credentials, expanded plans, corrupt bytes, and wrong source manifests", async (t) => {
   const f = await fixture(t);
-  await assert.rejects(preparePromotion({ ...f, env: {} }), /INSIDER_TOKEN/u);
+  await assert.rejects(preparePromotion({ ...f, env: {} }), /GitHub Actions OIDC/u);
+  await assert.rejects(
+    preparePromotion({ ...f, env: { INSIDER_TOKEN: "static-should-be-ignored" } }),
+    /GitHub Actions OIDC/u,
+  );
   for (const change of [
     { status: "running" },
     { dryRun: false },
@@ -301,7 +309,13 @@ test("rejects missing credentials, expanded plans, corrupt bytes, and wrong sour
     { packages: [{ name: PACKAGE, version: "0.8.0", publicVersion: "publish" }] },
   ])
     await assert.rejects(
-      preparePromotion({ ...f, fetcher: async () => Response.json({ ...f.plan, ...change }) }),
+      preparePromotion({
+        ...f,
+        fetcher: async (url) =>
+          String(url).startsWith("https://example.invalid/oidc")
+            ? Response.json({ value: "synthetic-oidc-jwt" })
+            : Response.json({ ...f.plan, ...change }),
+      }),
       /exact completed single-package plan/u,
     );
   f.metadata.dist.integrity = "sha512-wrong";
@@ -533,7 +547,8 @@ test("real insider protocol selects versions from one packument and follows trus
       assert.equal(call.options.headers,undefined);
       assert.equal(call.options.method,"GET");
       assert.equal(call.options.redirect,"manual");
-      assert.ok(!JSON.stringify(call).includes(env.INSIDER_TOKEN));
+      assert.ok(!JSON.stringify(call).includes(env.ACTIONS_ID_TOKEN_REQUEST_TOKEN));
+      assert.ok(!JSON.stringify(call).includes("synthetic-oidc-jwt"));
     }
   }
 });
@@ -564,10 +579,11 @@ test("packument redirects, missing version, and corrupted redirected tarball can
 
 test("safe transport diagnostics identify stage and code without echoing tokens, URLs or bodies", async(t)=>{
   const f=await fixture(t);
-  for (const [cause,pattern] of [[{message:"unexpected redirect"},/unexpected redirect/u],[{code:"ENOTFOUND",message:env.INSIDER_TOKEN},/ENOTFOUND/u],[{message:`secret ${env.INSIDER_TOKEN}`},/fetch failed/u]]) {
-    await assert.rejects(preparePromotion({...f,fetcher:async()=>{throw new TypeError(`secret ${env.INSIDER_TOKEN}`,{cause})}}),e=>{assert.match(e.message,/Insider Promotion dry-run/u);assert.match(e.message,pattern);assert.ok(!e.message.includes(env.INSIDER_TOKEN));return true});
+  const secretToken = env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+  for (const [cause,pattern] of [[{message:"unexpected redirect"},/unexpected redirect/u],[{code:"ENOTFOUND",message:secretToken},/ENOTFOUND/u],[{message:`secret ${secretToken}`},/fetch failed/u]]) {
+    await assert.rejects(preparePromotion({...f,fetcher:async(url)=>{if (String(url).startsWith("https://example.invalid/oidc")) return Response.json({value:"synthetic-oidc-jwt"}); throw new TypeError(`secret ${secretToken}`,{cause})}}),e=>{assert.match(e.message,/Insider Promotion dry-run/u);assert.match(e.message,pattern);assert.ok(!e.message.includes(secretToken));return true});
   }
-  await assert.rejects(preparePromotion({...f,fetcher:async()=>new Response(env.INSIDER_TOKEN,{status:403})}),e=>!e.message.includes(env.INSIDER_TOKEN)&&e.message.includes("HTTP 403"));
+  await assert.rejects(preparePromotion({...f,fetcher:async(url)=>String(url).startsWith("https://example.invalid/oidc")?Response.json({value:"synthetic-oidc-jwt"}):new Response(secretToken,{status:403})}),e=>!e.message.includes(secretToken)&&e.message.includes("HTTP 403"));
 });
 
 test("HTTP 200 invalid JSON never echoes sensitive response prefixes", async (t) => {

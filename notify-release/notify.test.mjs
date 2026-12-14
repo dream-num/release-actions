@@ -19,36 +19,27 @@ test('formatWeComMarkdown renders structured promotion summary with release repo
   assert.match(md, /https:\/\/insider-npm-registry\.univer\.work\/\?version=1\.7\.0-alpha\.1/);
 });
 
-test('dispatchNotification routes public-promote vs insider-publish to distinct keys', async () => {
-  const called = [];
-  const fetcher = async (url) => {
-    called.push(String(url));
-    return new Response(JSON.stringify({ errcode: 0, errmsg: 'ok' }), { status: 200 });
-  };
-
-  await dispatchNotification(
+test('dispatchNotification supports sdk-sync event and ignores legacy webhook keys without OIDC', async () => {
+  let called = false;
+  const skipped = await dispatchNotification(
     {
-      NOTIFY_EVENT: 'public-promote',
-      NOTIFY_STATUS: 'success',
-      NOTIFY_PRODUCT: 'univer-cli-sdk',
+      NOTIFY_EVENT: 'sdk-sync',
+      NOTIFY_STATUS: 'failure',
+      NOTIFY_PRODUCT: 'univer-collaboration-sdk (main sync)',
+      NOTIFY_VERSION: '1.7.0-insiders.20261214-abcdef0',
       WECOM_PUBLIC_WEBHOOK_KEY: 'pub-k',
       WECOM_INSIDER_WEBHOOK_KEY: 'ins-k',
+      WECOM_WEBHOOK_KEY: 'legacy-k',
     },
-    fetcher,
-  );
-  await dispatchNotification(
-    {
-      NOTIFY_EVENT: 'insider-publish',
-      NOTIFY_STATUS: 'success',
-      NOTIFY_PRODUCT: 'univer-cli-sdk',
-      WECOM_PUBLIC_WEBHOOK_KEY: 'pub-k',
-      WECOM_INSIDER_WEBHOOK_KEY: 'ins-k',
+    async () => {
+      called = true;
+      return new Response(null, { status: 500 });
     },
-    fetcher,
   );
-
-  assert.ok(called[0].includes('key=pub-k'));
-  assert.ok(called[1].includes('key=ins-k'));
+  assert.equal(called, false);
+  assert.equal(skipped.mode, 'skipped');
+  assert.equal(skipped.sent, false);
+  assert.match(skipped.markdown, /### SDK Sync —/);
 });
 
 test('dispatchNotification sends central OIDC release event when no webhook key is provided', async () => {

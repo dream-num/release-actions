@@ -3,6 +3,7 @@ import { appendFileSync, existsSync, readdirSync, readFileSync, rmSync, writeFil
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { commitAndPushBranch, mergePullRequest, upsertPullRequest } from '../_shared/git-pr.mjs';
 import { parseSemVer, planSyncRoute } from './plan.mjs';
 
 const PUBLIC_NPM_REGISTRY = 'https://registry.npmjs.org/';
@@ -176,48 +177,28 @@ export async function runSync(env = process.env) {
     return;
   }
 
-  execGit(['config', 'user.name', 'univer-release-bot[bot]']);
-  execGit(['config', 'user.email', 'univer-release-bot[bot]@users.noreply.github.com']);
-  if (dirty) {
-    execGit(['add', '-A']);
-    execGit(['commit', '-m', `chore(release): sync public npm ${version}`]);
-  }
-  execGit(['push', '--force-with-lease', '-u', 'origin', branchName]);
+  const prTitle = `chore(release): sync public npm ${version}`;
+  const prBody = `Automated public npm sync for \`${version}\` (\`${plan.baseBranch}\` -> \`${plan.targetBranch}\`, reason: \`${plan.reason}\`).\n\n- Removes any temporary Insider \`.npmrc\`\n- Refreshes lockfile(s) cleanly from \`https://registry.npmjs.org/\`\n- Auto-merge enabled once all CI & merge-gate checks pass.`;
 
-  const existingPr = execCmd('gh', [
-    'pr',
-    'list',
-    '--base',
-    plan.targetBranch,
-    '--head',
-    branchName,
-    '--state',
-    'open',
-    '--json',
-    'url',
-    '--jq',
-    '.[0].url // ""',
-  ]);
-  const prUrl =
-    existingPr ||
-    execCmd('gh', [
-      'pr',
-      'create',
-      '--base',
-      plan.targetBranch,
-      '--head',
-      branchName,
-      '--title',
-      `chore(release): sync public npm ${version}`,
-      '--body',
-      `Automated public npm sync for \`${version}\` (\`${plan.baseBranch}\` -> \`${plan.targetBranch}\`, reason: \`${plan.reason}\`).\n\n- Removes any temporary Insider \`.npmrc\`\n- Refreshes lockfile(s) cleanly from \`https://registry.npmjs.org/\`\n- Auto-merge enabled once all CI & merge-gate checks pass.`,
-    ]);
+  commitAndPushBranch({
+    branch: branchName,
+    message: prTitle,
+    commitIfDirty: true,
+  });
 
-  try {
-    execCmd('gh', ['pr', 'merge', prUrl, '--auto', '--squash', '--delete-branch']);
-  } catch {
-    console.warn('::warning::Could not enable auto-merge; merge manually once CI checks pass.');
-  }
+  const prUrl = upsertPullRequest({
+    base: plan.targetBranch,
+    head: branchName,
+    title: prTitle,
+    body: prBody,
+  });
+
+  mergePullRequest({
+    prUrl,
+    mode: 'auto-squash',
+    deleteBranch: true,
+    bestEffort: true,
+  });
 
   writeOutputs({
     action: 'pr',

@@ -10,6 +10,7 @@ const receiptDigest = 'sha256:' + createHash('sha256').update(receiptZip).digest
 const insiderOrigin = 'https://insider-npm-registry.univer.work';
 const githubOrigin = 'https://api.github.com';
 const blobOrigin = 'https://storage.blob.core.windows.net';
+const oidcOrigin = 'https://token.actions.githubusercontent.com';
 
 const repo = 'synthetic/sdk-fixture';
 const repoId = 9001;
@@ -58,6 +59,10 @@ const json = (value) => Response.json(value);
 // Reject all unrecognized traffic instead of delegating to the real fetch.
 globalThis.fetch = async (input, request = {}) => {
   const url = new URL(input);
+
+  if (url.origin === oidcOrigin && url.pathname === '/oidc') {
+    return json({ value: 'synthetic-oidc-jwt' });
+  }
 
   if (url.origin === blobOrigin && url.pathname === '/receipt-7001') {
     return new Response(receiptZip, { status: 200 });

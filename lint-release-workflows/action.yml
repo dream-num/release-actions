@@ -17,5 +17,6 @@ runs:
       env:
         LINT_WORKFLOWS_DIR: ${{ inputs.workflows-dir }}
         LINT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        LINT_REPO_PRIVATE: ${{ github.event.repository.private }}
         RELEASE_ACTIONS_ROOT: ${{ github.action_path }}/..
       run: node "$GITHUB_ACTION_PATH/lint.mjs"

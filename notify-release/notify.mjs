@@ -1,7 +1,8 @@
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
+import { hasGithubOidcEnv, mintGithubOidcToken } from '../_shared/oidc.mjs';
 
-export const ALLOWED_EVENTS = ['prepare-release', 'insider-publish', 'public-promote'];
+export const ALLOWED_EVENTS = ['prepare-release', 'insider-publish', 'public-promote', 'sdk-sync'];
 export const ALLOWED_STATUSES = ['success', 'failure', 'cancelled'];
 export const DEFAULT_EVENTS_ENDPOINT = 'https://insider-npm-registry.univer.work/-/insider/v1/release-events';
 
@@ -9,6 +10,7 @@ const EVENT_LABELS = {
   'prepare-release': 'Prepare Release',
   'insider-publish': 'Insider Publish',
   'public-promote': 'Public NPM Promotion',
+  'sdk-sync': 'SDK Sync',
 };
 
 const STATUS_BADGES = {
@@ -84,41 +86,16 @@ export function formatWeComMarkdown(payload) {
   return lines.join('\n');
 }
 
-export async function sendWeComMarkdown(webhookKey, markdown, fetcher = fetch) {
-  const url = `https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=${encodeURIComponent(webhookKey)}`;
-  const res = await fetcher(url, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ msgtype: 'markdown', markdown: { content: markdown } }),
-  });
-  if (!res.ok) throw new Error(`WeCom webhook returned HTTP ${res.status}`);
-  const body = await res.json();
-  if (typeof body?.errcode === 'number' && body.errcode !== 0) {
-    throw new Error(`WeCom webhook error ${body.errcode}: ${body.errmsg ?? 'unknown'}`);
-  }
-}
-
 export async function sendCentralReleaseEvent(endpoint, payload, env, fetcher = fetch) {
-  const oidcUrl = new URL(env.ACTIONS_ID_TOKEN_REQUEST_URL);
-  oidcUrl.searchParams.set('audience', new URL(endpoint).origin);
-  const tokenRes = await fetcher(oidcUrl.href, {
-    method: 'GET',
-    headers: {
-      authorization: `Bearer ${env.ACTIONS_ID_TOKEN_REQUEST_TOKEN}`,
-      accept: 'application/json; api-version=2.0',
-    },
+  const token = await mintGithubOidcToken({
+    audience: new URL(endpoint).origin,
+    env,
+    fetcher,
   });
-  if (!tokenRes.ok) {
-    throw new Error(`GitHub Actions OIDC token request failed with HTTP ${tokenRes.status}`);
-  }
-  const tokenBody = await tokenRes.json();
-  if (typeof tokenBody?.value !== 'string' || !tokenBody.value) {
-    throw new Error('GitHub Actions OIDC token response did not contain a token value');
-  }
   const eventRes = await fetcher(endpoint, {
     method: 'POST',
     headers: {
-      authorization: `Bearer ${tokenBody.value}`,
+      authorization: `Bearer ${token}`,
       'content-type': 'application/json',
     },
     body: JSON.stringify(payload),
@@ -241,26 +218,13 @@ export async function dispatchNotification(env = process.env, fetcher = fetch) {
   };
   const markdown = formatWeComMarkdown(payload);
 
-  const wecomKey =
-    event === 'public-promote'
-      ? (env.WECOM_PUBLIC_WEBHOOK_KEY ?? '').trim() || (env.WECOM_WEBHOOK_KEY ?? '').trim()
-      : (env.WECOM_INSIDER_WEBHOOK_KEY ?? '').trim() || (env.WECOM_WEBHOOK_KEY ?? '').trim();
-
-  if (wecomKey) {
-    console.warn(
-      '::warning::Passing wecom-*-webhook-key in business workflows is deprecated; remove it and grant id-token: write to route release events centrally.',
-    );
-    await sendWeComMarkdown(wecomKey, markdown, fetcher);
-    return { sent: true, mode: 'direct-wecom', markdown };
-  }
-
-  if (env.ACTIONS_ID_TOKEN_REQUEST_URL && env.ACTIONS_ID_TOKEN_REQUEST_TOKEN) {
+  if (hasGithubOidcEnv(env)) {
     const endpoint = (env.NOTIFY_EVENTS_ENDPOINT ?? DEFAULT_EVENTS_ENDPOINT).trim() || DEFAULT_EVENTS_ENDPOINT;
     const result = await sendCentralReleaseEvent(endpoint, payload, env, fetcher);
     return { sent: result?.delivered === true, mode: 'central-oidc', result, markdown };
   }
 
-  console.warn('::warning::notify-release skipped: grant id-token: write for central OIDC routing (or provide a webhook secret)');
+  console.warn('::warning::notify-release skipped: grant id-token: write for central OIDC routing');
   return { sent: false, mode: 'skipped', markdown };
 }
 

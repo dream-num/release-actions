@@ -29,7 +29,7 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-      - run: node --test assemble-npm-batch/*.test.mjs promote-npm/*.test.mjs check-npm-public/*.test.mjs publish-npm-insider/*.test.mjs bump-npm-versions/*.test.mjs tag-release/*.test.mjs sync-public-sdk/*.test.mjs sync-insiders-sdk/*.test.mjs notify-release/*.test.mjs detect-changed-targets/*.test.mjs lint-release-workflows/*.test.mjs
+      - run: node --test _shared/*.test.mjs assemble-npm-batch/*.test.mjs promote-npm/*.test.mjs publish-npm-insider/*.test.mjs bump-npm-versions/*.test.mjs tag-release/*.test.mjs sync-public-sdk/*.test.mjs sync-insiders-sdk/*.test.mjs notify-release/*.test.mjs detect-changed-targets/*.test.mjs lint-release-workflows/*.test.mjs
       - id: validate
         continue-on-error: true
         uses: ./promote-npm
@@ -43,19 +43,18 @@ jobs:
           version: '1.0.0'
           mode: submit
           upload-evidence: 'false'
-      - id: check
-        continue-on-error: true
-        uses: ./check-npm-public
-        with:
-          package: synthetic-demo
-          version: '1.0.0'
-          integrity: malformed
       - id: bad_bump
         continue-on-error: true
         uses: ./bump-npm-versions
         with:
           config: synthetic-missing.json
           inputs: '{}'
+          create-pr: 'false'
+      - id: bad_bump_fixed
+        continue-on-error: true
+        uses: ./bump-npm-versions
+        with:
+          version: '1.0.0-insiders.1'
           create-pr: 'false'
       - id: bad_publish
         continue-on-error: true
@@ -76,8 +75,8 @@ jobs:
         run: |
           test '${{ steps.validate.outcome }}' = failure
           test '${{ steps.submit.outcome }}' = failure
-          test '${{ steps.check.outcome }}' = failure
           test '${{ steps.bad_bump.outcome }}' = failure
+          test '${{ steps.bad_bump_fixed.outcome }}' = failure
           test '${{ steps.bad_publish.outcome }}' = failure
           test '${{ steps.bad_tag.outcome }}' = failure
       - id: fixture
@@ -88,7 +87,8 @@ jobs:
         uses: ./promote-npm
         env:
           FIXTURE_DIRECTORY: ${{ runner.temp }}/action-batch-fixture
-          INSIDER_TOKEN: synthetic-not-a-credential
+          ACTIONS_ID_TOKEN_REQUEST_URL: https://token.actions.githubusercontent.com/oidc
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: synthetic-not-a-credential
           NODE_OPTIONS: --import=${{ github.workspace }}/test/fixtures/batch-fetch.mjs
         with:
           source-repo: synthetic/sdk-fixture
@@ -115,7 +115,8 @@ jobs:
         uses: ./promote-npm
         env:
           FIXTURE_DIRECTORY: ${{ runner.temp }}/action-batch-fixture
-          INSIDER_TOKEN: synthetic-not-a-credential
+          ACTIONS_ID_TOKEN_REQUEST_URL: https://token.actions.githubusercontent.com/oidc
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: synthetic-not-a-credential
           FIXTURE_MUTATE_TARBALL: 'true'
           NODE_OPTIONS: --import=${{ github.workspace }}/test/fixtures/batch-fetch.mjs
         with:

@@ -4,9 +4,11 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
+import { INSIDER_REGISTRY as INSIDER, mintGithubOidcToken } from "../_shared/oidc.mjs";
+import { validateVersion } from "../_shared/semver.mjs";
 
 const execute = promisify(execFile);
-export const INSIDER = "https://insider-npm-registry.univer.work/";
+export { INSIDER, validateVersion };
 export const PUBLIC = "https://registry.npmjs.org/";
 const TARBALL = "original.tgz";
 const RECORD = "promotion.json";
@@ -23,20 +25,6 @@ export function validatePackageName(name) {
     throw new Error("A valid npm package name is required (unscoped or @scope/name).");
   }
   return name;
-}
-
-export function validateVersion(version) {
-  const number = "(0|[1-9]\\d*)";
-  const pre = "(?:0|[1-9]\\d*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)";
-  const pattern = `^${number}\\.${number}\\.${number}(?:-${pre}(?:\\.${pre})*)?(?:\\+[0-9a-zA-Z-]+(?:\\.[0-9a-zA-Z-]+)*)?$`;
-  if (
-    typeof version !== "string" ||
-    version !== version.trim() ||
-    !new RegExp(pattern, "u").test(version) ||
-    version.length > 256
-  )
-    throw new Error("An exact SemVer version is required.");
-  return version;
 }
 
 function validateSelection(packageName, version, latest) {
@@ -181,38 +169,11 @@ async function readTarball(path, packageName, version) {
 }
 
 async function resolveInsiderToken(env, fetcher) {
-  if (env.INSIDER_TOKEN) {
-    if (env.GITHUB_ACTIONS === "true") {
-      console.warn(
-        "::warning::INSIDER_TOKEN is deprecated in GitHub Actions; remove INSIDER_TOKEN and grant id-token: write to authenticate to insider-npm-registry via GitHub Actions OIDC.",
-      );
-    }
-    return env.INSIDER_TOKEN;
-  }
-  if (env.ACTIONS_ID_TOKEN_REQUEST_URL && env.ACTIONS_ID_TOKEN_REQUEST_TOKEN) {
-    const oidcUrl = new URL(env.ACTIONS_ID_TOKEN_REQUEST_URL);
-    oidcUrl.searchParams.set("audience", new URL(INSIDER).origin);
-    const body = await responseJson(
-      await response(
-        oidcUrl.href,
-        {
-          method: "GET",
-          headers: {
-            authorization: `Bearer ${env.ACTIONS_ID_TOKEN_REQUEST_TOKEN}`,
-            accept: "application/json; api-version=2.0",
-          },
-        },
-        fetcher,
-        "GitHub Actions OIDC token",
-      ),
-      "GitHub Actions OIDC token",
-    );
-    if (typeof body?.value !== "string" || body.value.length === 0) {
-      throw new Error("GitHub Actions OIDC token response did not contain a token value.");
-    }
-    return body.value;
-  }
-  throw new Error("INSIDER_TOKEN or GitHub Actions OIDC (id-token: write) is required for Promotion dry-run.");
+  return mintGithubOidcToken({
+    audience: new URL(INSIDER).origin,
+    env,
+    fetcher,
+  });
 }
 
 export async function planPromotion({ packages, env = process.env, fetcher = fetch }) {
