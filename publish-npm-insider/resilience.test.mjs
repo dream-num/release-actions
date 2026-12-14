@@ -7,7 +7,6 @@ import test from 'node:test';
 import { gzipSync } from 'node:zlib';
 
 import { buildFootprintObservationDocument, inspectTarballFootprint } from './footprint.mjs';
-import { runArtifactIngestFallback } from './ingest-fallback.mjs';
 import { publishPrepackedTarballs, verifyPublicDependenciesForCandidate } from './publish.mjs';
 import { formatBatchPromotionSummary } from '../promote-npm/batch.mjs';
 
@@ -61,7 +60,7 @@ test('inspectTarballFootprint extracts compressed/unpacked sizes, file count, an
     commit: 'a'.repeat(40),
     channel: 'candidate',
     distTag: 'latest',
-    transport: 'direct-batch-publish',
+    transport: 'direct-single-publish',
     packages: [{ name: 'univer-cli', version: '0.7.4', integrity: 'sha512-abc', footprint: fp }],
   });
   assert.equal(doc.schema, 'univer.eval.package-footprint.v1');
@@ -69,8 +68,8 @@ test('inspectTarballFootprint extracts compressed/unpacked sizes, file count, an
   assert.equal(doc.observations[0].case, 'univer-cli');
 });
 
-test('publishPrepackedTarballs retries transient timeout and stages pull fallback when exhausted', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'publish-fallback-'));
+test('publishPrepackedTarballs retries transient single-package timeout and recovers via matching integrity', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'publish-retry-'));
   try {
     const tgzDir = join(root, 'tarballs');
     await mkdir(tgzDir, { recursive: true });
@@ -79,18 +78,22 @@ test('publishPrepackedTarballs retries transient timeout and stages pull fallbac
       ['package/package.json', JSON.stringify(manifest)],
       ['package/dist/index.js', 'console.log("hi");\n'],
     ]);
+    const integrity = `sha512-${createHash('sha512').update(tgz).digest('base64')}`;
     await writeFile(join(tgzDir, 'univer-cli-0.7.4.tgz'), tgz);
 
-    let putAttempts = 0;
+    let realPutAttempts = 0;
     const fetcher = async (url, init) => {
+      if (init.method === 'PUT' && url.endsWith('?dryRun=true')) {
+        return new Response(JSON.stringify({ dryRun: true, ok: true }), { status: 200 });
+      }
       if (init.method === 'PUT') {
-        putAttempts += 1;
+        realPutAttempts += 1;
         const err = new Error('The operation was aborted due to timeout');
         err.name = 'TimeoutError';
         throw err;
       }
-      // Idempotent GET check returns 404 (not published yet)
-      return new Response('Not Found', { status: 404 });
+      // Idempotent GET check confirms server already committed the exact tarball.
+      return new Response(JSON.stringify({ versions: { '0.7.4': { dist: { integrity } } } }), { status: 200 });
     };
 
     const result = await publishPrepackedTarballs(
@@ -107,7 +110,7 @@ test('publishPrepackedTarballs retries transient timeout and stages pull fallbac
         commit: 'b'.repeat(40),
         uploadAttempts: 2,
         uploadTimeoutMs: 5000,
-        enablePullFallback: true,
+        checkPublicDeps: false,
       },
       {
         exec: () => JSON.stringify(manifest),
@@ -115,13 +118,9 @@ test('publishPrepackedTarballs retries transient timeout and stages pull fallbac
       },
     );
 
-    assert.equal(putAttempts, 2);
-    assert.equal(result.fallbackNeeded, true);
-    assert.equal(result.transport, 'artifact-pull-fallback');
-
-    const plan = JSON.parse(await readFile(join(result.fallbackDir, 'fallback-plan.json'), 'utf8'));
-    assert.equal(plan.packages[0].name, 'univer-cli');
-    assert.equal(plan.packages[0].tarballFileName, 'univer-cli-0.7.4.tgz');
+    assert.equal(realPutAttempts, 1);
+    assert.equal(result.reusedCount, 1);
+    assert.equal(result.transport, 'direct-single-publish');
 
     const fpDoc = JSON.parse(await readFile(result.footprintPath, 'utf8'));
     assert.equal(fpDoc.observations[0].metrics.fileCount, 2);
@@ -130,7 +129,7 @@ test('publishPrepackedTarballs retries transient timeout and stages pull fallbac
   }
 });
 
-test('publishPrepackedTarballs does NOT fall back on HTTP 403 policy rejection', async () => {
+test('publishPrepackedTarballs does NOT retry on HTTP 403 policy rejection during preflight', async () => {
   const root = await mkdtemp(join(tmpdir(), 'publish-403-'));
   try {
     const tgzDir = join(root, 'tarballs');
@@ -160,79 +159,13 @@ test('publishPrepackedTarballs does NOT fall back on HTTP 403 policy rejection',
             ref: 'refs/heads/main',
             commit: 'b'.repeat(40),
             uploadAttempts: 2,
-            enablePullFallback: true,
+            checkPublicDeps: false,
           },
           { exec: () => JSON.stringify(manifest), fetcher },
         ),
       /HTTP 403/u,
     );
     assert.equal(putAttempts, 1);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test('runArtifactIngestFallback resolves 302 artifact URL and calls Insider ingest-artifact endpoint', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'ingest-fallback-'));
-  try {
-    const integrity = `sha512-${createHash('sha512').update('demo').digest('base64')}`;
-    const planPath = join(root, 'fallback-plan.json');
-    await writeFile(
-      planPath,
-      JSON.stringify({
-        schema: 1,
-        repo: 'dream-num/univer-cli',
-        runId: 99,
-        attempt: 1,
-        ref: 'refs/heads/main',
-        commit: 'c'.repeat(40),
-        channel: 'candidate',
-        distTag: 'latest',
-        packages: [
-          {
-            name: 'univer-cli',
-            version: '0.7.4',
-            integrity,
-            tarballFileName: 'univer-cli-0.7.4.tgz',
-          },
-        ],
-      }),
-    );
-
-    const calls = [];
-    const fetcher = async (url, init) => {
-      calls.push({ url, method: init.method, body: init.body });
-      if (url.includes('/actions/artifacts/555/zip')) {
-        return new Response(null, {
-          status: 302,
-          headers: { location: 'https://productionresultssa12.blob.core.windows.net/test.zip?sig=ok' },
-        });
-      }
-      if (url.includes('/-/insider/v1/ingest-artifact')) {
-        return new Response(JSON.stringify({ ok: true, success: true }), { status: 201 });
-      }
-      throw new Error(`Unexpected URL: ${url}`);
-    };
-
-    const res = await runArtifactIngestFallback(
-      {
-        planPath,
-        artifactId: '555',
-        githubToken: 'ghs_test',
-        insiderToken: 'oidc-jwt',
-        repo: 'dream-num/univer-cli',
-      },
-      { fetcher },
-    );
-
-    assert.equal(res.result.ok, true);
-    assert.equal(calls.length, 2);
-    const ingestBody = JSON.parse(calls[1].body);
-    assert.equal(
-      ingestBody.packages[0].downloadUrl,
-      'https://productionresultssa12.blob.core.windows.net/test.zip?sig=ok',
-    );
-    assert.equal(ingestBody.packages[0].archiveFormat, 'zip');
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -277,7 +210,7 @@ test('formatBatchPromotionSummary renders clickable build provenance links for p
         name: 'univer-cli',
         version: '0.7.4',
         tag: 'latest',
-        action: 'submitted',
+        status: 'submitted',
         integrity: 'sha512-Chhd1x/D9u/iGoKYm8EltbGoNkB/aJEcalJpQY0pyihtAlDnca/0HbScrSbm4a141fmFrd4LW7veDnI/ilussA==',
       },
     ],

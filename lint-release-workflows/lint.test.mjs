@@ -141,3 +141,32 @@ jobs:
   );
   assert.deepEqual(lintWorkflowContent('.github/workflows/sync-insiders.yml', withOidc, schemas), []);
 });
+
+test('lint-release-workflows rejects legacy config/inputs/packages inputs on publish-npm-insider', async () => {
+  const schemas = await loadActionSchemas(actionsRoot);
+  const legacyWorkflow = `
+name: Legacy Release
+on:
+  workflow_dispatch:
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: dream-num/release-actions/publish-npm-insider@v1
+        with:
+          config: .github/release-units.json
+          inputs: \${{ toJSON(inputs) }}
+      - uses: dream-num/release-actions/notify-release@v1
+        with:
+          event: insider-publish
+          status: success
+          product: univerkit
+`;
+  const findings = lintWorkflowContent('.github/workflows/release.yml', legacyWorkflow, schemas);
+  assert.ok(findings.some((f) => f.rule === 'release-actions-input-contract' && /Unknown input "config"/u.test(f.message)));
+  assert.ok(findings.some((f) => f.rule === 'release-actions-input-contract' && /Unknown input "inputs"/u.test(f.message)));
+  assert.ok(findings.some((f) => f.rule === 'release-actions-input-contract' && /Missing required input "tarballs-dir"/u.test(f.message)));
+});

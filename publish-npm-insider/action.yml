@@ -1,24 +1,15 @@
-name: Publish pnpm workspace packages to Insider NPM
-description: Validate or override versions, pack tarballs, compute pre-upload SHA-512 digests, publish to Insider NPM, and emit insider-receipt.json.
+name: Publish pre-packed tarballs to Insider NPM
+description: Validate pre-packed tarballs, run Insider metadata preflight, publish package-by-package via standard npm PUT, and emit insider-receipt.json and package-footprint.observation.json.
 inputs:
-  config:
-    description: Path to release-units JSON config (e.g. .github/release-units.json); pair with inputs
-    required: false
-  inputs:
-    description: JSON-encoded workflow_dispatch inputs (from toJSON(inputs)); used with config
-    required: false
-  packages:
-    description: Legacy direct mode — comma or newline separated package directories to publish
-    required: false
   tarballs-dir:
-    description: Pre-packed tarballs mode — relative directory containing pre-gated .tgz files to publish without repacking
-    required: false
+    description: Relative directory containing pre-packed and pre-gated .tgz files to publish without repacking
+    required: true
   channel:
-    description: Release channel (candidate, insiders, or dev); optional when provided inside inputs JSON
-    required: false
+    description: Release channel (candidate, insiders, or dev)
+    required: true
   version:
-    description: Legacy direct mode — exact SemVer to assert (candidate) or override (insiders/dev)
-    required: false
+    description: Exact SemVer expected across all tarballs in tarballs-dir
+    required: true
   working-directory:
     description: Repository root directory
     required: false
@@ -28,17 +19,13 @@ inputs:
     required: false
     default: 'true'
   upload-timeout-seconds:
-    description: Per-attempt HTTP upload timeout in seconds before retrying or falling back
+    description: Per-package HTTP timeout in seconds before retrying
     required: false
     default: '120'
   upload-attempts:
-    description: Maximum direct upload attempts before falling back to artifact pull ingest
+    description: Maximum attempts per package for transient preflight or publish failures
     required: false
     default: '2'
-  enable-pull-fallback:
-    description: Fall back to uploading a temporary GitHub Artifact and asking Insider to pull it when direct upload times out
-    required: false
-    default: 'true'
   check-public-deps:
     description: When channel=candidate, verify all external runtime dependencies already exist on public registry.npmjs.org before publishing to Insider (never restricts dev/insiders channels)
     required: false
@@ -48,10 +35,10 @@ outputs:
     description: Path to generated insider-receipt.json
     value: ${{ steps.publish.outputs.receipt_path }}
   dist-tag:
-    description: Resolved npm dist-tag used for Insider publication (direct mode)
+    description: Resolved npm dist-tag used for Insider publication
     value: ${{ steps.publish.outputs.dist_tag }}
   version:
-    description: Verified or overridden SemVer published to Insider (direct mode)
+    description: Verified SemVer published to Insider
     value: ${{ steps.publish.outputs.version }}
 runs:
   using: composite
@@ -59,37 +46,14 @@ runs:
     - id: publish
       shell: bash
       env:
-        PUBLISH_CONFIG: ${{ inputs.config }}
-        PUBLISH_INPUTS: ${{ inputs.inputs }}
-        PUBLISH_PACKAGES: ${{ inputs.packages }}
         PUBLISH_TARBALLS_DIR: ${{ inputs.tarballs-dir }}
         PUBLISH_CHANNEL: ${{ inputs.channel }}
         PUBLISH_VERSION: ${{ inputs.version }}
         PUBLISH_WORKING_DIRECTORY: ${{ inputs.working-directory }}
         PUBLISH_UPLOAD_TIMEOUT_SECONDS: ${{ inputs.upload-timeout-seconds }}
         PUBLISH_UPLOAD_ATTEMPTS: ${{ inputs.upload-attempts }}
-        PUBLISH_ENABLE_PULL_FALLBACK: ${{ inputs.enable-pull-fallback }}
         PUBLISH_CHECK_PUBLIC_DEPS: ${{ inputs.check-public-deps }}
       run: node "$GITHUB_ACTION_PATH/publish.mjs"
-
-    - id: upload-fallback
-      name: Upload temporary tarball artifact for Insider pull fallback
-      if: steps.publish.outputs.fallback_needed == 'true'
-      uses: actions/upload-artifact@v7
-      with:
-        name: insider-fallback-${{ github.run_id }}-${{ github.run_attempt }}
-        path: ${{ steps.publish.outputs.fallback_dir }}
-        if-no-files-found: error
-        retention-days: 1
-
-    - name: Ingest tarballs via Insider pull fallback
-      if: steps.publish.outputs.fallback_needed == 'true'
-      shell: bash
-      env:
-        PUBLISH_WORKING_DIRECTORY: ${{ inputs.working-directory }}
-        FALLBACK_ARTIFACT_ID: ${{ steps.upload-fallback.outputs.artifact-id }}
-        GITHUB_TOKEN: ${{ github.token }}
-      run: node "$GITHUB_ACTION_PATH/ingest-fallback.mjs"
 
     - name: Upload insider receipt and package footprint artifact
       if: inputs.upload-receipt == 'true'
