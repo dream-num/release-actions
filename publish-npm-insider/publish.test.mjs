@@ -5,6 +5,8 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
 import {
+  formatReceiptArtifactName,
+  normalizeReleaseUnit,
   publishPrepackedTarballs,
   resolveChannelAndDistTag,
   resolvePublishToken,
@@ -16,6 +18,14 @@ test('resolveChannelAndDistTag enforces branch and SemVer rules per channel', ()
   assert.deepEqual(
     resolveChannelAndDistTag({channel: 'candidate', version: '1.2.3', ref: 'refs/heads/main'}),
     {distTag: 'latest'},
+  );
+  assert.deepEqual(
+    resolveChannelAndDistTag({channel: 'candidate', version: '0.15.2', ref: 'refs/heads/release/0.15'}),
+    {distTag: 'release-0.15'},
+  );
+  assert.deepEqual(
+    resolveChannelAndDistTag({channel: 'candidate', version: '0.15.2', ref: 'refs/heads/release/core/0.15'}),
+    {distTag: 'release-core-0.15'},
   );
   assert.deepEqual(
     resolveChannelAndDistTag({channel: 'candidate', version: '1.2.3-rc.1', ref: 'refs/heads/release/1.2.3'}),
@@ -346,6 +356,48 @@ test('publishPrepackedTarballs fails closed on tarball version mismatch without 
       /Version mismatch in pkg\.tgz/,
     );
     assert.equal(fetchCalled, false);
+  } finally {
+    await rm(dir, {recursive: true, force: true});
+  }
+});
+
+test('B2: formatReceiptArtifactName and unit option produce collision-free artifact names and isolated receipt dirs', async () => {
+  assert.equal(formatReceiptArtifactName('1.2.3'), 'insider-release-v1-1.2.3');
+  assert.equal(formatReceiptArtifactName('1.2.3', 'exchange-node'), 'insider-release-v1-1.2.3-exchange-node');
+  assert.equal(normalizeReleaseUnit('  wasm_v1  '), 'wasm_v1');
+  assert.throws(() => normalizeReleaseUnit('../bad'), /Invalid release unit/);
+  assert.throws(() => normalizeReleaseUnit('has/slash'), /Invalid release unit/);
+
+  const dir = await mkdtemp(join(tmpdir(), 'publish-unit-'));
+  try {
+    const tarballsDir = join(dir, '.release/tarballs');
+    await mkdir(tarballsDir, {recursive: true});
+    const tgz = join(tarballsDir, 'pkg.tgz');
+    await writeFile(tgz, Buffer.from('unit-pkg-bytes'));
+    const result = await publishPrepackedTarballs({
+      tarballsDir: '.release/tarballs',
+      channel: 'candidate',
+      version: '0.15.2',
+      unit: 'exchange-node',
+      workingDirectory: dir,
+      token: 'oidc-token',
+      repo: 'dream-num/univer-rs',
+      runId: '501',
+      attempt: '1',
+      ref: 'refs/heads/release/core/0.15',
+      commit: COMMIT,
+      checkPublicDeps: false,
+    }, {
+      exec() {
+        return JSON.stringify({name: '@univerjs-pro/exchange-node', version: '0.15.2'});
+      },
+      async fetcher() {
+        return new Response(JSON.stringify({ok: true}), {status: 200});
+      },
+    });
+    assert.equal(result.distTag, 'release-core-0.15');
+    assert.equal(result.receiptArtifactName, 'insider-release-v1-0.15.2-exchange-node');
+    assert.equal(result.receiptDir, join(dir, '.release', 'receipt', 'exchange-node'));
   } finally {
     await rm(dir, {recursive: true, force: true});
   }

@@ -38,7 +38,7 @@ const runRecord = {
 
 const artifactRecord = {
   id: 7001,
-  name: `insider-release-v1-${attempt}`,
+  name: `insider-release-v1-${version}`,
   expired: false,
   expires_at: '2099-01-01T00:00:00Z',
   created_at: '2026-12-14T10:02:00Z',
@@ -92,6 +92,11 @@ globalThis.fetch = async (input, request = {}) => {
           },
         ],
       });
+    }
+    if (p === `/repos/${repo}/actions/artifacts`) {
+      const name = url.searchParams.get('name');
+      const matched = !name || name === artifactRecord.name ? [artifactRecord] : [];
+      return json({ total_count: matched.length, artifacts: matched });
     }
     if (p === `/repos/${repo}/actions/runs/${runId}/artifacts`) {
       return json({ total_count: 1, artifacts: [artifactRecord] });

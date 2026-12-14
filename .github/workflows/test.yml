@@ -109,7 +109,7 @@ jobs:
           test "$OUT_RUN_ID" = '4242'
           test "$OUT_ATTEMPT" = '1'
           test "$OUT_DIST_TAG" = 'rc'
-          node -e 'const r=require("./.promotion/batch/batch-result.json"); if (r.phase!=="validated" || r.packages.length!==2 || r.packages.some(p=>p.status!=="validated")) process.exit(1)'
+          node -e 'const r=require("./.promotion/batch/batch-result.json"); if (r.phase!=="validated" || r.sourceRepo!=="synthetic/sdk-fixture" || r.runId!==4242 || r.distTag!=="rc" || r.packages.length!==2 || r.packages.some(p=>p.status!=="validated")) process.exit(1)'
       - id: bad_promote
         continue-on-error: true
         uses: ./promote-npm

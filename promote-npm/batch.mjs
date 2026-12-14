@@ -13,9 +13,23 @@ import {
   validatePackageName,
   validateVersion,
 } from './engine.mjs';
-import { deriveTargetDistTag, resolveTrustedReceipt } from './receipt.mjs';
+import { deriveExpectedInsiderDistTag, deriveTargetDistTag, resolveTrustedReceipt } from './receipt.mjs';
 
 const validHash = /^sha512-[A-Za-z0-9+/]{86}==$/u;
+const PUBLIC_LATEST_CONCURRENCY = 6;
+
+async function mapWithConcurrency(items, concurrency, worker) {
+  const results = new Array(items.length);
+  let nextIndex = 0;
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (nextIndex < items.length) {
+      const idx = nextIndex++;
+      results[idx] = await worker(items[idx], idx);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
 
 export function parseBatch(raw) {
   if (typeof raw !== 'string' || Buffer.byteLength(raw) > 128 * 1024) {
@@ -53,7 +67,7 @@ export function parseBatch(raw) {
   return m;
 }
 
-export async function runBatch({ raw, mode = 'validate', directory, env = process.env, deps = {} }) {
+export async function runBatch({ raw, mode = 'validate', directory, env = process.env, deps = {}, insiderTag, metadata = {} }) {
   const m = parseBatch(raw);
   if (!['validate', 'submit'].includes(mode)) throw Error('Invalid batch mode');
   if (mode === 'submit') assertPublishContext(env);
@@ -70,6 +84,7 @@ export async function runBatch({ raw, mode = 'validate', directory, env = proces
     batchId: m.batchId,
     mode,
     phase: 'validating',
+    ...metadata,
     packages: m.packages.map((p) => ({ ...p, status: 'not_attempted' })),
   };
   await save(report);
@@ -108,6 +123,7 @@ export async function runBatch({ raw, mode = 'validate', directory, env = proces
           version: target.x.version,
           latest: target.x.tag === 'latest',
           targetTag: target.x.tag,
+          ...(insiderTag ? { insiderTag } : {}),
           directory: join(directory, 'package-' + position),
           env,
           batchPlan: { ...p, packageCount: 1, packages: [entry] },
@@ -171,6 +187,7 @@ export async function runPromotion({
   sourceWorkflow = 'release.yml',
   publishJob = 'publish',
   allowedRefs = 'refs/heads/main,refs/heads/release/*',
+  unit = '',
   anchorPackage = '',
   token,
   mode = 'validate',
@@ -196,6 +213,7 @@ export async function runPromotion({
       sourceWorkflow,
       publishJob,
       allowedRefs,
+      unit,
       anchorPackage,
       token,
     },
@@ -210,8 +228,10 @@ export async function runPromotion({
   // Only stable X.Y.Z versions need public latest readback for anti-regression checking.
   let publicLatestVersions = [];
   if (!resolved.version.includes('-')) {
-    publicLatestVersions = await Promise.all(
-      resolved.packages.map((pkg) => readPublicLatest(pkg.name, fetcher)),
+    publicLatestVersions = await mapWithConcurrency(
+      resolved.packages,
+      PUBLIC_LATEST_CONCURRENCY,
+      (pkg) => readPublicLatest(pkg.name, fetcher),
     );
   }
 
@@ -219,6 +239,10 @@ export async function runPromotion({
     version: resolved.version,
     ref: resolved.ref,
     publicLatestVersions,
+  });
+  const insiderTag = deriveExpectedInsiderDistTag({
+    version: resolved.version,
+    ref: resolved.ref,
   });
 
   const manifest = {
@@ -228,17 +252,9 @@ export async function runPromotion({
     packages: resolved.packages.map((pkg) => ({ ...pkg, tag: distTag })),
   };
 
-  const report = await runBatch({
-    raw: JSON.stringify(manifest),
-    mode,
-    directory,
-    env,
-    deps: batchDeps,
-  });
-
-  return {
-    ...report,
+  const metadata = {
     sourceRepo: resolved.sourceRepo,
+    sourcePrivate: Boolean(resolved.sourcePrivate),
     runId: resolved.runId,
     attempt: resolved.attempt,
     commit: resolved.commit,
@@ -246,6 +262,16 @@ export async function runPromotion({
     version: resolved.version,
     distTag,
   };
+
+  return runBatch({
+    raw: JSON.stringify(manifest),
+    mode,
+    directory,
+    env,
+    deps: batchDeps,
+    insiderTag,
+    metadata,
+  });
 }
 
 export function formatBatchPromotionSummary(result, env = process.env) {
@@ -255,7 +281,7 @@ export function formatBatchPromotionSummary(result, env = process.env) {
   const sourceRunAttempt = String(result.attempt ?? env.ACTION_SOURCE_RUN_ATTEMPT ?? '').trim();
   const sourceCommit = (result.commit || env.ACTION_SOURCE_COMMIT || '').trim();
   const sourceRef = (result.ref || env.ACTION_SOURCE_REF || '').trim();
-  const isPrivate = env.ACTION_REPO_PRIVATE === 'true';
+  const isPrivate = Boolean(result.sourcePrivate) || env.ACTION_REPO_PRIVATE === 'true';
 
   const lines = [`## ${modeLabel}`, ''];
   lines.push('### Build Provenance & Reproducibility');
@@ -325,6 +351,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       sourceWorkflow: process.env.ACTION_SOURCE_WORKFLOW || 'release.yml',
       publishJob: process.env.ACTION_PUBLISH_JOB || 'publish',
       allowedRefs: process.env.ACTION_ALLOWED_REFS || 'refs/heads/main,refs/heads/release/*',
+      unit: process.env.ACTION_UNIT || '',
       anchorPackage: process.env.ACTION_ANCHOR_PACKAGE || '',
       token: process.env.ACTION_TOKEN,
       mode: process.env.ACTION_MODE || 'validate',

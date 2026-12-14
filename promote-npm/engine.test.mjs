@@ -19,6 +19,8 @@ import {
   PUBLIC,
   publishPromotion,
   publishTarball,
+  readInsiderMetadata,
+  readPublicLatestTag,
   readSanitizedNpmOidcDiagnostics,
   retirePromoted,
   setLatest,
@@ -102,7 +104,11 @@ async function fixture(
       return Response.json(plan);
     if (value === `${INSIDER}artifact.tgz`) return new Response(bytes);
     if (value === `${INSIDER}${encoded}`)
-      return Response.json({ name: packageName, versions: { [selectedVersion]: metadata }, "dist-tags": { latest: state.sourceLatest, rc: selectedVersion } });
+      return Response.json({
+        name: packageName,
+        versions: { [selectedVersion]: metadata },
+        "dist-tags": { [targetTag]: selectedVersion, latest: state.sourceLatest, rc: selectedVersion },
+      });
     if (value === `${PUBLIC}${encoded}/${selectedVersion}`)
       return state.exists ? Response.json(metadata) : new Response(null, { status: 404 });
     if (value === `${PUBLIC}${encoded}`)
@@ -790,4 +796,43 @@ test("readSanitizedNpmOidcDiagnostics reads cache _logs safely and handles missi
   } finally {
     await rm(tempRoot, { recursive: true, force: true });
   }
+});
+
+test("B5 & perf: readInsiderMetadata decouples insiderTag from targetTag and readPublicLatestTag uses abbreviated packument header", async (t) => {
+  const f = await fixture(t, {
+    selectedVersion: "0.15.1",
+    latest: true,
+    targetTag: "latest",
+  });
+  let seenPublicAccept;
+  const customFetcher = async (url, options = {}) => {
+    const value = String(url);
+    if (value === `${INSIDER}${encodeURIComponent(PACKAGE)}`) {
+      return Response.json({
+        name: PACKAGE,
+        versions: { "0.15.1": f.metadata },
+        "dist-tags": { "release-0.15": "0.15.1", latest: "0.16.0" },
+      });
+    }
+    if (value === `${PUBLIC}${encodeURIComponent(PACKAGE)}`) {
+      seenPublicAccept = options.headers?.accept;
+      return Response.json({ name: PACKAGE, "dist-tags": { latest: "0.15.0" } });
+    }
+    return f.fetcher(url, options);
+  };
+  await assert.rejects(
+    readInsiderMetadata({ packageName: PACKAGE, version: "0.15.1", targetTag: "latest", fetcher: customFetcher }),
+    /latest requires the selected version to be the current insider latest/,
+  );
+  const ok = await readInsiderMetadata({
+    packageName: PACKAGE,
+    version: "0.15.1",
+    targetTag: "latest",
+    insiderTag: "release-0.15",
+    fetcher: customFetcher,
+  });
+  assert.equal(ok.expectedIntegrity, f.hash);
+  const latestTag = await readPublicLatestTag(PACKAGE, customFetcher);
+  assert.equal(latestTag, "0.15.0");
+  assert.match(seenPublicAccept ?? "", /application\/vnd\.npm\.install-v1\+json/u);
 });

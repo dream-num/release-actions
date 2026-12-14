@@ -24,8 +24,12 @@ inputs:
     description: Comma- or newline-separated allowed source branch refs (e.g. refs/heads/main,refs/heads/release/*)
     required: false
     default: 'refs/heads/main,refs/heads/release/*'
+  unit:
+    description: Optional release unit identifier matching publish-npm-insider unit (selects insider-release-v1-<version>-<unit>)
+    required: false
+    default: ''
   anchor-package:
-    description: Optional single package name to disambiguate multi-unit repositories when two units share the same version
+    description: Optional single package name to disambiguate multi-unit repositories or verify expected package membership
     required: false
     default: ''
   upload-evidence:
@@ -87,6 +91,7 @@ runs:
         ACTION_SOURCE_WORKFLOW: ${{ inputs.source-workflow }}
         ACTION_PUBLISH_JOB: ${{ inputs.publish-job }}
         ACTION_ALLOWED_REFS: ${{ inputs.allowed-refs }}
+        ACTION_UNIT: ${{ inputs.unit }}
         ACTION_ANCHOR_PACKAGE: ${{ inputs.anchor-package }}
         ACTION_SOURCE_REPO: ${{ inputs.source-repo }}
         ACTION_TOKEN: ${{ inputs.token }}

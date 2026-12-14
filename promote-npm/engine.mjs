@@ -274,8 +274,12 @@ export async function retirePromoted({
 }
 
 // Read the configured Insider registry's exact version metadata, without fetching a tarball.
-export async function readInsiderMetadata({ packageName, version, targetTag, fetcher = fetch }) {
+export async function readInsiderMetadata({ packageName, version, targetTag, insiderTag, fetcher = fetch }) {
   validateSelection(packageName, version, targetTag === "latest");
+  const expectedInsiderTag = insiderTag ?? targetTag;
+  if (!isValidPromotionTag(expectedInsiderTag)) {
+    throw new Error("Unsupported Insider dist-tag.");
+  }
   const packument = await responseJson(
     await response(packageUrl(INSIDER, packageName), {}, fetcher, "Insider packument"),
     "Insider packument",
@@ -284,8 +288,8 @@ export async function readInsiderMetadata({ packageName, version, targetTag, fet
   if (packument.name !== packageName || metadata?.name !== packageName || metadata.version !== version) {
     throw new Error("Insider metadata does not match the selected version.");
   }
-  if (!isMaintenanceDistTag(targetTag) && packument["dist-tags"]?.[targetTag] !== version) {
-    throw new Error(`${targetTag} requires the selected version to be the current insider ${targetTag}.`);
+  if (packument["dist-tags"]?.[expectedInsiderTag] !== version) {
+    throw new Error(`${expectedInsiderTag} requires the selected version to be the current insider ${expectedInsiderTag}.`);
   }
   const tarballUrl = new URL(metadata.dist?.tarball);
   if (tarballUrl.origin !== new URL(INSIDER).origin || tarballUrl.username || tarballUrl.password) {
@@ -295,8 +299,14 @@ export async function readInsiderMetadata({ packageName, version, targetTag, fet
 }
 
 // Download exactly once, verify the raw bytes, and keep that same archive for submission.
-export async function readInsiderArtifact({ packageName, version, targetTag, directory, fetcher = fetch }) {
-  const { tarballUrl, expectedIntegrity } = await readInsiderMetadata({ packageName, version, targetTag, fetcher });
+export async function readInsiderArtifact({ packageName, version, targetTag, insiderTag, directory, fetcher = fetch }) {
+  const { tarballUrl, expectedIntegrity } = await readInsiderMetadata({
+    packageName,
+    version,
+    targetTag,
+    insiderTag,
+    fetcher,
+  });
   const bytes = await downloadInsiderTarball(tarballUrl, fetcher);
   const hash = integrity(bytes);
   if (hash !== expectedIntegrity) throw new Error("Original tarball integrity mismatch.");
@@ -316,6 +326,7 @@ export async function preparePromotion({
   fetcher = fetch,
   batchPlan,
   targetTag = "latest",
+  insiderTag,
 }) {
   validateSelection(packageName, version, latest);
   await mkdir(directory, { recursive: true });
@@ -323,7 +334,14 @@ export async function preparePromotion({
   await rm(join(directory, RECORD), { force: true });
   const plan = batchPlan ?? await planPromotion({ packages: [{ name: packageName, version }], env, fetcher });
   assertPlan(plan, packageName, version);
-  const { hash, tarballUrl } = await readInsiderArtifact({ packageName, version, targetTag, directory, fetcher });
+  const { hash, tarballUrl } = await readInsiderArtifact({
+    packageName,
+    version,
+    targetTag,
+    insiderTag,
+    directory,
+    fetcher,
+  });
   const record = {
     package: packageName,
     version,
@@ -473,10 +491,14 @@ export function setLatest(packageName, version, env) {
 }
 
 async function publicVersion(packageName, version, fetcher) {
+  const headers = { "cache-control": "no-cache" };
+  if (version === undefined) {
+    headers.accept = "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8";
+  }
   const result = await fetcher(packageUrl(PUBLIC, packageName, version), {
     redirect: "error",
     signal: AbortSignal.timeout(120_000),
-    headers: { "cache-control": "no-cache" },
+    headers,
   });
   if (result.status === 404) return undefined;
   if (!result.ok) throw new Error(`Public version readback failed (${result.status}).`);
