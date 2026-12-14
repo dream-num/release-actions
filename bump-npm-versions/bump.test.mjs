@@ -3,7 +3,7 @@ import {mkdtemp, mkdir, readFile, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
-import {bumpConfiguredUnits, computeNextVersion, normalizeBumpMode} from './bump.mjs';
+import {bumpConfiguredUnits, bumpWorkspaceVersion, computeNextVersion, normalizeBumpMode, runBump} from './bump.mjs';
 import {loadReleaseUnits} from './units.mjs';
 
 test('normalizeBumpMode parses plain and descriptive labels', () => {
@@ -182,6 +182,87 @@ test('loadReleaseUnits discovers packages from pnpm-workspace.yaml including cus
     assert.deepEqual(units, [
       {id: 'core_sdk', name: 'core-sdk', tagPrefix: 'core-sdk-v', packages: ['libs/core', 'apps/cli']},
     ]);
+  } finally {
+    await rm(dir, {recursive: true, force: true});
+  }
+});
+
+test('bumpWorkspaceVersion discovers non-private pnpm-workspace packages and bumps all to fixed SemVer', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'bump-workspace-fixed-'));
+  try {
+    await mkdir(join(dir, 'packages/sdk-core'), {recursive: true});
+    await mkdir(join(dir, 'packages/sdk-ui'), {recursive: true});
+    await mkdir(join(dir, 'packages/internal-tools'), {recursive: true});
+    await mkdir(join(dir, 'examples/demo'), {recursive: true});
+    await writeFile(join(dir, 'pnpm-workspace.yaml'), [
+      'packages:',
+      '  - "packages/*"',
+      '  - "examples/*"',
+      '  - "!examples/demo"',
+      '',
+    ].join('\n'));
+    await writeFile(join(dir, 'package.json'), JSON.stringify({name: 'repo-root', private: true, version: '0.0.0'}));
+    await writeFile(join(dir, 'packages/sdk-core/package.json'), JSON.stringify({name: '@demo/sdk-core', version: '1.6.0'}, null, 2));
+    await writeFile(join(dir, 'packages/sdk-ui/package.json'), JSON.stringify({name: '@demo/sdk-ui', version: '1.6.0'}, null, 2));
+    await writeFile(join(dir, 'packages/internal-tools/package.json'), JSON.stringify({name: '@demo/internal', private: true, version: '0.0.1'}, null, 2));
+    await writeFile(join(dir, 'examples/demo/package.json'), JSON.stringify({name: '@demo/example', version: '0.1.0'}, null, 2));
+
+    const result = await bumpWorkspaceVersion({version: 'v1.7.0-rc.1', workingDirectory: dir});
+    assert.equal(result.version, '1.7.0-rc.1');
+    assert.equal(result.summary, 'workspace -> 1.7.0-rc.1');
+    assert.deepEqual(result.changed[0].packages, ['@demo/sdk-core', '@demo/sdk-ui']);
+    assert.equal(JSON.parse(await readFile(join(dir, 'packages/sdk-core/package.json'), 'utf8')).version, '1.7.0-rc.1');
+    assert.equal(JSON.parse(await readFile(join(dir, 'packages/sdk-ui/package.json'), 'utf8')).version, '1.7.0-rc.1');
+    assert.equal(JSON.parse(await readFile(join(dir, 'packages/internal-tools/package.json'), 'utf8')).version, '0.0.1');
+    assert.equal(JSON.parse(await readFile(join(dir, 'examples/demo/package.json'), 'utf8')).version, '0.1.0');
+
+    // Re-running with identical version fails closed.
+    await assert.rejects(
+      () => bumpWorkspaceVersion({version: '1.7.0-rc.1', workingDirectory: dir}),
+      /equals current version/,
+    );
+    // Non-release prerelease channels (e.g. -insiders) fail closed.
+    await assert.rejects(
+      () => bumpWorkspaceVersion({version: '1.7.0-insiders.1', workingDirectory: dir}),
+      /Invalid target version/,
+    );
+  } finally {
+    await rm(dir, {recursive: true, force: true});
+  }
+});
+
+test('runBump enforces mutual exclusion between version mode and config/inputs mode', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'bump-run-mode-'));
+  try {
+    await mkdir(join(dir, 'packages/a'), {recursive: true});
+    await writeFile(join(dir, 'packages/a/package.json'), JSON.stringify({name: '@demo/a', version: '1.0.0'}));
+
+    await assert.rejects(
+      () => runBump({version: '1.1.0', configPath: '.github/release-units.json', workingDirectory: dir}),
+      /Cannot combine "version" with "config" or "inputs"/,
+    );
+    await assert.rejects(
+      () => runBump({workingDirectory: dir}),
+      /Provide either "version"/,
+    );
+
+    const calls = [];
+    const res = await runBump({
+      version: '1.1.0',
+      workingDirectory: dir,
+      createPr: true,
+      branch: 'automation/bump-release-version',
+      base: 'main',
+      exec: (cmd, args) => {
+        calls.push([cmd, ...args]);
+        if (cmd === 'git' && args[0] === 'status') return ' M packages/a/package.json';
+        if (cmd === 'gh' && args[1] === 'list') return '';
+        if (cmd === 'gh' && args[1] === 'create') return 'https://github.com/org/repo/pull/99';
+        return '';
+      },
+    });
+    assert.equal(res.prUrl, 'https://github.com/org/repo/pull/99');
+    assert.ok(calls.some((c) => c[0] === 'gh' && c[1] === 'pr' && c[2] === 'merge'));
   } finally {
     await rm(dir, {recursive: true, force: true});
   }

@@ -93,22 +93,26 @@
      accepted, the failing package may be uncertain, and later packages are not
      attempted. Never assume npm batch atomicity or blindly retry.
 
-## Other Actions
-- `check-npm-public`: credential-free exact package/version metadata readback
-  (with optional `verify-tarball: 'true'` SHA-512 byte verification).
+## Other Actions & Shared Internals
+- `_shared/`: internal pure-logic modules (`oidc.mjs`, `semver.mjs`, `git-pr.mjs`) shared by Actions to avoid duplicating GitHub OIDC token exchange, SemVer/dist-tag rules, and bot PR management.
 - `tag-release`: creates and pushes an immutable annotated Git tag at a
   verified 40-hex commit SHA.
-- `bump-npm-versions`: bumps release unit versions in `.github/release-units.json`
-  and opens/updates an auto-merge PR.
-- `notify-release`: OIDC-routed release notification to WeCom (no static webhook
-  keys in caller workflows).
+- `bump-npm-versions`: bumps `package.json` versions either by selected units in
+  `.github/release-units.json` (`config` + `inputs`) or across all non-private
+  workspace packages to a fixed target SemVer (`version`, auto-discovered from
+  `pnpm-workspace.yaml`), and optionally opens/updates an auto-merge PR.
+- `notify-release`: OIDC-only release notification (`prepare-release`,
+  `insider-publish`, `public-promote`, `sdk-sync`) routed centrally (no static
+  webhook keys).
 - `lint-release-workflows`: enforces release workflow contracts (OIDC, no static
-  tokens, valid action inputs, no removed actions).
+  tokens or webhook keys, valid action inputs, no removed actions such as
+  `resolve-npm-source-run` or `check-npm-public`, no `actions/upload-artifact@v4`,
+  and no private actions in public repositories).
 
 ## Test and review
 Run all unit tests locally with:
 ```bash
-node --test assemble-npm-batch/*.test.mjs promote-npm/*.test.mjs check-npm-public/*.test.mjs publish-npm-insider/*.test.mjs bump-npm-versions/*.test.mjs tag-release/*.test.mjs sync-public-sdk/*.test.mjs sync-insiders-sdk/*.test.mjs notify-release/*.test.mjs detect-changed-targets/*.test.mjs lint-release-workflows/*.test.mjs
+node --test _shared/*.test.mjs assemble-npm-batch/*.test.mjs promote-npm/*.test.mjs publish-npm-insider/*.test.mjs bump-npm-versions/*.test.mjs tag-release/*.test.mjs sync-public-sdk/*.test.mjs sync-insiders-sdk/*.test.mjs notify-release/*.test.mjs detect-changed-targets/*.test.mjs lint-release-workflows/*.test.mjs
 ```
 Do not call a live registry to validate npm behavior. Never move released tags
 without an explicit request.

@@ -3,8 +3,8 @@ import { appendFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-
-const INSIDERS_SEMVER_RE = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-insiders(\.[0-9A-Za-z-]+)*$/u;
+import { commitAndPushBranch, mergePullRequest, upsertPullRequest } from '../_shared/git-pr.mjs';
+import { INSIDERS_SEMVER_RE } from '../_shared/semver.mjs';
 
 export function validateInsidersVersion(raw) {
   const version = String(raw ?? '').trim().replace(/^v/u, '');
@@ -98,33 +98,30 @@ export function runSync(env = process.env) {
     return { version, checkPassed, changed: false, prUrl: '', mergedVersion: '', mergedSha: '' };
   }
 
-  runCommand('git', ['config', 'user.name', 'github-actions[bot]']);
-  runCommand('git', ['config', 'user.email', '41898282+github-actions[bot]@users.noreply.github.com']);
-  runCommand('git', ['checkout', '-B', syncBranch]);
-  runCommand('git', ['add', '-A']);
-  runCommand('git', ['commit', '-m', `chore(insiders): sync Univer SDK to ${version}`]);
-  runCommand('git', ['push', '--force-with-lease', 'origin', syncBranch]);
+  commitAndPushBranch({
+    branch: syncBranch,
+    message: `chore(insiders): sync Univer SDK to ${version}`,
+  });
 
   const { title, body } = buildSyncPrCopy({ version, checkPassed, updateCommand, baseBranch });
   const ghEnv = { ...env, GH_TOKEN: env.INPUT_TOKEN || env.GH_TOKEN || '' };
-  let prUrl = runCommand(
-    'gh',
-    ['pr', 'list', '--head', syncBranch, '--base', baseBranch, '--state', 'open', '--json', 'url', '--jq', '.[0].url // ""'],
-    { env: ghEnv },
-  );
-  if (!prUrl) {
-    prUrl = runCommand(
-      'gh',
-      ['pr', 'create', '--base', baseBranch, '--head', syncBranch, '--title', title, '--body', body],
-      { env: ghEnv },
-    );
-  } else {
-    runCommand('gh', ['pr', 'edit', prUrl, '--title', title, '--body', body], { env: ghEnv });
-  }
+  const prUrl = upsertPullRequest({
+    base: baseBranch,
+    head: syncBranch,
+    title,
+    body,
+    env: ghEnv,
+  });
   writeOutput('pr-url', prUrl);
 
   if (checkPassed) {
-    runCommand('gh', ['pr', 'merge', prUrl, '--squash', '--delete-branch=false'], { env: ghEnv });
+    mergePullRequest({
+      prUrl,
+      mode: 'squash',
+      deleteBranch: false,
+      bestEffort: false,
+      env: ghEnv,
+    });
     runCommand('git', ['fetch', 'origin', baseBranch]);
     const mergedSha = runCommand('git', ['rev-parse', `origin/${baseBranch}`]);
     writeOutput('merged-version', version);

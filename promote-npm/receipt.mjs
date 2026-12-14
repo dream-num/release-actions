@@ -1,7 +1,17 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { validatePackageName, validateVersion } from './engine.mjs';
+import {
+  compareSemVer as compareSemver,
+  deriveCandidateDistTag,
+  normalizePromotableVersion,
+  normalizeReleaseBranchDistTag,
+  PROMOTABLE_PRERELEASE_RE,
+  validateVersion,
+} from '../_shared/semver.mjs';
+import { validatePackageName } from './engine.mjs';
+
+export { compareSemver, normalizePromotableVersion };
 
 const GITHUB_API = 'https://api.github.com';
 const RECEIPT_LIMIT = 64 * 1024;
@@ -18,10 +28,6 @@ const digestPattern = /^sha256:[a-f0-9]{64}$/u;
 const validHash = /^sha512-[A-Za-z0-9+/]{86}==$/u;
 const workflowFilePattern = /^[A-Za-z0-9._-]+\.ya?ml$/u;
 const allowedBranchPattern = /^refs\/heads\/(?:[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*)(?:\/\*)?$/u;
-const stableSemverPattern = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/u;
-const promotablePrereleasePattern =
-  /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-(alpha|beta|rc)\.[0-9A-Za-z.-]+$/u;
-const releaseBranchPattern = /^refs\/heads\/release\/([A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*)$/u;
 const unitPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
 
 const sha256 = (data) => 'sha256:' + createHash('sha256').update(data).digest('hex');
@@ -51,18 +57,6 @@ export function formatReceiptArtifactName(version, unit = '') {
   return normalizedUnit ? `insider-release-v1-${version}-${normalizedUnit}` : `insider-release-v1-${version}`;
 }
 
-export function normalizePromotableVersion(raw) {
-  require(typeof raw === 'string' && raw.trim().length > 0, 'version is required');
-  let version = raw.trim();
-  if (/^v[0-9]/u.test(version)) version = version.slice(1);
-  validateVersion(version);
-  require(
-    stableSemverPattern.test(version) || promotablePrereleasePattern.test(version),
-    `Promotable version must be X.Y.Z or X.Y.Z-(alpha|beta|rc).<n>; got ${raw}`,
-  );
-  return version;
-}
-
 export function parseAllowedRefs(raw) {
   const input = raw === undefined || raw === '' ? 'refs/heads/main,refs/heads/release/*' : raw;
   const list = Array.isArray(input)
@@ -82,57 +76,13 @@ export function parseAllowedRefs(raw) {
   return [...new Set(list)];
 }
 
-function parseSemverParts(version) {
-  const clean = version.split('+', 1)[0];
-  const dash = clean.indexOf('-');
-  const core = dash === -1 ? clean : clean.slice(0, dash);
-  const pre = dash === -1 ? [] : clean.slice(dash + 1).split('.');
-  const [major, minor, patch] = core.split('.').map(Number);
-  return { major, minor, patch, pre };
-}
-
-export function compareSemver(a, b) {
-  validateVersion(a);
-  validateVersion(b);
-  const pa = parseSemverParts(a);
-  const pb = parseSemverParts(b);
-  for (const key of ['major', 'minor', 'patch']) {
-    if (pa[key] !== pb[key]) return pa[key] > pb[key] ? 1 : -1;
-  }
-  if (pa.pre.length === 0 && pb.pre.length === 0) return 0;
-  if (pa.pre.length === 0) return 1;
-  if (pb.pre.length === 0) return -1;
-  const len = Math.max(pa.pre.length, pb.pre.length);
-  for (let i = 0; i < len; i += 1) {
-    if (i >= pa.pre.length) return -1;
-    if (i >= pb.pre.length) return 1;
-    const ia = pa.pre[i];
-    const ib = pb.pre[i];
-    if (ia === ib) continue;
-    const na = /^(0|[1-9][0-9]*)$/u.test(ia);
-    const nb = /^(0|[1-9][0-9]*)$/u.test(ib);
-    if (na && nb) return Number(ia) > Number(ib) ? 1 : -1;
-    if (na) return -1;
-    if (nb) return 1;
-    return ia > ib ? 1 : -1;
-  }
-  return 0;
-}
-
 export function deriveExpectedInsiderDistTag({ version, ref }) {
-  const normalized = normalizePromotableVersion(version);
-  const pre = promotablePrereleasePattern.exec(normalized);
-  if (pre) return pre[4];
-  const branchMatch = typeof ref === 'string' ? releaseBranchPattern.exec(ref) : null;
-  if (branchMatch) {
-    return `release-${branchMatch[1].replace(/\//gu, '-')}`;
-  }
-  return 'latest';
+  return deriveCandidateDistTag({ version, ref });
 }
 
 export function deriveTargetDistTag({ version, ref, publicLatestVersions = [] }) {
   const normalized = normalizePromotableVersion(version);
-  const pre = promotablePrereleasePattern.exec(normalized);
+  const pre = PROMOTABLE_PRERELEASE_RE.exec(normalized);
   if (pre) return pre[4];
 
   let highestPublicLatest = null;
@@ -152,9 +102,9 @@ export function deriveTargetDistTag({ version, ref, publicLatestVersions = [] })
     return 'latest';
   }
 
-  const branchMatch = typeof ref === 'string' ? releaseBranchPattern.exec(ref) : null;
-  if (branchMatch) {
-    return `release-${branchMatch[1].replace(/\//gu, '-')}`;
+  const maintenanceTag = normalizeReleaseBranchDistTag(ref);
+  if (maintenanceTag) {
+    return maintenanceTag;
   }
 
   throw Error(

@@ -3,7 +3,17 @@ import {createHash} from 'node:crypto';
 import {appendFile, mkdir, readdir, readFile, writeFile} from 'node:fs/promises';
 import {dirname, join, relative, resolve, sep} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {INSIDER, validatePackageName, validateVersion} from '../promote-npm/engine.mjs';
+import {INSIDER_REGISTRY as INSIDER, mintGithubOidcToken} from '../_shared/oidc.mjs';
+import {
+  DEV_SEMVER_RE,
+  INSIDERS_SEMVER_RE,
+  normalizeReleaseBranchDistTag,
+  PROMOTABLE_PRERELEASE_RE,
+  SEMVER_RE,
+  STABLE_SEMVER_RE,
+  validateVersion,
+} from '../_shared/semver.mjs';
+import {validatePackageName} from '../promote-npm/engine.mjs';
 import {buildFootprintObservationDocument, formatBytes, inspectTarballFootprint} from './footprint.mjs';
 
 const require = (ok, message) => { if (!ok) throw Error(message); };
@@ -15,8 +25,6 @@ const DEFAULT_UPLOAD_TIMEOUT_MS = 120_000;
 const DEFAULT_UPLOAD_ATTEMPTS = 2;
 const PREFLIGHT_CONCURRENCY = 6;
 const PUBLIC_NPM_REGISTRY = 'https://registry.npmjs.org/';
-const EXACT_SEMVER_RE = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/u;
-const RELEASE_BRANCH_RE = /^refs\/heads\/release\/([A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*)$/u;
 const UNIT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
 
 export function normalizeReleaseUnit(raw) {
@@ -39,29 +47,26 @@ export function resolveChannelAndDistTag({channel, version, ref}) {
   require(typeof ref === 'string' && /^refs\/heads\/[A-Za-z0-9_./-]+$/u.test(ref),
     `Release must run from a Git branch ref; got ${ref ?? '<empty>'}`);
   if (channel === 'candidate') {
-    const releaseBranchMatch = RELEASE_BRANCH_RE.exec(ref);
-    require(ref === 'refs/heads/main' || Boolean(releaseBranchMatch),
+    const maintenanceTag = normalizeReleaseBranchDistTag(ref);
+    require(ref === 'refs/heads/main' || Boolean(maintenanceTag),
       `candidate releases must run from refs/heads/main or refs/heads/release/*; got ${ref}`);
-    if (/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/u.test(version)) {
-      if (releaseBranchMatch) {
-        return {distTag: `release-${releaseBranchMatch[1].replace(/\//gu, '-')}`};
-      }
-      return {distTag: 'latest'};
+    if (STABLE_SEMVER_RE.test(version)) {
+      return {distTag: maintenanceTag ?? 'latest'};
     }
-    const pre = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-(rc|beta|alpha)\.[0-9A-Za-z.-]+$/u.exec(version);
+    const pre = PROMOTABLE_PRERELEASE_RE.exec(version);
     require(pre, `Invalid candidate version "${version}": expected X.Y.Z or X.Y.Z-(rc|beta|alpha).<suffix>`);
     return {distTag: pre[4]};
   }
   if (channel === 'insiders') {
     require(ref === 'refs/heads/main',
       `insiders snapshots must run from refs/heads/main; got ${ref}`);
-    require(/-insiders(?:\.[0-9A-Za-z.-]+)?$/u.test(version),
+    require(INSIDERS_SEMVER_RE.test(version),
       `insiders channel requires a -insiders.<suffix> SemVer; got ${version}`);
     return {distTag: 'insiders'};
   }
   if (channel === 'dev') {
     require(ref !== 'refs/heads/main', 'dev snapshots must run from a feature branch, not refs/heads/main');
-    require(/-dev(?:\.[0-9A-Za-z.-]+)?$/u.test(version),
+    require(DEV_SEMVER_RE.test(version),
       `dev channel requires a -dev.<suffix> SemVer; got ${version}`);
     return {distTag: 'dev'};
   }
@@ -107,7 +112,7 @@ export async function verifyPublicDependenciesForCandidate(entries, fetcher = fe
           failures.push(`${entry.name} depends on "${depName}@${spec}" (package not found on registry.npmjs.org)`);
           continue;
         }
-        if (EXACT_SEMVER_RE.test(spec) && !packument.versions?.[spec]) {
+        if (SEMVER_RE.test(spec) && !packument.versions?.[spec]) {
           failures.push(
             `${entry.name} depends on "${depName}@${spec}" (exact version not found on registry.npmjs.org; Insider-only dependency?)`,
           );
@@ -542,26 +547,11 @@ export async function publishPrepackedTarballs({
 }
 
 export async function resolvePublishToken(env = process.env, fetcher = fetch) {
-  if (env.ACTIONS_ID_TOKEN_REQUEST_URL && env.ACTIONS_ID_TOKEN_REQUEST_TOKEN) {
-    const oidcUrl = new URL(env.ACTIONS_ID_TOKEN_REQUEST_URL);
-    oidcUrl.searchParams.set('audience', new URL(INSIDER).origin);
-    const res = await fetcher(oidcUrl.href, {
-      method: 'GET',
-      headers: {
-        authorization: `Bearer ${env.ACTIONS_ID_TOKEN_REQUEST_TOKEN}`,
-        accept: 'application/json; api-version=2.0',
-      },
-    });
-    if (!res.ok) {
-      throw Error(`GitHub Actions OIDC token request failed with HTTP ${res.status}`);
-    }
-    const body = await res.json();
-    if (typeof body?.value !== 'string' || body.value.length === 0) {
-      throw Error('GitHub Actions OIDC token response did not contain a token value');
-    }
-    return body.value;
-  }
-  throw Error('GitHub Actions OIDC (id-token: write) is required to publish to insider-npm-registry');
+  return mintGithubOidcToken({
+    audience: new URL(INSIDER).origin,
+    env,
+    fetcher,
+  });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

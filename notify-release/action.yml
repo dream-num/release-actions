@@ -3,7 +3,7 @@ description: Send standardized release and public promotion notifications to con
 
 inputs:
   event:
-    description: "Release lifecycle event: prepare-release | insider-publish | public-promote"
+    description: "Release lifecycle event: prepare-release | insider-publish | public-promote | sdk-sync"
     required: true
   status:
     description: "Outcome status: success | failure | cancelled"
@@ -51,18 +51,6 @@ inputs:
     description: "Central OIDC-authenticated release events endpoint (defaults to https://insider-npm-registry.univer.work/-/insider/v1/release-events)"
     required: false
     default: "https://insider-npm-registry.univer.work/-/insider/v1/release-events"
-  wecom-public-webhook-key:
-    description: "Deprecated: prefer central OIDC event routing without workflow webhook secrets"
-    required: false
-    default: ""
-  wecom-insider-webhook-key:
-    description: "Deprecated: prefer central OIDC event routing without workflow webhook secrets"
-    required: false
-    default: ""
-  wecom-webhook-key:
-    description: "Deprecated: prefer central OIDC event routing without workflow webhook secrets"
-    required: false
-    default: ""
 
 runs:
   using: composite
@@ -83,8 +71,5 @@ runs:
         NOTIFY_RUN_URL: ${{ inputs.run-url || format('{0}/{1}/actions/runs/{2}', github.server_url, github.repository, github.run_id) }}
         NOTIFY_ACTOR: ${{ inputs.actor || github.actor }}
         NOTIFY_EVENTS_ENDPOINT: ${{ inputs.events-endpoint }}
-        WECOM_PUBLIC_WEBHOOK_KEY: ${{ inputs.wecom-public-webhook-key }}
-        WECOM_INSIDER_WEBHOOK_KEY: ${{ inputs.wecom-insider-webhook-key }}
-        WECOM_WEBHOOK_KEY: ${{ inputs.wecom-webhook-key }}
         GITHUB_TOKEN: ${{ github.token }}
       run: node "${{ github.action_path }}/notify.mjs"

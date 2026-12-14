@@ -1,47 +1,9 @@
-const SEMVER_RE = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z.-]+))?$/;
+import { compareSemVer, parseSemVer as parseSharedSemVer } from '../_shared/semver.mjs';
+
+export { compareSemVer };
 
 export function parseSemVer(raw) {
-  const cleaned = String(raw ?? '').trim().replace(/^[v^~]+/, '');
-  const match = SEMVER_RE.exec(cleaned);
-  if (!match) {
-    throw new Error(`Invalid SemVer: "${raw}"`);
-  }
-  return {
-    raw: cleaned,
-    major: Number(match[1]),
-    minor: Number(match[2]),
-    patch: Number(match[3]),
-    prerelease: match[4] ? match[4].split('.') : [],
-  };
-}
-
-export function compareSemVer(a, b) {
-  if (a.major !== b.major) return a.major - b.major;
-  if (a.minor !== b.minor) return a.minor - b.minor;
-  if (a.patch !== b.patch) return a.patch - b.patch;
-  const aPre = a.prerelease;
-  const bPre = b.prerelease;
-  if (aPre.length === 0 && bPre.length === 0) return 0;
-  if (aPre.length === 0) return 1;
-  if (bPre.length === 0) return -1;
-  const len = Math.max(aPre.length, bPre.length);
-  for (let i = 0; i < len; i += 1) {
-    const ai = aPre[i];
-    const bi = bPre[i];
-    if (ai === undefined) return -1;
-    if (bi === undefined) return 1;
-    const aNum = /^\d+$/.test(ai);
-    const bNum = /^\d+$/.test(bi);
-    if (aNum && bNum) {
-      const diff = Number(ai) - Number(bi);
-      if (diff !== 0) return diff;
-    } else if (aNum !== bNum) {
-      return aNum ? -1 : 1;
-    } else if (ai !== bi) {
-      return ai < bi ? -1 : 1;
-    }
-  }
-  return 0;
+  return parseSharedSemVer(raw, { stripPrefix: true });
 }
 
 export function planSyncRoute(input) {
