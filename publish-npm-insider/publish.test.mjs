@@ -30,13 +30,13 @@ test('resolveChannelAndDistTag enforces branch and SemVer rules per channel', ()
     resolveChannelAndDistTag({channel: 'insiders', version: '1.2.3-insiders.20261201', ref: 'refs/heads/main'}),
     {mode: 'override', distTag: 'insiders'},
   );
-  assert.deepEqual(
-    resolveChannelAndDistTag({channel: 'insiders', version: '1.2.3-insiders.20261201', ref: 'refs/heads/next'}),
-    {mode: 'override', distTag: 'insiders'},
+  assert.throws(
+    () => resolveChannelAndDistTag({channel: 'insiders', version: '1.2.3-insiders.1', ref: 'refs/heads/next'}),
+    /must run from refs\/heads\/main/,
   );
   assert.throws(
     () => resolveChannelAndDistTag({channel: 'insiders', version: '1.2.3-insiders.1', ref: 'refs/heads/feat/x'}),
-    /must run from refs\/heads\/main or refs\/heads\/next/,
+    /must run from refs\/heads\/main/,
   );
   assert.deepEqual(
     resolveChannelAndDistTag({channel: 'dev', version: '1.2.3-dev.feat', ref: 'refs/heads/feat/x'}),
