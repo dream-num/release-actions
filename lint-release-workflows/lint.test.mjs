@@ -403,7 +403,7 @@ jobs:
           version: 1.2.3${extraWith ? `\n${extraWith}` : ''}
 `;
 
-  // Omitted token, github.token, bracket notation, case-insensitive, multiline scalars, and secrets.* warn in public repos
+  // Omitted token, github.token, bracket notation, case-insensitive, multiline scalars, and secrets.* fail in public repos
   for (const extraWith of [
     '',
     '          token: ${{ github.token }}',
@@ -422,8 +422,8 @@ jobs:
       repoPrivate: false,
     });
     assert.ok(
-      findings.some((f) => f.rule === 'public-repo-pr-token' && f.severity === 'warn'),
-      `Expected public-repo-pr-token warning for extraWith=${JSON.stringify(extraWith)}, got: ${JSON.stringify(findings)}`,
+      findings.some((f) => f.rule === 'public-repo-pr-token' && f.severity === 'error'),
+      `Expected public-repo-pr-token error for extraWith=${JSON.stringify(extraWith)}, got: ${JSON.stringify(findings)}`,
     );
   }
 
@@ -498,7 +498,7 @@ jobs:
   );
   assert.equal(badSync.length, 1);
   assert.equal(badSync[0].rule, 'public-repo-pr-token');
-  assert.equal(badSync[0].severity, 'warn');
+  assert.equal(badSync[0].severity, 'error');
 
   const badSyncGithubToken = lintWorkflowContent(
     '.github/workflows/sync-sdk.yml',
@@ -507,7 +507,7 @@ jobs:
     { repoPrivate: false },
   );
   assert.ok(
-    badSyncGithubToken.some((f) => f.rule === 'public-repo-pr-token' && f.severity === 'warn'),
+    badSyncGithubToken.some((f) => f.rule === 'public-repo-pr-token' && f.severity === 'error'),
   );
 
   assert.deepEqual(
