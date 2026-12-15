@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
 import {mkdtemp, mkdir, readFile, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -262,7 +263,102 @@ test('runBump enforces mutual exclusion between version mode and config/inputs m
       },
     });
     assert.equal(res.prUrl, 'https://github.com/org/repo/pull/99');
+    assert.equal(res.commit, '');
     assert.ok(calls.some((c) => c[0] === 'gh' && c[1] === 'pr' && c[2] === 'merge'));
+  } finally {
+    await rm(dir, {recursive: true, force: true});
+  }
+});
+
+test('runBump rejects invalid delivery-mode and treats createPr=false as no-op for direct-push', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'bump-delivery-validation-'));
+  try {
+    await mkdir(join(dir, 'packages/a'), {recursive: true});
+    await writeFile(join(dir, 'packages/a/package.json'), JSON.stringify({name: '@demo/a', version: '1.0.0'}));
+
+    await assert.rejects(
+      () => runBump({version: '1.1.0', workingDirectory: dir, deliveryMode: 'force-push'}),
+      /Unsupported delivery-mode "force-push"/,
+    );
+
+    const calls = [];
+    const res = await runBump({
+      version: '1.1.0',
+      workingDirectory: dir,
+      createPr: false,
+      deliveryMode: 'direct-push',
+      exec: (cmd, args) => {
+        calls.push([cmd, ...args]);
+        return '';
+      },
+    });
+    assert.equal(res.version, '1.1.0');
+    assert.equal(res.prUrl, '');
+    assert.equal(res.commit, '');
+    assert.deepEqual(calls, []);
+  } finally {
+    await rm(dir, {recursive: true, force: true});
+  }
+});
+
+test('runBump delivery-mode direct-push fast-forward pushes to base, returns commit SHA, and fails closed on non-fast-forward', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'bump-direct-push-'));
+  const git = (args, cwd) => execFileSync('git', args, {cwd, encoding: 'utf8'}).trim();
+  try {
+    const remoteDir = join(dir, 'remote.git');
+    const localDir = join(dir, 'local');
+    const otherDir = join(dir, 'other');
+
+    await mkdir(remoteDir, {recursive: true});
+    git(['init', '--bare', '--initial-branch=main'], remoteDir);
+    git(['clone', remoteDir, localDir], dir);
+    git(['config', 'user.name', 'Test User'], localDir);
+    git(['config', 'user.email', 'test@example.com'], localDir);
+
+    await mkdir(join(localDir, 'packages/a'), {recursive: true});
+    await writeFile(join(localDir, 'packages/a/package.json'), JSON.stringify({name: '@demo/a', version: '1.0.0'}, null, 2));
+    git(['add', '-A'], localDir);
+    git(['commit', '-m', 'init'], localDir);
+    git(['push', '-u', 'origin', 'main'], localDir);
+
+    // Untracked file must NOT be committed by direct-push.
+    await writeFile(join(localDir, 'untracked.tmp'), 'ignore me', 'utf8');
+
+    const res = await runBump({
+      version: '1.1.0',
+      workingDirectory: localDir,
+      createPr: true,
+      deliveryMode: 'direct-push',
+      base: 'main',
+    });
+
+    assert.equal(res.prUrl, '');
+    assert.match(res.commit, /^[0-9a-f]{40}$/u);
+    assert.equal(git(['rev-parse', 'refs/heads/main'], remoteDir), res.commit);
+    assert.equal(git(['log', '-1', '--format=%an <%ae>', res.commit], remoteDir), 'github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>');
+    assert.equal(git(['log', '-1', '--format=%s', res.commit], remoteDir), 'chore(release): bump workspace -> 1.1.0');
+    assert.equal(git(['show', '--name-only', '--format=', res.commit], remoteDir), 'packages/a/package.json');
+
+    // Advance remote main from a second clone so localDir is behind -> non-fast-forward must fail closed.
+    git(['clone', remoteDir, otherDir], dir);
+    git(['config', 'user.name', 'Other User'], otherDir);
+    git(['config', 'user.email', 'other@example.com'], otherDir);
+    await writeFile(join(otherDir, 'README.md'), 'concurrent commit\n', 'utf8');
+    git(['add', 'README.md'], otherDir);
+    git(['commit', '-m', 'concurrent commit'], otherDir);
+    git(['push', 'origin', 'main'], otherDir);
+    const remoteHeadBefore = git(['rev-parse', 'refs/heads/main'], remoteDir);
+
+    await assert.rejects(
+      () => runBump({
+        version: '1.2.0',
+        workingDirectory: localDir,
+        createPr: true,
+        deliveryMode: 'direct-push',
+        base: 'main',
+      }),
+    );
+    assert.equal(git(['rev-parse', 'refs/heads/main'], remoteDir), remoteHeadBefore);
   } finally {
     await rm(dir, {recursive: true, force: true});
   }

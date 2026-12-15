@@ -176,6 +176,7 @@ test('exchangeGithubAppToken rejects blank and control-char-injected tokens with
             ACTIONS_ID_TOKEN_REQUEST_URL: 'https://token.actions.githubusercontent.com/oidc',
             ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'req-secret',
           },
+          sleep: async () => {},
           fetcher: async (url) => {
             if (url.includes('token.actions.githubusercontent.com')) {
               return Response.json({ value: 'eyJ.oidc.jwt' });
@@ -229,6 +230,7 @@ test('exchangeGithubAppToken sanitizes 401/403/429/502 error responses and never
             ACTIONS_ID_TOKEN_REQUEST_URL: 'https://token.actions.githubusercontent.com/oidc',
             ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'req-secret',
           },
+          sleep: async () => {},
           fetcher: async (url) => {
             if (url.includes('token.actions.githubusercontent.com')) {
               return Response.json({ value: secretJwt });
@@ -293,6 +295,188 @@ test('revokeGithubAppToken sends DELETE /installation/token and handles 204/200/
     () => revokeGithubAppToken({ token: 'ghs_test_token', githubApiUrl: 'http://api.github.com' }),
     /github-api-url must use https:\/\//u,
   );
+});
+
+test('exchangeGithubAppToken retries transient 502/503/504 responses and reuses OIDC JWT with default backoff', async () => {
+  const oidcEnv = {
+    ACTIONS_ID_TOKEN_REQUEST_URL: 'https://token.actions.githubusercontent.com/oidc',
+    ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'req-secret',
+  };
+  let oidcCalls = 0;
+  let brokerCalls = 0;
+  const sleeps = [];
+
+  const result = await exchangeGithubAppToken({
+    tokenEndpoint: 'https://broker.example.com/oidc/github-token',
+    env: oidcEnv,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+    },
+    fetcher: async (url) => {
+      if (url.includes('token.actions.githubusercontent.com')) {
+        oidcCalls += 1;
+        return Response.json({ value: 'eyJ.reused.oidc.jwt' });
+      }
+      brokerCalls += 1;
+      if (brokerCalls === 1) return new Response('Bad Gateway', { status: 502 });
+      if (brokerCalls === 2) return new Response('Service Unavailable', { status: 503 });
+      return Response.json({
+        token: 'ghs_recovered_after_503',
+        expiresAt: '2026-12-15T16:30:00Z',
+        repository: 'dream-num/univer',
+      });
+    },
+  });
+
+  assert.equal(result.token, 'ghs_recovered_after_503');
+  assert.equal(oidcCalls, 1);
+  assert.equal(brokerCalls, 3);
+  assert.deepEqual(sleeps, [1000, 3000]);
+
+  // Also verify 504 recovers on retry
+  let calls504 = 0;
+  const sleeps504 = [];
+  const res504 = await exchangeGithubAppToken({
+    tokenEndpoint: 'https://broker.example.com/oidc/github-token',
+    env: oidcEnv,
+    retryDelaysMs: [10, 20],
+    sleep: async (ms) => {
+      sleeps504.push(ms);
+    },
+    fetcher: async (url) => {
+      if (url.includes('token.actions.githubusercontent.com')) {
+        return Response.json({ value: 'eyJ.oidc.504' });
+      }
+      calls504 += 1;
+      if (calls504 === 1) return new Response('Gateway Timeout', { status: 504 });
+      return Response.json({ token: 'ghs_recovered_after_504' });
+    },
+  });
+  assert.equal(res504.token, 'ghs_recovered_after_504');
+  assert.equal(calls504, 2);
+  assert.deepEqual(sleeps504, [10]);
+});
+
+test('exchangeGithubAppToken retries transient network/timeout errors and recovers', async () => {
+  let brokerCalls = 0;
+  const sleeps = [];
+  const res = await exchangeGithubAppToken({
+    tokenEndpoint: 'https://broker.example.com/oidc/github-token',
+    env: {
+      ACTIONS_ID_TOKEN_REQUEST_URL: 'https://token.actions.githubusercontent.com/oidc',
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'req-secret',
+    },
+    retryDelaysMs: [5, 15],
+    sleep: async (ms) => {
+      sleeps.push(ms);
+    },
+    fetcher: async (url) => {
+      if (url.includes('token.actions.githubusercontent.com')) {
+        return Response.json({ value: 'eyJ.oidc.net' });
+      }
+      brokerCalls += 1;
+      if (brokerCalls === 1) {
+        throw new TypeError('socket hang up', { cause: { code: 'ECONNRESET' } });
+      }
+      if (brokerCalls === 2) {
+        const timeoutErr = new Error('aborted');
+        timeoutErr.name = 'TimeoutError';
+        throw timeoutErr;
+      }
+      return Response.json({ token: 'ghs_recovered_after_net' });
+    },
+  });
+  assert.equal(res.token, 'ghs_recovered_after_net');
+  assert.equal(brokerCalls, 3);
+  assert.deepEqual(sleeps, [5, 15]);
+});
+
+test('exchangeGithubAppToken fails fast with 0 retries on 4xx, 500, and unexpected redirect', async () => {
+  const oidcEnv = {
+    ACTIONS_ID_TOKEN_REQUEST_URL: 'https://token.actions.githubusercontent.com/oidc',
+    ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'req-secret',
+  };
+
+  for (const status of [400, 401, 403, 404, 429, 500]) {
+    let brokerCalls = 0;
+    const sleeps = [];
+    await assert.rejects(
+      () =>
+        exchangeGithubAppToken({
+          tokenEndpoint: 'https://broker.example.com/oidc/github-token',
+          env: oidcEnv,
+          sleep: async (ms) => {
+            sleeps.push(ms);
+          },
+          fetcher: async (url) => {
+            if (url.includes('token.actions.githubusercontent.com')) {
+              return Response.json({ value: 'eyJ.oidc.jwt' });
+            }
+            brokerCalls += 1;
+            return Response.json({ error: `err_${status}` }, { status });
+          },
+        }),
+      new RegExp(`HTTP ${status}`),
+    );
+    assert.equal(brokerCalls, 1, `Expected 0 retries for HTTP ${status}`);
+    assert.deepEqual(sleeps, [], `Expected no sleep for HTTP ${status}`);
+  }
+
+  let redirectCalls = 0;
+  const redirectSleeps = [];
+  await assert.rejects(
+    () =>
+      exchangeGithubAppToken({
+        tokenEndpoint: 'https://broker.example.com/oidc/github-token',
+        env: oidcEnv,
+        sleep: async (ms) => {
+          redirectSleeps.push(ms);
+        },
+        fetcher: async (url) => {
+          if (url.includes('token.actions.githubusercontent.com')) {
+            return Response.json({ value: 'eyJ.oidc.jwt' });
+          }
+          redirectCalls += 1;
+          throw new TypeError('fetch failed', { cause: { message: 'unexpected redirect' } });
+        },
+      }),
+    /unexpected redirect/u,
+  );
+  assert.equal(redirectCalls, 1);
+  assert.deepEqual(redirectSleeps, []);
+});
+
+test('exchangeGithubAppToken throws redacted error cleanly after exhausting all 3 attempts', async () => {
+  const secretJwt = 'eyJ.exhausted.secret.jwt';
+  let brokerCalls = 0;
+  const sleeps = [];
+
+  await assert.rejects(
+    () =>
+      exchangeGithubAppToken({
+        tokenEndpoint: 'https://broker.example.com/oidc/github-token',
+        env: {
+          ACTIONS_ID_TOKEN_REQUEST_URL: 'https://token.actions.githubusercontent.com/oidc',
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'req-secret',
+        },
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+        fetcher: async (url) => {
+          if (url.includes('token.actions.githubusercontent.com')) {
+            return Response.json({ value: secretJwt });
+          }
+          brokerCalls += 1;
+          return Response.json({ error: 'upstream_down', detail: `token=${secretJwt}` }, { status: 503 });
+        },
+      }),
+    (err) =>
+      err.message.includes('HTTP 503') &&
+      err.message.includes('upstream_down') &&
+      !err.message.includes(secretJwt),
+  );
+  assert.equal(brokerCalls, 3);
+  assert.deepEqual(sleeps, [1000, 3000]);
 });
 
 test('writeGithubEnvFile writes delimiter-framed entries safely', async () => {

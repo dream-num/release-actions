@@ -47,6 +47,30 @@ export function commitAndPushBranch({
   return { committed };
 }
 
+export function commitAndDirectPush({
+  base,
+  message,
+  files = [],
+  cwd,
+  env,
+  exec = defaultExec,
+}) {
+  const targetBase = String(base ?? '').trim();
+  if (!targetBase || targetBase.startsWith('-')) {
+    throw new Error(`Invalid base branch "${base}"`);
+  }
+  configureBotIdentity({ cwd, env, exec });
+  if (files.length > 0) {
+    exec('git', ['add', '--', ...files], { cwd, env });
+  } else {
+    exec('git', ['add', '-A'], { cwd, env });
+  }
+  exec('git', ['commit', '-m', message], { cwd, env });
+  const commit = exec('git', ['rev-parse', 'HEAD'], { cwd, env });
+  exec('git', ['push', 'origin', `HEAD:refs/heads/${targetBase}`], { cwd, env });
+  return { commit };
+}
+
 export function upsertPullRequest({
   base,
   head,
