@@ -26,9 +26,13 @@ inputs:
     required: false
     default: main
   create-pr:
-    description: Commit, push, and open or update a pull request with auto-merge.
+    description: Commit, push, and open or update a pull request with auto-merge (or direct-push to base when delivery-mode is direct-push).
     required: false
     default: 'true'
+  delivery-mode:
+    description: Delivery mode when create-pr is true ('pr' opens/updates an auto-merge PR; 'direct-push' commits and fast-forward pushes directly to base for repos where the GitHub App is in the Ruleset Bypass List).
+    required: false
+    default: pr
   token:
     description: GitHub token with contents:write and pull-requests:write permissions.
     required: false
@@ -44,8 +48,11 @@ outputs:
     description: Target version when a single target version was bumped (empty when multiple distinct unit versions were bumped).
     value: ${{ steps.bump.outputs.version }}
   pr-url:
-    description: Created or updated pull request URL when create-pr is true.
+    description: Created or updated pull request URL when create-pr is true and delivery-mode is pr.
     value: ${{ steps.bump.outputs.pr_url }}
+  commit:
+    description: Commit SHA created on base when delivery-mode is direct-push (empty otherwise).
+    value: ${{ steps.bump.outputs.commit }}
 runs:
   using: composite
   steps:
@@ -57,6 +64,7 @@ runs:
         BUMP_VERSION: ${{ inputs.version }}
         BUMP_WORKDIR: ${{ inputs.working-directory }}
         BUMP_CREATE_PR: ${{ inputs.create-pr }}
+        BUMP_DELIVERY_MODE: ${{ inputs.delivery-mode }}
         BUMP_BRANCH: ${{ inputs.branch }}
         BUMP_BASE: ${{ inputs.base }}
         GH_TOKEN: ${{ inputs.token }}

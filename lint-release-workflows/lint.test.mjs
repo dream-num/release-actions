@@ -438,10 +438,11 @@ jobs:
     [],
   );
 
-  // Allowed when using minted App token step output (including multiline scalar)
+  // Allowed when using minted App token step output (including multiline scalar and delivery-mode: direct-push)
   for (const goodToken of [
     '          token: ${{ steps.app-token.outputs.token }}',
     '          token: >-\n            ${{ steps.app-token.outputs.token }}',
+    '          delivery-mode: direct-push\n          token: ${{ steps.app-token.outputs.token }}',
   ]) {
     assert.deepEqual(
       lintWorkflowContent('.github/workflows/bump.yml', makeBumpWorkflow(goodToken), schemas, {
@@ -450,6 +451,18 @@ jobs:
       [],
     );
   }
+
+  // delivery-mode: direct-push still requires a minted App token in public repos
+  const directPushNoToken = lintWorkflowContent(
+    '.github/workflows/bump.yml',
+    makeBumpWorkflow('          delivery-mode: direct-push'),
+    schemas,
+    { repoPrivate: false },
+  );
+  assert.ok(
+    directPushNoToken.some((f) => f.rule === 'public-repo-pr-token' && f.severity === 'error'),
+    `Expected public-repo-pr-token error for direct-push without App token, got: ${JSON.stringify(directPushNoToken)}`,
+  );
 
   // Private repo (true) or unknown (undefined) is NOT flagged
   for (const repoPrivate of [true, undefined]) {

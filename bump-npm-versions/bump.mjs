@@ -1,7 +1,7 @@
 import {appendFile, readFile, writeFile} from 'node:fs/promises';
 import {join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {commitAndPushBranch, mergePullRequest, upsertPullRequest} from '../_shared/git-pr.mjs';
+import {commitAndDirectPush, commitAndPushBranch, mergePullRequest, upsertPullRequest} from '../_shared/git-pr.mjs';
 import {ALLOWED_RELEASE_SEMVER_RE, STABLE_SEMVER_RE} from '../_shared/semver.mjs';
 import {discoverWorkspacePackageDirs, loadReleaseUnits} from './units.mjs';
 
@@ -56,6 +56,7 @@ export async function bumpConfiguredUnits({
     'inputs must be a JSON object');
 
   const changed = [];
+  const modifiedFiles = [];
   for (const unit of units) {
     const mode = normalizeBumpMode(inputs[unit.id]);
     const custom = String(inputs[`${unit.id}_custom`] ?? '').trim();
@@ -79,6 +80,7 @@ export async function bumpConfiguredUnits({
     for (const item of manifests) {
       item.manifest.version = nextVersion;
       await writeFile(item.pkgPath, `${JSON.stringify(item.manifest, null, 2)}\n`, 'utf8');
+      modifiedFiles.push(item.dir === '.' ? 'package.json' : join(item.dir, 'package.json'));
     }
 
     const uniqueFrom = [...new Set(currentVersions)];
@@ -94,7 +96,7 @@ export async function bumpConfiguredUnits({
   require(changed.length > 0, 'Select at least one release unit to bump (all units are "unchanged")');
   const summary = changed.map(c => `${c.name} -> ${c.to}`).join(', ');
   const uniqueTargets = [...new Set(changed.map(c => c.to))];
-  return {changed, summary, version: uniqueTargets.length === 1 ? uniqueTargets[0] : ''};
+  return {changed, summary, version: uniqueTargets.length === 1 ? uniqueTargets[0] : '', modifiedFiles};
 }
 
 export async function bumpWorkspaceVersion({
@@ -128,9 +130,11 @@ export async function bumpWorkspaceVersion({
   require(!(uniqueFrom.length === 1 && uniqueFrom[0] === target),
     `Target version "${target}" equals current version`);
 
+  const modifiedFiles = [];
   for (const item of manifests) {
     item.manifest.version = target;
     await writeFile(item.pkgPath, `${JSON.stringify(item.manifest, null, 2)}\n`, 'utf8');
+    modifiedFiles.push(item.dir === '.' ? 'package.json' : join(item.dir, 'package.json'));
   }
 
   const changed = [
@@ -142,7 +146,7 @@ export async function bumpWorkspaceVersion({
       packages: manifests.map(item => item.manifest.name ?? item.dir),
     },
   ];
-  return {changed, summary: `workspace -> ${target}`, version: target};
+  return {changed, summary: `workspace -> ${target}`, version: target, modifiedFiles};
 }
 
 export async function runBump({
@@ -151,11 +155,22 @@ export async function runBump({
   version = '',
   workingDirectory = '.',
   createPr = false,
+  deliveryMode = 'pr',
   branch = 'automation/bump-release-version',
   base = 'main',
   env = process.env,
   exec,
 }) {
+  const normalizedDeliveryMode = String(deliveryMode ?? 'pr').trim() || 'pr';
+  require(
+    normalizedDeliveryMode === 'pr' || normalizedDeliveryMode === 'direct-push',
+    `Unsupported delivery-mode "${deliveryMode}" (expected "pr" or "direct-push")`,
+  );
+  require(
+    !(normalizedDeliveryMode === 'direct-push' && !createPr),
+    'delivery-mode "direct-push" cannot be combined with create-pr: false',
+  );
+
   const trimmedVersion = String(version ?? '').trim();
   const trimmedConfig = String(configPath ?? '').trim();
   const trimmedInputs = typeof rawInputs === 'string' ? rawInputs.trim() : rawInputs;
@@ -180,48 +195,68 @@ export async function runBump({
   }
 
   let prUrl = '';
+  let commit = '';
   if (createPr) {
     const cwd = resolve(workingDirectory);
     const title = `chore(release): bump ${result.summary}`;
-    const body = `Automated version bump: ${result.summary}.`;
-    commitAndPushBranch({
-      branch,
-      message: title,
-      cwd,
-      env,
-      exec,
-    });
-    prUrl = upsertPullRequest({
-      base,
-      head: branch,
-      title,
-      body,
-      cwd,
-      env,
-      exec,
-    });
-    console.log(`PR: ${prUrl}`);
-    mergePullRequest({
-      prUrl,
-      mode: 'auto-squash',
-      deleteBranch: true,
-      bestEffort: true,
-      cwd,
-      env,
-      exec,
-    });
+    if (normalizedDeliveryMode === 'direct-push') {
+      ({commit} = commitAndDirectPush({
+        base,
+        message: title,
+        files: result.modifiedFiles,
+        cwd,
+        env,
+        exec,
+      }));
+      console.log(`Direct-pushed commit: ${commit}`);
+    } else {
+      const body = `Automated version bump: ${result.summary}.`;
+      commitAndPushBranch({
+        branch,
+        message: title,
+        cwd,
+        env,
+        exec,
+      });
+      prUrl = upsertPullRequest({
+        base,
+        head: branch,
+        title,
+        body,
+        cwd,
+        env,
+        exec,
+      });
+      console.log(`PR: ${prUrl}`);
+      mergePullRequest({
+        prUrl,
+        mode: 'auto-squash',
+        deleteBranch: true,
+        bestEffort: true,
+        cwd,
+        env,
+        exec,
+      });
+    }
   }
 
-  return {...result, prUrl};
+  return {
+    changed: result.changed,
+    summary: result.summary,
+    version: result.version,
+    prUrl,
+    commit,
+  };
 }
 
 async function runCli() {
-  const {changed, summary, version, prUrl} = await runBump({
+  const {changed, summary, version, prUrl, commit} = await runBump({
     configPath: process.env.BUMP_CONFIG || '',
     rawInputs: process.env.BUMP_INPUTS || '',
     version: process.env.BUMP_VERSION || '',
     workingDirectory: process.env.BUMP_WORKDIR || '.',
     createPr: process.env.BUMP_CREATE_PR === 'true',
+    deliveryMode: process.env.BUMP_DELIVERY_MODE || 'pr',
     branch: process.env.BUMP_BRANCH || 'automation/bump-release-version',
     base: process.env.BUMP_BASE || 'main',
     env: process.env,
@@ -230,7 +265,7 @@ async function runCli() {
   if (process.env.GITHUB_OUTPUT) {
     await appendFile(
       process.env.GITHUB_OUTPUT,
-      `summary=${summary}\nchanged=${JSON.stringify(changed)}\nversion=${version}\npr_url=${prUrl}\n`,
+      `summary=${summary}\nchanged=${JSON.stringify(changed)}\nversion=${version}\npr_url=${prUrl}\ncommit=${commit}\n`,
     );
   }
   if (process.env.GITHUB_STEP_SUMMARY) {

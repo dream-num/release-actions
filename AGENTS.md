@@ -95,14 +95,18 @@
 - `create-github-app-token`: pure Node 24 (`node24` main + `post-if: always()`)
   OIDC-to-GitHub-App-installation-token exchanger; validates HTTPS `token-endpoint`,
   mints a GitHub OIDC JWT (default audience `spot-runner-public-token-broker`),
-  masks and outputs `token` / `expires-at` / `repository`, and revokes the minted
-  token post-job via `DELETE /installation/token` (non-fatal warning on failure).
+  retries transient 502/503/504 and network/timeout errors (bounded to 3
+  attempts, failing fast on 4xx/500/redirects), masks and outputs `token` /
+  `expires-at` / `repository`, and revokes the minted token post-job via
+  `DELETE /installation/token` (non-fatal warning on failure).
 - `tag-release`: creates and pushes an immutable annotated Git tag at a
   verified 40-hex commit SHA.
 - `bump-npm-versions`: bumps `package.json` versions either by selected units in
   `.github/release-units.json` (`config` + `inputs`) or across all non-private
   workspace packages to a fixed target SemVer (`version`, auto-discovered from
-  `pnpm-workspace.yaml`), and optionally opens/updates an auto-merge PR.
+  `pnpm-workspace.yaml`), and optionally delivers the bump via `delivery-mode`
+  (`pr` opens/updates an auto-merge PR; `direct-push` fast-forward pushes
+  directly to `base` and outputs `commit`).
 - `notify-release`: OIDC-only release notification (`prepare-release`,
   `insider-publish`, `public-promote`, `sdk-sync`) routed centrally (no static
   webhook keys).

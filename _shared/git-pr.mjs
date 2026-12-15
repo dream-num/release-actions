@@ -22,6 +22,41 @@ export function configureBotIdentity({
   exec('git', ['config', 'user.email', email], { cwd, env });
 }
 
+export function buildGitAuthEnv({ cwd, env, exec = defaultExec } = {}) {
+  const token = typeof env?.GH_TOKEN === 'string' ? env.GH_TOKEN.trim() : '';
+  if (!token) return env;
+
+  let remoteUrl = '';
+  try {
+    remoteUrl = exec('git', ['remote', 'get-url', 'origin'], { cwd, env }) || '';
+  } catch {
+    return env;
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(remoteUrl.trim());
+  } catch {
+    return env;
+  }
+  if (parsed.protocol !== 'https:') return env;
+
+  const configKey = `http.${parsed.origin}/.extraheader`;
+  const basicAuth = Buffer.from(`x-access-token:${token}`, 'utf8').toString('base64');
+
+  const nextEnv = { ...env };
+  const existingCount = Number.parseInt(String(nextEnv.GIT_CONFIG_COUNT ?? '0'), 10);
+  const baseIdx = Number.isFinite(existingCount) && existingCount > 0 ? existingCount : 0;
+
+  // Clear any existing extraheader (e.g. actions/checkout's github.token) before applying GH_TOKEN.
+  nextEnv[`GIT_CONFIG_KEY_${baseIdx}`] = configKey;
+  nextEnv[`GIT_CONFIG_VALUE_${baseIdx}`] = '';
+  nextEnv[`GIT_CONFIG_KEY_${baseIdx + 1}`] = configKey;
+  nextEnv[`GIT_CONFIG_VALUE_${baseIdx + 1}`] = `AUTHORIZATION: basic ${basicAuth}`;
+  nextEnv.GIT_CONFIG_COUNT = String(baseIdx + 2);
+  return nextEnv;
+}
+
 export function commitAndPushBranch({
   branch,
   message,
@@ -43,8 +78,63 @@ export function commitAndPushBranch({
     exec('git', ['commit', '-m', message], { cwd, env });
     committed = true;
   }
-  exec('git', ['push', '--force-with-lease', '-u', 'origin', branch], { cwd, env });
+  const pushEnv = buildGitAuthEnv({ cwd, env, exec });
+  exec('git', ['push', '--force-with-lease', '-u', 'origin', branch], { cwd, env: pushEnv });
   return { committed };
+}
+
+export function commitAndDirectPush({
+  base,
+  message,
+  files = [],
+  cwd,
+  env,
+  exec = defaultExec,
+}) {
+  const targetBase = String(base ?? '').trim();
+  if (
+    !targetBase ||
+    targetBase.startsWith('-') ||
+    targetBase.startsWith('refs/heads/') ||
+    /\s/u.test(targetBase) ||
+    targetBase.includes('..')
+  ) {
+    throw new Error(`Invalid base branch "${base}"`);
+  }
+  if (!Array.isArray(files) || files.length === 0) {
+    throw new Error('Refusing direct-push: explicit non-empty files list is required');
+  }
+
+  const preStaged = exec('git', ['diff', '--cached', '--name-only'], { cwd, env });
+  if (preStaged) {
+    throw new Error(
+      `Refusing direct-push: git index already contains staged changes (${preStaged.split(/\r?\n/u).join(', ')})`,
+    );
+  }
+
+  const authEnv = buildGitAuthEnv({ cwd, env, exec });
+  const lsRemoteOutput = exec(
+    'git',
+    ['ls-remote', '--heads', 'origin', `refs/heads/${targetBase}`],
+    { cwd, env: authEnv },
+  );
+  const remoteBaseSha = (lsRemoteOutput || '').split(/\s+/u)[0] || '';
+  if (!/^[0-9a-f]{40}$/iu.test(remoteBaseSha)) {
+    throw new Error(`Remote base branch "refs/heads/${targetBase}" does not exist on origin`);
+  }
+  const headSha = exec('git', ['rev-parse', 'HEAD'], { cwd, env });
+  if (headSha !== remoteBaseSha) {
+    throw new Error(
+      `Refusing direct-push: HEAD (${headSha}) does not match origin/${targetBase} (${remoteBaseSha})`,
+    );
+  }
+
+  configureBotIdentity({ cwd, env, exec });
+  exec('git', ['add', '--', ...files], { cwd, env });
+  exec('git', ['commit', '-m', message], { cwd, env });
+  const commit = exec('git', ['rev-parse', 'HEAD'], { cwd, env });
+  exec('git', ['push', 'origin', `HEAD:refs/heads/${targetBase}`], { cwd, env: authEnv });
+  return { commit };
 }
 
 export function upsertPullRequest({

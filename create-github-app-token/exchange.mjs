@@ -3,6 +3,22 @@ import { appendFile } from 'node:fs/promises';
 import { mintGithubOidcToken } from '../_shared/oidc.mjs';
 
 export const DEFAULT_AUDIENCE = 'spot-runner-public-token-broker';
+export const DEFAULT_MAX_ATTEMPTS = 3;
+export const DEFAULT_RETRY_DELAYS_MS = [1000, 3000];
+
+const RETRYABLE_HTTP_STATUSES = new Set([502, 503, 504]);
+const RETRYABLE_TRANSPORT_DETAILS = new Set([
+  'request timed out',
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ETIMEDOUT',
+  'EAI_AGAIN',
+  'ENOTFOUND',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_SOCKET',
+]);
+
+const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const SAFE_ERROR_CODES = new Set([
   'ENOTFOUND',
@@ -65,10 +81,14 @@ export async function exchangeGithubAppToken({
   fetcher = fetch,
   timeoutMs = 30_000,
   onOidcToken,
+  maxAttempts = DEFAULT_MAX_ATTEMPTS,
+  retryDelaysMs = DEFAULT_RETRY_DELAYS_MS,
+  sleep = defaultSleep,
 } = {}) {
   const endpointUrl = validateHttpsUrl(tokenEndpoint, 'token-endpoint');
   const resolvedAudience =
     typeof audience === 'string' && audience.trim() ? audience.trim() : DEFAULT_AUDIENCE;
+  const attempts = Math.max(1, Math.floor(Number(maxAttempts) || 1));
 
   const oidcToken = await mintGithubOidcToken({
     audience: resolvedAudience,
@@ -80,21 +100,38 @@ export async function exchangeGithubAppToken({
   onOidcToken?.(oidcToken);
 
   let res;
-  try {
-    res = await fetcher(endpointUrl, {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${oidcToken}`,
-        accept: 'application/json',
-      },
-      redirect: 'error',
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-  } catch (error) {
-    throw new Error(`GitHub App token exchange: ${redactTransportDetail(error)}`);
-  }
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      res = await fetcher(endpointUrl, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${oidcToken}`,
+          accept: 'application/json',
+        },
+        redirect: 'error',
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (error) {
+      const detail = redactTransportDetail(error);
+      if (attempt < attempts && RETRYABLE_TRANSPORT_DETAILS.has(detail)) {
+        const delayMs = retryDelaysMs[attempt - 1] ?? retryDelaysMs[retryDelaysMs.length - 1] ?? 0;
+        if (delayMs > 0) await sleep(delayMs);
+        continue;
+      }
+      throw new Error(`GitHub App token exchange: ${detail}`);
+    }
 
-  if (!res.ok) {
+    if (res.ok) {
+      break;
+    }
+
+    if (attempt < attempts && RETRYABLE_HTTP_STATUSES.has(res.status)) {
+      await res.body?.cancel?.().catch(() => {});
+      const delayMs = retryDelaysMs[attempt - 1] ?? retryDelaysMs[retryDelaysMs.length - 1] ?? 0;
+      if (delayMs > 0) await sleep(delayMs);
+      continue;
+    }
+
     let detail = '';
     try {
       const errBody = await res.json();
