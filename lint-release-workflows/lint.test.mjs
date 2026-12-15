@@ -307,3 +307,29 @@ jobs:
     assert.deepEqual(lintWorkflowContent('.github/workflows/check-release.yml', makeWorkflow(mode), schemas), []);
   }
 });
+
+test('lint-release-workflows forbids removed assemble-npm-batch', async () => {
+  const schemas = await loadActionSchemas(actionsRoot);
+  assert.equal(schemas.has('assemble-npm-batch'), false);
+
+  const workflow = `
+name: Promote
+on:
+  workflow_dispatch:
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: dream-num/release-actions/assemble-npm-batch@v1
+        with:
+          selection: '{}'
+`;
+  const findings = lintWorkflowContent('.github/workflows/promote-public.yml', workflow, schemas);
+  assert.ok(
+    findings.some((f) => f.rule === 'release-actions-removed-action' && /assemble-npm-batch/u.test(f.message)),
+    `Expected removed assemble-npm-batch finding, got: ${JSON.stringify(findings)}`,
+  );
+});
