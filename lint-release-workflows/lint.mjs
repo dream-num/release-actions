@@ -3,7 +3,13 @@ import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { PROMOTE_WORKFLOW_FILENAME_RE } from '../_shared/promote-context.mjs';
 
-const OIDC_ACTIONS = new Set(['publish-npm-insider', 'promote-npm', 'notify-release', 'sync-insiders-sdk']);
+const OIDC_ACTIONS = new Set([
+  'publish-npm-insider',
+  'promote-npm',
+  'notify-release',
+  'sync-insiders-sdk',
+  'create-github-app-token',
+]);
 const REMOVED_ACTIONS = new Map([
   [
     'resolve-npm-source-run',
@@ -20,6 +26,9 @@ const REMOVED_ACTIONS = new Map([
 ]);
 const RELEASE_ACTIONS_USES_RE =
   /^\s*(?:-\s*)?uses\s*:\s*['"]?dream-num\/release-actions\/([A-Za-z0-9_.-]+)@([^\s'"]+)['"]?/u;
+const FORBIDDEN_PUBLIC_PR_TOKEN_RE =
+  /\b(?:github(?:\.token|\[\s*['"]token['"]\s*\])|secrets(?:\.[A-Za-z0-9_]+|\[\s*['"][A-Za-z0-9_]+['"]\s*\]))/iu;
+const YAML_BLOCK_SCALAR_RE = /^[|>](?:[+-]?\d*|\d*[+-]?)$/u;
 
 function stripTrailingComment(line) {
   let inSingle = false;
@@ -220,6 +229,7 @@ export function lintWorkflowContent(relPath, content, schemas, { repoPrivate } =
     let inWith = false;
     let withIndent = -1;
     let withKeyIndent = -1;
+    let activeMultilineKey = null;
 
     // Look forward until the next step (`- `) at <= stepBaseIndent or lower indent.
     for (let j = i + 1; j < lines.length; j += 1) {
@@ -248,9 +258,21 @@ export function lintWorkflowContent(relPath, content, schemas, { repoPrivate } =
         withKeyIndent = nextIndent;
       }
       if (nextIndent === withKeyIndent) {
+        activeMultilineKey = null;
         const kv = /^([A-Za-z0-9_.-]+)\s*:\s*(.*)$/u.exec(nextTrimmed);
         if (kv) {
-          providedInputs.set(kv[1], { line: j + 1, value: kv[2].trim() });
+          const val = kv[2].trim();
+          if (val === '' || YAML_BLOCK_SCALAR_RE.test(val)) {
+            providedInputs.set(kv[1], { line: j + 1, value: '' });
+            activeMultilineKey = kv[1];
+          } else {
+            providedInputs.set(kv[1], { line: j + 1, value: val });
+          }
+        }
+      } else if (nextIndent > withKeyIndent && activeMultilineKey) {
+        const entry = providedInputs.get(activeMultilineKey);
+        if (entry) {
+          entry.value = entry.value ? `${entry.value} ${nextTrimmed}` : nextTrimmed;
         }
       }
     }
@@ -294,6 +316,35 @@ export function lintWorkflowContent(relPath, content, schemas, { repoPrivate } =
           severity: 'error',
           message: `Workflow "${relPath}" calls dream-num/release-actions/promote-npm without explicit "mode: validate"; filename must match "promote-*.yml" to satisfy assertPublishContext`,
         });
+      }
+    }
+
+    // Validate public-repo PR actions use a short-lived App token rather than github.token or static secrets.
+    // Staged as 'warn' for @v1 rollout safety; promote to 'error' once univerkit,
+    // univer-collaboration-examples, and univer-cli-examples finish migrating on @v1.
+    if (
+      repoPrivate === false &&
+      (actionName === 'bump-npm-versions' || actionName === 'sync-public-sdk')
+    ) {
+      const rawCreatePr = providedInputs.get('create-pr')?.value ?? '';
+      const normalizedCreatePr = rawCreatePr.replace(/^['"]|['"]$/gu, '').trim().toLowerCase();
+      const requiresPrToken = actionName === 'sync-public-sdk' || normalizedCreatePr !== 'false';
+      if (requiresPrToken) {
+        const tokenInput = providedInputs.get('token');
+        const normalizedToken = tokenInput?.value.replace(/^['"]|['"]$/gu, '').trim() ?? '';
+        const usesForbiddenToken =
+          !tokenInput ||
+          !normalizedToken ||
+          FORBIDDEN_PUBLIC_PR_TOKEN_RE.test(tokenInput.value);
+        if (usesForbiddenToken) {
+          findings.push({
+            file: relPath,
+            line: tokenInput?.line ?? usesLine,
+            rule: 'public-repo-pr-token',
+            severity: 'warn',
+            message: `Public repository workflow "${relPath}" calls dream-num/release-actions/${actionName} without a short-lived App token; mint one via dream-num/release-actions/create-github-app-token@v1 and pass "\${{ steps.<id>.outputs.token }}" to "token"`,
+          });
+        }
       }
     }
 

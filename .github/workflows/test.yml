@@ -29,7 +29,7 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-      - run: node --test _shared/*.test.mjs promote-npm/*.test.mjs publish-npm-insider/*.test.mjs bump-npm-versions/*.test.mjs tag-release/*.test.mjs sync-public-sdk/*.test.mjs sync-insiders-sdk/*.test.mjs notify-release/*.test.mjs detect-changed-targets/*.test.mjs lint-release-workflows/*.test.mjs
+      - run: node --test _shared/*.test.mjs create-github-app-token/*.test.mjs promote-npm/*.test.mjs publish-npm-insider/*.test.mjs bump-npm-versions/*.test.mjs tag-release/*.test.mjs sync-public-sdk/*.test.mjs sync-insiders-sdk/*.test.mjs notify-release/*.test.mjs detect-changed-targets/*.test.mjs lint-release-workflows/*.test.mjs
       - id: validate
         continue-on-error: true
         uses: ./promote-npm
@@ -70,6 +70,11 @@ jobs:
         with:
           tag: invalid tag
           commit: invalid
+      - id: bad_app_token
+        continue-on-error: true
+        uses: ./create-github-app-token
+        with:
+          token-endpoint: https://example.invalid/oidc/github-token
       - name: Ensure the composite entrypoints fail closed without credentials or valid inputs
         shell: bash
         run: |
@@ -79,6 +84,7 @@ jobs:
           test '${{ steps.bad_bump_fixed.outcome }}' = failure
           test '${{ steps.bad_publish.outcome }}' = failure
           test '${{ steps.bad_tag.outcome }}' = failure
+          test '${{ steps.bad_app_token.outcome }}' = failure
       - id: fixture
         env:
           FIXTURE_DIRECTORY: ${{ runner.temp }}/action-batch-fixture
@@ -132,3 +138,21 @@ jobs:
           test '${{ steps.bad_promote.outcome }}' = failure
           test "$OUT_BATCH_RESULT_PATH" = "$RUNNER_TEMP/promotion-batch/batch-result.json"
           node -e 'const r=require(process.env.OUT_BATCH_RESULT_PATH); if (r.phase!=="validation_failed" || r.packages.some(p=>p.status==="submitted")) process.exit(1)'
+      - id: good_app_token
+        uses: ./create-github-app-token
+        env:
+          ACTIONS_ID_TOKEN_REQUEST_URL: https://token.actions.githubusercontent.com/oidc
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: synthetic-not-a-credential
+          NODE_OPTIONS: --import=${{ github.workspace }}/test/fixtures/app-token-fetch.mjs
+        with:
+          token-endpoint: https://broker.example.invalid/oidc/github-token
+          github-api-url: https://api.github.invalid
+      - name: Verify create-github-app-token outputs (post.mjs revokes via fixture at job end)
+        env:
+          OUT_TOKEN: ${{ steps.good_app_token.outputs.token }}
+          OUT_EXPIRES_AT: ${{ steps.good_app_token.outputs.expires-at }}
+          OUT_REPOSITORY: ${{ steps.good_app_token.outputs.repository }}
+        run: |
+          test "$OUT_TOKEN" = 'ghs_synthetic_fixture_token'
+          test "$OUT_EXPIRES_AT" = '2099-01-01T00:00:00Z'
+          test "$OUT_REPOSITORY" = 'synthetic/fixture-repo'

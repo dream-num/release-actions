@@ -38,7 +38,7 @@ inputs:
     required: false
     default: "false"
   token:
-    description: "GitHub token with contents:write and pull-requests:write (use secrets.GH_TOKEN so PRs trigger CI)"
+    description: "GitHub token with contents:write and pull-requests:write (use dream-num/release-actions/create-github-app-token@v1 in public repositories so PRs trigger CI)"
     required: true
 
 outputs:

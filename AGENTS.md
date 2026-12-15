@@ -92,6 +92,11 @@
 
 ## Other Actions & Shared Internals
 - `_shared/`: internal pure-logic modules (`oidc.mjs`, `semver.mjs`, `git-pr.mjs`, `promote-context.mjs`) shared by Actions to avoid duplicating GitHub OIDC token exchange, SemVer/dist-tag rules, bot PR management, and promote workflow naming contracts.
+- `create-github-app-token`: pure Node 24 (`node24` main + `post-if: always()`)
+  OIDC-to-GitHub-App-installation-token exchanger; validates HTTPS `token-endpoint`,
+  mints a GitHub OIDC JWT (default audience `spot-runner-public-token-broker`),
+  masks and outputs `token` / `expires-at` / `repository`, and revokes the minted
+  token post-job via `DELETE /installation/token` (non-fatal warning on failure).
 - `tag-release`: creates and pushes an immutable annotated Git tag at a
   verified 40-hex commit SHA.
 - `bump-npm-versions`: bumps `package.json` versions either by selected units in
@@ -101,15 +106,18 @@
 - `notify-release`: OIDC-only release notification (`prepare-release`,
   `insider-publish`, `public-promote`, `sdk-sync`) routed centrally (no static
   webhook keys).
-- `lint-release-workflows`: enforces release workflow contracts (OIDC, no static
-  tokens or webhook keys, valid action inputs, no removed actions such as
-  `resolve-npm-source-run` or `check-npm-public`, no `actions/upload-artifact@v4`,
-  and no private actions in public repositories).
+- `lint-release-workflows`: enforces release workflow contracts (OIDC including
+  `create-github-app-token`, no static tokens or webhook keys, valid action
+  inputs, no removed actions such as `resolve-npm-source-run` or
+  `check-npm-public`, no `actions/upload-artifact@v4`, no private actions in
+  public repositories, and `public-repo-pr-token` — currently staged as `warn`
+  for `@v1` rollout safety — advising a minted App token for `bump-npm-versions`
+  and `sync-public-sdk` in public repos).
 
 ## Test and review
 Run all unit tests locally with:
 ```bash
-node --test _shared/*.test.mjs promote-npm/*.test.mjs publish-npm-insider/*.test.mjs bump-npm-versions/*.test.mjs tag-release/*.test.mjs sync-public-sdk/*.test.mjs sync-insiders-sdk/*.test.mjs notify-release/*.test.mjs detect-changed-targets/*.test.mjs lint-release-workflows/*.test.mjs
+node --test _shared/*.test.mjs create-github-app-token/*.test.mjs promote-npm/*.test.mjs publish-npm-insider/*.test.mjs bump-npm-versions/*.test.mjs tag-release/*.test.mjs sync-public-sdk/*.test.mjs sync-insiders-sdk/*.test.mjs notify-release/*.test.mjs detect-changed-targets/*.test.mjs lint-release-workflows/*.test.mjs
 ```
 Do not call a live registry to validate npm behavior. Never move released tags
 without an explicit request.
