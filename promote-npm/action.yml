@@ -63,6 +63,9 @@ outputs:
   dist-tag:
     description: Auto-derived target npm dist-tag
     value: ${{ steps.promote.outputs.dist_tag }}
+  evidence-artifact-name:
+    description: Unique GitHub Actions artifact name used for the uploaded promotion evidence
+    value: ${{ steps.promote.outputs.evidence_artifact_name }}
 runs:
   using: composite
   steps:
@@ -103,7 +106,7 @@ runs:
       if: always() && inputs.upload-evidence == 'true'
       uses: actions/upload-artifact@v7
       with:
-        name: public-promotion-${{ github.run_id }}-${{ github.run_attempt }}
+        name: ${{ steps.promote.outputs.evidence_artifact_name || format('public-promotion-{0}-{1}', github.run_id, github.run_attempt) }}
         path: .promotion/batch/batch-result.json
         include-hidden-files: true
         if-no-files-found: warn

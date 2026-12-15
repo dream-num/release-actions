@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { appendFile, mkdir, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -17,6 +18,39 @@ import { deriveExpectedInsiderDistTag, deriveTargetDistTag, resolveTrustedReceip
 
 const validHash = /^sha512-[A-Za-z0-9+/]{86}==$/u;
 const PUBLIC_LATEST_CONCURRENCY = 6;
+
+function sanitizeArtifactSegment(raw) {
+  return String(raw ?? '')
+    .trim()
+    .replace(/[^A-Za-z0-9._-]+/gu, '-')
+    .replace(/-+/gu, '-')
+    .replace(/^[-.]+|[-.]+$/gu, '');
+}
+
+export function formatPromotionEvidenceArtifactName({
+  runId,
+  attempt,
+  sourceRepo = '',
+  unit = '',
+  anchorPackage = '',
+  version = '',
+} = {}) {
+  const base = `public-promotion-${sanitizeArtifactSegment(runId) || 'local'}-${sanitizeArtifactSegment(attempt) || '1'}`;
+  const normalizedVersion = String(version ?? '')
+    .trim()
+    .replace(/^v(?=\d)/u, '');
+  const segments = [
+    sanitizeArtifactSegment(sourceRepo),
+    sanitizeArtifactSegment(unit),
+    sanitizeArtifactSegment(anchorPackage),
+    sanitizeArtifactSegment(normalizedVersion),
+  ].filter(Boolean);
+  if (segments.length === 0) return base;
+  const full = `${base}-${segments.join('-')}`;
+  if (full.length <= 128) return full;
+  const hash = createHash('sha256').update(full).digest('hex').slice(0, 8);
+  return `${full.slice(0, 119).replace(/[-.]+$/gu, '')}-${hash}`;
+}
 
 async function mapWithConcurrency(items, concurrency, worker) {
   const results = new Array(items.length);
@@ -344,15 +378,30 @@ export function formatBatchPromotionSummary(result, env = process.env) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const sourceRepo = process.env.ACTION_SOURCE_REPO || process.env.GITHUB_REPOSITORY;
+  const unit = process.env.ACTION_UNIT || '';
+  const anchorPackage = process.env.ACTION_ANCHOR_PACKAGE || '';
+  const version = process.env.ACTION_VERSION || '';
+  const evidenceArtifactName = formatPromotionEvidenceArtifactName({
+    runId: process.env.GITHUB_RUN_ID,
+    attempt: process.env.GITHUB_RUN_ATTEMPT,
+    sourceRepo,
+    unit,
+    anchorPackage,
+    version,
+  });
+  if (process.env.GITHUB_OUTPUT) {
+    await appendFile(process.env.GITHUB_OUTPUT, `evidence_artifact_name=${evidenceArtifactName}\n`);
+  }
   try {
     const result = await runPromotion({
-      sourceRepo: process.env.ACTION_SOURCE_REPO || process.env.GITHUB_REPOSITORY,
-      version: process.env.ACTION_VERSION,
+      sourceRepo,
+      version,
       sourceWorkflow: process.env.ACTION_SOURCE_WORKFLOW || 'release.yml',
       publishJob: process.env.ACTION_PUBLISH_JOB || 'publish',
       allowedRefs: process.env.ACTION_ALLOWED_REFS || 'refs/heads/main,refs/heads/release/*',
-      unit: process.env.ACTION_UNIT || '',
-      anchorPackage: process.env.ACTION_ANCHOR_PACKAGE || '',
+      unit,
+      anchorPackage,
       token: process.env.ACTION_TOKEN,
       mode: process.env.ACTION_MODE || 'validate',
       directory: resolve('.promotion', 'batch'),
