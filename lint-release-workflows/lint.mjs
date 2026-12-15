@@ -3,7 +3,13 @@ import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { PROMOTE_WORKFLOW_FILENAME_RE } from '../_shared/promote-context.mjs';
 
-const OIDC_ACTIONS = new Set(['publish-npm-insider', 'promote-npm', 'notify-release', 'sync-insiders-sdk']);
+const OIDC_ACTIONS = new Set([
+  'publish-npm-insider',
+  'promote-npm',
+  'notify-release',
+  'sync-insiders-sdk',
+  'create-github-app-token',
+]);
 const REMOVED_ACTIONS = new Map([
   [
     'resolve-npm-source-run',
@@ -158,6 +164,16 @@ export function lintWorkflowContent(relPath, content, schemas, { repoPrivate } =
       });
     }
 
+    if (repoPrivate === false && /\bsecrets\.GH_TOKEN\b/u.test(code)) {
+      findings.push({
+        file: relPath,
+        line: i + 1,
+        rule: 'no-static-gh-token-in-public-repo',
+        severity: 'error',
+        message: `Public repository workflow "${relPath}" must not reference static secret "secrets.GH_TOKEN"; migrate to dream-num/release-actions/create-github-app-token@v1`,
+      });
+    }
+
     if (/\bwecom(?:-(?:public|insider))?-webhook-key\s*:/u.test(trimmed)) {
       findings.push({
         file: relPath,
@@ -294,6 +310,33 @@ export function lintWorkflowContent(relPath, content, schemas, { repoPrivate } =
           severity: 'error',
           message: `Workflow "${relPath}" calls dream-num/release-actions/promote-npm without explicit "mode: validate"; filename must match "promote-*.yml" to satisfy assertPublishContext`,
         });
+      }
+    }
+
+    // Validate public-repo PR actions use a short-lived App token rather than github.token or static secrets
+    if (
+      repoPrivate === false &&
+      (actionName === 'bump-npm-versions' || actionName === 'sync-public-sdk')
+    ) {
+      const rawCreatePr = providedInputs.get('create-pr')?.value ?? '';
+      const normalizedCreatePr = rawCreatePr.replace(/^['"]|['"]$/gu, '').trim().toLowerCase();
+      const requiresPrToken = actionName === 'sync-public-sdk' || normalizedCreatePr !== 'false';
+      if (requiresPrToken) {
+        const tokenInput = providedInputs.get('token');
+        const normalizedToken = tokenInput?.value.replace(/^['"]|['"]$/gu, '').trim() ?? '';
+        const usesForbiddenToken =
+          !tokenInput ||
+          !normalizedToken ||
+          /\b(?:github\.token|secrets\.[A-Za-z0-9_]+)\b/u.test(tokenInput.value);
+        if (usesForbiddenToken) {
+          findings.push({
+            file: relPath,
+            line: tokenInput?.line ?? usesLine,
+            rule: 'public-repo-pr-token',
+            severity: 'error',
+            message: `Public repository workflow "${relPath}" calls dream-num/release-actions/${actionName} without a short-lived App token; mint one via dream-num/release-actions/create-github-app-token@v1 and pass "\${{ steps.<id>.outputs.token }}" to "token"`,
+          });
+        }
       }
     }
 

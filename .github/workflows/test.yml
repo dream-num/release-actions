@@ -29,7 +29,7 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-      - run: node --test _shared/*.test.mjs promote-npm/*.test.mjs publish-npm-insider/*.test.mjs bump-npm-versions/*.test.mjs tag-release/*.test.mjs sync-public-sdk/*.test.mjs sync-insiders-sdk/*.test.mjs notify-release/*.test.mjs detect-changed-targets/*.test.mjs lint-release-workflows/*.test.mjs
+      - run: node --test _shared/*.test.mjs create-github-app-token/*.test.mjs promote-npm/*.test.mjs publish-npm-insider/*.test.mjs bump-npm-versions/*.test.mjs tag-release/*.test.mjs sync-public-sdk/*.test.mjs sync-insiders-sdk/*.test.mjs notify-release/*.test.mjs detect-changed-targets/*.test.mjs lint-release-workflows/*.test.mjs
       - id: validate
         continue-on-error: true
         uses: ./promote-npm
@@ -70,6 +70,11 @@ jobs:
         with:
           tag: invalid tag
           commit: invalid
+      - id: bad_app_token
+        continue-on-error: true
+        uses: ./create-github-app-token
+        with:
+          token-endpoint: https://example.invalid/oidc/github-token
       - name: Ensure the composite entrypoints fail closed without credentials or valid inputs
         shell: bash
         run: |
@@ -79,6 +84,7 @@ jobs:
           test '${{ steps.bad_bump_fixed.outcome }}' = failure
           test '${{ steps.bad_publish.outcome }}' = failure
           test '${{ steps.bad_tag.outcome }}' = failure
+          test '${{ steps.bad_app_token.outcome }}' = failure
       - id: fixture
         env:
           FIXTURE_DIRECTORY: ${{ runner.temp }}/action-batch-fixture

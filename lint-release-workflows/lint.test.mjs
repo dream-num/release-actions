@@ -333,3 +333,211 @@ jobs:
     `Expected removed assemble-npm-batch finding, got: ${JSON.stringify(findings)}`,
   );
 });
+
+test('lint-release-workflows enforces id-token: write and token-endpoint for create-github-app-token', async () => {
+  const schemas = await loadActionSchemas(actionsRoot);
+  assert.ok(schemas.has('create-github-app-token'));
+
+  const missingBoth = `
+name: Prepare
+on:
+  workflow_dispatch:
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - id: app-token
+        uses: dream-num/release-actions/create-github-app-token@v1
+`;
+  const findings = lintWorkflowContent('.github/workflows/prepare.yml', missingBoth, schemas);
+  assert.ok(
+    findings.some((f) => f.rule === 'release-actions-oidc-permission' && /create-github-app-token/u.test(f.message)),
+    `Expected OIDC permission finding, got: ${JSON.stringify(findings)}`,
+  );
+  assert.ok(
+    findings.some((f) => f.rule === 'release-actions-input-contract' && /Missing required input "token-endpoint"/u.test(f.message)),
+    `Expected missing token-endpoint finding, got: ${JSON.stringify(findings)}`,
+  );
+
+  const valid = `
+name: Prepare
+on:
+  workflow_dispatch:
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - id: app-token
+        uses: dream-num/release-actions/create-github-app-token@v1
+        with:
+          token-endpoint: https://broker.example.com/oidc/github-token
+`;
+  assert.deepEqual(lintWorkflowContent('.github/workflows/prepare.yml', valid, schemas), []);
+});
+
+test('lint-release-workflows enforces public-repo-pr-token for bump-npm-versions and sync-public-sdk in public repos only', async () => {
+  const schemas = await loadActionSchemas(actionsRoot);
+
+  const makeBumpWorkflow = (extraWith = '') => `
+name: Bump
+on:
+  workflow_dispatch:
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - id: app-token
+        uses: dream-num/release-actions/create-github-app-token@v1
+        with:
+          token-endpoint: https://broker.example.com/oidc/github-token
+      - uses: dream-num/release-actions/bump-npm-versions@v1
+        with:
+          version: 1.2.3${extraWith ? `\n${extraWith}` : ''}
+`;
+
+  // Omitted token, github.token, secrets.GITHUB_TOKEN, and arbitrary secrets.* fail in public repos
+  for (const extraWith of [
+    '',
+    '          token: ${{ github.token }}',
+    '          token: ${{ secrets.GITHUB_TOKEN }}',
+    '          token: ${{ secrets.CUSTOM_PAT }}',
+  ]) {
+    const findings = lintWorkflowContent('.github/workflows/bump.yml', makeBumpWorkflow(extraWith), schemas, {
+      repoPrivate: false,
+    });
+    assert.ok(
+      findings.some((f) => f.rule === 'public-repo-pr-token'),
+      `Expected public-repo-pr-token for extraWith=${JSON.stringify(extraWith)}, got: ${JSON.stringify(findings)}`,
+    );
+  }
+
+  // Allowed when create-pr is explicitly 'false'
+  assert.deepEqual(
+    lintWorkflowContent(
+      '.github/workflows/bump.yml',
+      makeBumpWorkflow("          create-pr: 'false'"),
+      schemas,
+      { repoPrivate: false },
+    ),
+    [],
+  );
+
+  // Allowed when using minted App token step output
+  assert.deepEqual(
+    lintWorkflowContent(
+      '.github/workflows/bump.yml',
+      makeBumpWorkflow('          token: ${{ steps.app-token.outputs.token }}'),
+      schemas,
+      { repoPrivate: false },
+    ),
+    [],
+  );
+
+  // Private repo (true) or unknown (undefined) is NOT flagged
+  for (const repoPrivate of [true, undefined]) {
+    assert.deepEqual(
+      lintWorkflowContent('.github/workflows/bump.yml', makeBumpWorkflow(''), schemas, { repoPrivate }),
+      [],
+    );
+    assert.deepEqual(
+      lintWorkflowContent(
+        '.github/workflows/bump.yml',
+        makeBumpWorkflow('          token: ${{ secrets.GH_TOKEN }}'),
+        schemas,
+        { repoPrivate },
+      ),
+      [],
+    );
+  }
+
+  // sync-public-sdk in public repo
+  const makeSyncWorkflow = (tokenLine) => `
+name: Sync Public SDK
+on:
+  workflow_dispatch:
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - id: app-token
+        uses: dream-num/release-actions/create-github-app-token@v1
+        with:
+          token-endpoint: https://broker.example.com/oidc/github-token
+      - uses: dream-num/release-actions/sync-public-sdk@v1
+        with:
+          version: 1.7.0
+          token: ${tokenLine}
+`;
+
+  const badSync = lintWorkflowContent(
+    '.github/workflows/sync-sdk.yml',
+    makeSyncWorkflow('${{ secrets.GH_TOKEN }}'),
+    schemas,
+    { repoPrivate: false },
+  );
+  assert.ok(badSync.some((f) => f.rule === 'public-repo-pr-token'));
+  assert.ok(badSync.some((f) => f.rule === 'no-static-gh-token-in-public-repo'));
+
+  const badSyncGithubToken = lintWorkflowContent(
+    '.github/workflows/sync-sdk.yml',
+    makeSyncWorkflow('${{ github.token }}'),
+    schemas,
+    { repoPrivate: false },
+  );
+  assert.ok(badSyncGithubToken.some((f) => f.rule === 'public-repo-pr-token'));
+
+  assert.deepEqual(
+    lintWorkflowContent(
+      '.github/workflows/sync-sdk.yml',
+      makeSyncWorkflow('${{ steps.app-token.outputs.token }}'),
+      schemas,
+      { repoPrivate: false },
+    ),
+    [],
+  );
+});
+
+test('lint-release-workflows flags secrets.GH_TOKEN in public repos outside comments', async () => {
+  const schemas = await loadActionSchemas(actionsRoot);
+  const workflow = `
+name: Example
+on:
+  workflow_dispatch:
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      # Migrated away from secrets.GH_TOKEN
+      - run: echo ok
+        env:
+          GH_TOKEN: \${{ secrets.GH_TOKEN }}
+`;
+
+  const publicFindings = lintWorkflowContent('.github/workflows/example.yml', workflow, schemas, {
+    repoPrivate: false,
+  });
+  assert.equal(publicFindings.length, 1);
+  assert.equal(publicFindings[0].rule, 'no-static-gh-token-in-public-repo');
+  assert.match(publicFindings[0].message, /create-github-app-token@v1/u);
+
+  // Private or unspecified repo should not be flagged
+  assert.deepEqual(
+    lintWorkflowContent('.github/workflows/example.yml', workflow, schemas, { repoPrivate: true }),
+    [],
+  );
+  assert.deepEqual(
+    lintWorkflowContent('.github/workflows/example.yml', workflow, schemas),
+    [],
+  );
+});

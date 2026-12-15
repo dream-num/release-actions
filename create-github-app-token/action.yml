@@ -1,0 +1,30 @@
+name: Create GitHub App Token (OIDC)
+description: Exchange a GitHub Actions OIDC JWT for a short-lived, single-repository GitHub App installation token and automatically revoke it post-job.
+inputs:
+  token-endpoint:
+    description: OIDC token exchange endpoint URL (must use https://).
+    required: true
+  audience:
+    description: OIDC JWT audience expected by the token endpoint.
+    required: false
+    default: 'spot-runner-public-token-broker'
+  revoke:
+    description: Automatically revoke the minted installation token in the post-job step.
+    required: false
+    default: 'true'
+  github-api-url:
+    description: GitHub API base URL used for post-job revocation.
+    required: false
+    default: '${{ github.api_url }}'
+outputs:
+  token:
+    description: Short-lived GitHub App installation token (masked automatically).
+  expires-at:
+    description: ISO-8601 expiration timestamp returned by the token endpoint.
+  repository:
+    description: Exact owner/repo scoped to the minted token.
+runs:
+  using: node24
+  main: main.mjs
+  post: post.mjs
+  post-if: always()
