@@ -141,8 +141,33 @@ test('exchangeGithubAppToken rejects redirects and redacts transport errors with
   );
 });
 
-test('exchangeGithubAppToken rejects newline-injected tokens without leaking them', async () => {
-  for (const badToken of ['ghs_abc\n::set-output::evil', 'ghs_abc\revil']) {
+test('exchangeGithubAppToken rejects blank and control-char-injected tokens without leaking them', async () => {
+  await assert.rejects(
+    () =>
+      exchangeGithubAppToken({
+        tokenEndpoint: 'https://broker.example.com/oidc/github-token',
+        env: {
+          ACTIONS_ID_TOKEN_REQUEST_URL: 'https://token.actions.githubusercontent.com/oidc',
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'req-secret',
+        },
+        fetcher: async (url) => {
+          if (url.includes('token.actions.githubusercontent.com')) {
+            return Response.json({ value: 'eyJ.oidc.jwt' });
+          }
+          return Response.json({ token: '   ' });
+        },
+      }),
+    /did not contain a token/u,
+  );
+
+  for (const badToken of [
+    'ghs_abc\n::set-output::evil',
+    'ghs_abc\revil',
+    'ghs_abc\x00evil',
+    'ghs_abc\tevil',
+    'ghs_abc\x1bevil',
+    'ghs_abc\x7fevil',
+  ]) {
     await assert.rejects(
       () =>
         exchangeGithubAppToken({
@@ -159,7 +184,7 @@ test('exchangeGithubAppToken rejects newline-injected tokens without leaking the
           },
         }),
       (err) =>
-        /invalid newline characters/u.test(err.message) &&
+        /invalid control characters/u.test(err.message) &&
         !err.message.includes('ghs_abc') &&
         !err.message.includes('evil'),
     );
@@ -326,7 +351,10 @@ globalThis.fetch = async (url, init) => {
         GITHUB_STATE: state1,
       },
     });
-    assert.ok(run1.stdout.startsWith('::add-mask::ghs_minted_test_token_123\n'));
+    assert.equal(
+      run1.stdout,
+      '::add-mask::eyJ.mock.oidc.jwt\n::add-mask::ghs_minted_test_token_123\n',
+    );
     assert.deepEqual(parseGithubEnvFile(await readFile(out1, 'utf8')), {
       token: 'ghs_minted_test_token_123',
       'expires-at': '2026-12-15T16:00:00Z',
@@ -353,13 +381,78 @@ globalThis.fetch = async (url, init) => {
         GITHUB_STATE: state2,
       },
     });
-    assert.ok(run2.stdout.startsWith('::add-mask::ghs_minted_test_token_123\n'));
+    assert.equal(
+      run2.stdout,
+      '::add-mask::eyJ.mock.oidc.jwt\n::add-mask::ghs_minted_test_token_123\n',
+    );
     assert.deepEqual(parseGithubEnvFile(await readFile(out2, 'utf8')), {
       token: 'ghs_minted_test_token_123',
       'expires-at': '2026-12-15T16:00:00Z',
       repository: 'dream-num/univer',
     });
     assert.equal(await readFile(state2, 'utf8'), '');
+
+    // GITHUB_STATE is written BEFORE GITHUB_OUTPUT so an output write failure cannot orphan a live token
+    const state3 = join(dir, 'state3');
+    await writeFile(state3, '', 'utf8');
+    await assert.rejects(
+      () =>
+        execFileAsync(process.execPath, ['--import', mockUrl, join(actionDir, 'main.mjs')], {
+          env: {
+            ...process.env,
+            'INPUT_TOKEN-ENDPOINT': 'https://broker.example.com/oidc/github-token',
+            INPUT_REVOKE: 'true',
+            'INPUT_GITHUB-API-URL': 'https://api.github.com',
+            ACTIONS_ID_TOKEN_REQUEST_URL: 'https://token.actions.githubusercontent.com/oidc',
+            ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'req-tok',
+            GITHUB_OUTPUT: dir, // directory -> EISDIR on appendFile
+            GITHUB_STATE: state3,
+          },
+        }),
+    );
+    assert.deepEqual(parseGithubEnvFile(await readFile(state3, 'utf8')), {
+      token: 'ghs_minted_test_token_123',
+      'github-api-url': 'https://api.github.com',
+    });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('main.mjs fails closed on invalid github-api-url BEFORE calling OIDC or token endpoint when revoke=true', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'app-token-preflight-'));
+  try {
+    const logFile = join(dir, 'fetch-calls.txt');
+    const mockFetchPath = join(dir, 'mock-fetch.mjs');
+    await writeFile(
+      mockFetchPath,
+      `
+import { appendFileSync } from 'node:fs';
+globalThis.fetch = async (url) => {
+  appendFileSync(process.env.MOCK_LOG, String(url) + '\\n');
+  throw new Error('fetch should not have been called');
+};
+`,
+      'utf8',
+    );
+    const mockUrl = pathToFileURL(mockFetchPath).href;
+
+    await assert.rejects(
+      () =>
+        execFileAsync(process.execPath, ['--import', mockUrl, join(actionDir, 'main.mjs')], {
+          env: {
+            ...process.env,
+            MOCK_LOG: logFile,
+            'INPUT_TOKEN-ENDPOINT': 'https://broker.example.com/oidc/github-token',
+            INPUT_REVOKE: 'true',
+            'INPUT_GITHUB-API-URL': 'http://api.github.com',
+            ACTIONS_ID_TOKEN_REQUEST_URL: 'https://token.actions.githubusercontent.com/oidc',
+            ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'req-tok',
+          },
+        }),
+      (err) => /github-api-url must use https:\/\//u.test(err.stderr),
+    );
+    await assert.rejects(() => readFile(logFile, 'utf8'), { code: 'ENOENT' });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

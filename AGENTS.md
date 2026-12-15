@@ -110,10 +110,9 @@
   `create-github-app-token`, no static tokens or webhook keys, valid action
   inputs, no removed actions such as `resolve-npm-source-run` or
   `check-npm-public`, no `actions/upload-artifact@v4`, no private actions in
-  public repositories, `public-repo-pr-token` requiring a minted App token for
-  `bump-npm-versions` / `sync-public-sdk` in public repos, and
-  `no-static-gh-token-in-public-repo` forbidding `secrets.GH_TOKEN` in public
-  repos).
+  public repositories, and `public-repo-pr-token` — currently staged as `warn`
+  for `@v1` rollout safety — advising a minted App token for `bump-npm-versions`
+  and `sync-public-sdk` in public repos).
 
 ## Test and review
 Run all unit tests locally with:

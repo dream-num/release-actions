@@ -64,6 +64,7 @@ export async function exchangeGithubAppToken({
   env = process.env,
   fetcher = fetch,
   timeoutMs = 30_000,
+  onOidcToken,
 } = {}) {
   const endpointUrl = validateHttpsUrl(tokenEndpoint, 'token-endpoint');
   const resolvedAudience =
@@ -76,6 +77,7 @@ export async function exchangeGithubAppToken({
     timeoutMs,
     stage: 'GitHub Actions OIDC token',
   });
+  onOidcToken?.(oidcToken);
 
   let res;
   try {
@@ -116,11 +118,11 @@ export async function exchangeGithubAppToken({
     throw new Error('GitHub App token exchange: invalid JSON response');
   }
 
-  if (typeof body?.token !== 'string' || body.token.length === 0) {
+  if (typeof body?.token !== 'string' || body.token.trim().length === 0) {
     throw new Error('GitHub App token exchange: response did not contain a token');
   }
-  if (/[\r\n]/u.test(body.token)) {
-    throw new Error('GitHub App token exchange: response token contains invalid newline characters');
+  if (/[\x00-\x1f\x7f]/u.test(body.token)) {
+    throw new Error('GitHub App token exchange: response token contains invalid control characters');
   }
 
   return {

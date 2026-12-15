@@ -26,6 +26,9 @@ const REMOVED_ACTIONS = new Map([
 ]);
 const RELEASE_ACTIONS_USES_RE =
   /^\s*(?:-\s*)?uses\s*:\s*['"]?dream-num\/release-actions\/([A-Za-z0-9_.-]+)@([^\s'"]+)['"]?/u;
+const FORBIDDEN_PUBLIC_PR_TOKEN_RE =
+  /\b(?:github(?:\.token|\[\s*['"]token['"]\s*\])|secrets(?:\.[A-Za-z0-9_]+|\[\s*['"][A-Za-z0-9_]+['"]\s*\]))/iu;
+const YAML_BLOCK_SCALAR_RE = /^[|>](?:[+-]?\d*|\d*[+-]?)$/u;
 
 function stripTrailingComment(line) {
   let inSingle = false;
@@ -164,16 +167,6 @@ export function lintWorkflowContent(relPath, content, schemas, { repoPrivate } =
       });
     }
 
-    if (repoPrivate === false && /\bsecrets\.GH_TOKEN\b/u.test(code)) {
-      findings.push({
-        file: relPath,
-        line: i + 1,
-        rule: 'no-static-gh-token-in-public-repo',
-        severity: 'error',
-        message: `Public repository workflow "${relPath}" must not reference static secret "secrets.GH_TOKEN"; migrate to dream-num/release-actions/create-github-app-token@v1`,
-      });
-    }
-
     if (/\bwecom(?:-(?:public|insider))?-webhook-key\s*:/u.test(trimmed)) {
       findings.push({
         file: relPath,
@@ -236,6 +229,7 @@ export function lintWorkflowContent(relPath, content, schemas, { repoPrivate } =
     let inWith = false;
     let withIndent = -1;
     let withKeyIndent = -1;
+    let activeMultilineKey = null;
 
     // Look forward until the next step (`- `) at <= stepBaseIndent or lower indent.
     for (let j = i + 1; j < lines.length; j += 1) {
@@ -264,9 +258,21 @@ export function lintWorkflowContent(relPath, content, schemas, { repoPrivate } =
         withKeyIndent = nextIndent;
       }
       if (nextIndent === withKeyIndent) {
+        activeMultilineKey = null;
         const kv = /^([A-Za-z0-9_.-]+)\s*:\s*(.*)$/u.exec(nextTrimmed);
         if (kv) {
-          providedInputs.set(kv[1], { line: j + 1, value: kv[2].trim() });
+          const val = kv[2].trim();
+          if (val === '' || YAML_BLOCK_SCALAR_RE.test(val)) {
+            providedInputs.set(kv[1], { line: j + 1, value: '' });
+            activeMultilineKey = kv[1];
+          } else {
+            providedInputs.set(kv[1], { line: j + 1, value: val });
+          }
+        }
+      } else if (nextIndent > withKeyIndent && activeMultilineKey) {
+        const entry = providedInputs.get(activeMultilineKey);
+        if (entry) {
+          entry.value = entry.value ? `${entry.value} ${nextTrimmed}` : nextTrimmed;
         }
       }
     }
@@ -313,7 +319,9 @@ export function lintWorkflowContent(relPath, content, schemas, { repoPrivate } =
       }
     }
 
-    // Validate public-repo PR actions use a short-lived App token rather than github.token or static secrets
+    // Validate public-repo PR actions use a short-lived App token rather than github.token or static secrets.
+    // Staged as 'warn' for @v1 rollout safety; promote to 'error' once univerkit,
+    // univer-collaboration-examples, and univer-cli-examples finish migrating on @v1.
     if (
       repoPrivate === false &&
       (actionName === 'bump-npm-versions' || actionName === 'sync-public-sdk')
@@ -327,13 +335,13 @@ export function lintWorkflowContent(relPath, content, schemas, { repoPrivate } =
         const usesForbiddenToken =
           !tokenInput ||
           !normalizedToken ||
-          /\b(?:github\.token|secrets\.[A-Za-z0-9_]+)\b/u.test(tokenInput.value);
+          FORBIDDEN_PUBLIC_PR_TOKEN_RE.test(tokenInput.value);
         if (usesForbiddenToken) {
           findings.push({
             file: relPath,
             line: tokenInput?.line ?? usesLine,
             rule: 'public-repo-pr-token',
-            severity: 'error',
+            severity: 'warn',
             message: `Public repository workflow "${relPath}" calls dream-num/release-actions/${actionName} without a short-lived App token; mint one via dream-num/release-actions/create-github-app-token@v1 and pass "\${{ steps.<id>.outputs.token }}" to "token"`,
           });
         }
