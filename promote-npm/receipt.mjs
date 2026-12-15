@@ -556,16 +556,29 @@ export async function resolveTrustedReceipt(
   }
 
   // Anti-regression for same commit + Anti-TOCTOU re-verification
+  // Only treat a newer run on the same commit as a conflict if it actually produced
+  // the same receipt artifactName (same version + unit). This allows same-commit
+  // batched publishing of different units (e.g. univerkit / univer-rs) and dry_run
+  // runs that emit no receipt.
+  async function runProducedReceiptArtifact(targetRunId) {
+    const result = await json(
+      `${root}/actions/runs/${targetRunId}/artifacts?` +
+        new URLSearchParams({ per_page: String(PAGE_SIZE), name: artifactName }),
+    );
+    require(Array.isArray(result?.artifacts), 'Run artifact list is invalid');
+    return result.artifacts.some((a) => a?.name === artifactName);
+  }
+
   const commitRuns = await listWorkflowRunsForCommit(exact.head_sha, exact.head_branch);
   const runIdx = commitRuns.findIndex((r) => r.id === runId);
   require(runIdx !== -1, 'Selected branch run disappeared during verification');
-  const newerCommitConflict = commitRuns
-    .slice(0, runIdx)
-    .find((r) => !(r.status === 'completed' && r.conclusion === 'cancelled'));
-  if (newerCommitConflict) {
-    throw Error(
-      `Newer release run #${newerCommitConflict.id} for commit ${exact.head_sha} exists (status=${newerCommitConflict.status}, conclusion=${newerCommitConflict.conclusion}); no older release selected`,
-    );
+  for (const newerRun of commitRuns.slice(0, runIdx)) {
+    if (newerRun.status === 'completed' && newerRun.conclusion === 'cancelled') continue;
+    if (await runProducedReceiptArtifact(newerRun.id)) {
+      throw Error(
+        `Newer release run #${newerRun.id} for commit ${exact.head_sha} produced ${artifactName} (status=${newerRun.status}, conclusion=${newerRun.conclusion}); no older release selected`,
+      );
+    }
   }
 
   const current = verifyRunRecord(await json(base));

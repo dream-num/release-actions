@@ -1,4 +1,6 @@
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hasGithubOidcEnv, mintGithubOidcToken } from '../_shared/oidc.mjs';
 
@@ -27,6 +29,37 @@ export function validateEvent(raw) {
 export function validateStatus(raw) {
   if (ALLOWED_STATUSES.includes(raw)) return raw;
   throw new Error(`Invalid notify-release status "${raw}". Expected one of: ${ALLOWED_STATUSES.join(', ')}`);
+}
+
+const LEGACY_BATCH_RESULT_PATH = '.promotion/batch/batch-result.json';
+
+async function resolveFallbackBatchResultPath(env = process.env) {
+  const tempRoot = (env.RUNNER_TEMP ?? '').trim() || tmpdir();
+  const dir = join(tempRoot, 'promotion-batch');
+  const defaultFile = join(dir, 'batch-result.json');
+  try {
+    await stat(defaultFile);
+    return defaultFile;
+  } catch {
+    // Fall through to newest batch-result*.json in $RUNNER_TEMP/promotion-batch/
+  }
+  try {
+    const entries = (await readdir(dir)).filter(
+      (name) => name.startsWith('batch-result') && name.endsWith('.json'),
+    );
+    if (entries.length === 0) return '';
+    const withMtime = await Promise.all(
+      entries.map(async (name) => {
+        const full = join(dir, name);
+        const info = await stat(full);
+        return { full, mtimeMs: info.mtimeMs };
+      }),
+    );
+    withMtime.sort((a, b) => b.mtimeMs - a.mtimeMs || b.full.localeCompare(a.full));
+    return withMtime[0].full;
+  } catch {
+    return '';
+  }
 }
 
 export async function readBatchStats(path) {
@@ -179,10 +212,18 @@ export async function dispatchNotification(env = process.env, fetcher = fetch) {
   const product = (env.NOTIFY_PRODUCT ?? '').trim();
   if (!product) throw new Error('notify-release product is required');
 
-  const batchResultPath =
-    (env.NOTIFY_BATCH_RESULT_PATH ?? '').trim() ||
-    (event === 'public-promote' ? '.promotion/batch/batch-result.json' : '');
-  const batchStats = batchResultPath ? await readBatchStats(batchResultPath) : undefined;
+  const rawBatchResultPath = (env.NOTIFY_BATCH_RESULT_PATH ?? '').trim();
+  const isLegacyDefault =
+    rawBatchResultPath === LEGACY_BATCH_RESULT_PATH ||
+    rawBatchResultPath === `./${LEGACY_BATCH_RESULT_PATH}`;
+  let batchStats = rawBatchResultPath ? await readBatchStats(rawBatchResultPath) : undefined;
+  if (!batchStats && (isLegacyDefault || (!rawBatchResultPath && event === 'public-promote'))) {
+    const fallbackPath = await resolveFallbackBatchResultPath(env);
+    batchStats = fallbackPath ? await readBatchStats(fallbackPath) : undefined;
+    if (!batchStats && !rawBatchResultPath) {
+      batchStats = await readBatchStats(LEGACY_BATCH_RESULT_PATH);
+    }
+  }
 
   const receiptPath =
     (env.NOTIFY_RECEIPT_PATH ?? '').trim() ||

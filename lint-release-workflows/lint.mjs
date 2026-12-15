@@ -1,6 +1,7 @@
 import { readdir, readFile } from 'node:fs/promises';
-import { dirname, join, relative, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { PROMOTE_WORKFLOW_FILENAME_RE } from '../promote-npm/engine.mjs';
 
 const OIDC_ACTIONS = new Set(['publish-npm-insider', 'promote-npm', 'notify-release', 'sync-insiders-sdk']);
 const REMOVED_ACTIONS = new Map([
@@ -273,6 +274,21 @@ export function lintWorkflowContent(relPath, content, schemas, { repoPrivate } =
           rule: 'promote-npm-no-static-token',
           severity: 'error',
           message: `Workflow "${relPath}" passes a static secret to promote-npm "token"; omit "token" for same-repo promotion or use a short-lived OIDC token for the temporary npm/cli#9969 bridge`,
+        });
+      }
+    }
+
+    // Validate promote-npm submit workflow filename matches assertPublishContext (promote-*.yml)
+    if (actionName === 'promote-npm') {
+      const rawMode = providedInputs.get('mode')?.value ?? '';
+      const normalizedMode = rawMode.replace(/^['"]|['"]$/gu, '').trim();
+      if (normalizedMode !== 'validate' && !PROMOTE_WORKFLOW_FILENAME_RE.test(basename(relPath))) {
+        findings.push({
+          file: relPath,
+          line: usesLine,
+          rule: 'promote-npm-workflow-filename',
+          severity: 'error',
+          message: `Workflow "${relPath}" calls dream-num/release-actions/promote-npm without explicit "mode: validate"; filename must match "promote-*.yml" to satisfy assertPublishContext`,
         });
       }
     }

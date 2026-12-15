@@ -33,7 +33,7 @@ inputs:
     required: false
     default: ''
   upload-evidence:
-    description: Automatically upload .promotion/batch/batch-result.json as a GitHub Actions artifact
+    description: Automatically upload the promotion batch result JSON as a GitHub Actions artifact
     required: false
     default: 'true'
   source-repo:
@@ -66,6 +66,9 @@ outputs:
   evidence-artifact-name:
     description: Unique GitHub Actions artifact name used for the uploaded promotion evidence
     value: ${{ steps.promote.outputs.evidence_artifact_name }}
+  batch-result-path:
+    description: Path to the promotion batch result JSON under $RUNNER_TEMP/promotion-batch/
+    value: ${{ steps.promote.outputs.batch_result_path }}
 runs:
   using: composite
   steps:
@@ -103,11 +106,11 @@ runs:
       run: node "$GITHUB_ACTION_PATH/batch.mjs"
 
     - name: Upload promotion evidence (no tarballs)
-      if: always() && inputs.upload-evidence == 'true'
+      if: always() && inputs.upload-evidence == 'true' && steps.promote.outputs.batch_result_path != ''
       uses: actions/upload-artifact@v7
       with:
         name: ${{ steps.promote.outputs.evidence_artifact_name || format('public-promotion-{0}-{1}', github.run_id, github.run_attempt) }}
-        path: .promotion/batch/batch-result.json
+        path: ${{ steps.promote.outputs.batch_result_path }}
         include-hidden-files: true
         if-no-files-found: warn
         retention-days: 30

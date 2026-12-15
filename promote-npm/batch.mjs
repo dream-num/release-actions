@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
-import { appendFile, mkdir, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { appendFile, mkdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   assertPublishContext,
@@ -25,6 +26,23 @@ function sanitizeArtifactSegment(raw) {
     .replace(/[^A-Za-z0-9._-]+/gu, '-')
     .replace(/-+/gu, '-')
     .replace(/^[-.]+|[-.]+$/gu, '');
+}
+
+export function resolveDefaultBatchDirectory(env = process.env) {
+  const tempRoot = (env.RUNNER_TEMP ?? '').trim() || tmpdir();
+  return join(tempRoot, 'promotion-batch');
+}
+
+export function formatBatchResultFilename({ unit = '', anchorPackage = '' } = {}) {
+  const segments = [
+    sanitizeArtifactSegment(unit),
+    sanitizeArtifactSegment(anchorPackage),
+  ].filter(Boolean);
+  if (segments.length === 0) return 'batch-result.json';
+  const base = `batch-result-${segments.join('-')}`;
+  if (base.length <= 120) return `${base}.json`;
+  const hash = createHash('sha256').update(base).digest('hex').slice(0, 8);
+  return `${base.slice(0, 111).replace(/[-.]+$/gu, '')}-${hash}.json`;
 }
 
 export function formatPromotionEvidenceArtifactName({
@@ -101,19 +119,29 @@ export function parseBatch(raw) {
   return m;
 }
 
-export async function runBatch({ raw, mode = 'validate', directory, env = process.env, deps = {}, insiderTag, metadata = {} }) {
+export async function runBatch({
+  raw,
+  mode = 'validate',
+  directory,
+  resultFilename = 'batch-result.json',
+  env = process.env,
+  deps = {},
+  insiderTag,
+  metadata = {},
+}) {
   const m = parseBatch(raw);
   if (!['validate', 'submit'].includes(mode)) throw Error('Invalid batch mode');
   if (mode === 'submit') assertPublishContext(env);
+  const resolvedDirectory = directory || resolveDefaultBatchDirectory(env);
   const {
     plan = planPromotion,
     prepare = preparePromotion,
     publish = publishPromotion,
     retire = retirePromoted,
     save = async (report) =>
-      writeFile(join(directory, 'batch-result.json'), JSON.stringify(report, null, 2) + '\n'),
+      writeFile(join(resolvedDirectory, resultFilename), JSON.stringify(report, null, 2) + '\n'),
   } = deps;
-  await mkdir(directory, { recursive: true });
+  await mkdir(resolvedDirectory, { recursive: true });
   const report = {
     batchId: m.batchId,
     mode,
@@ -158,7 +186,7 @@ export async function runBatch({ raw, mode = 'validate', directory, env = proces
           latest: target.x.tag === 'latest',
           targetTag: target.x.tag,
           ...(insiderTag ? { insiderTag } : {}),
-          directory: join(directory, 'package-' + position),
+          directory: join(resolvedDirectory, 'package-' + position),
           env,
           batchPlan: { ...p, packageCount: 1, packages: [entry] },
         },
@@ -297,10 +325,14 @@ export async function runPromotion({
     distTag,
   };
 
+  const resolvedDirectory = directory || resolveDefaultBatchDirectory(env);
+  const resultFilename = formatBatchResultFilename({ unit, anchorPackage });
+
   return runBatch({
     raw: JSON.stringify(manifest),
     mode,
-    directory,
+    directory: resolvedDirectory,
+    resultFilename,
     env,
     deps: batchDeps,
     insiderTag,
@@ -390,9 +422,16 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     anchorPackage,
     version,
   });
+  const directory = resolveDefaultBatchDirectory(process.env);
+  const resultFilename = formatBatchResultFilename({ unit, anchorPackage });
+  const batchResultPath = join(directory, resultFilename);
   if (process.env.GITHUB_OUTPUT) {
-    await appendFile(process.env.GITHUB_OUTPUT, `evidence_artifact_name=${evidenceArtifactName}\n`);
+    await appendFile(
+      process.env.GITHUB_OUTPUT,
+      `evidence_artifact_name=${evidenceArtifactName}\nbatch_result_path=${batchResultPath}\n`,
+    );
   }
+  await rm(batchResultPath, { force: true });
   try {
     const result = await runPromotion({
       sourceRepo,
@@ -404,7 +443,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       anchorPackage,
       token: process.env.ACTION_TOKEN,
       mode: process.env.ACTION_MODE || 'validate',
-      directory: resolve('.promotion', 'batch'),
+      directory,
     });
     if (process.env.GITHUB_OUTPUT) {
       await appendFile(

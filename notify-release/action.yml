@@ -24,7 +24,7 @@ inputs:
     required: false
     default: ""
   batch-result-path:
-    description: "Optional path to promote-npm batch-result.json to automatically summarize package counts (defaults to .promotion/batch/batch-result.json when present)"
+    description: "Optional path to promote-npm batch-result.json to automatically summarize package counts (falls back to $RUNNER_TEMP/promotion-batch/batch-result*.json when omitted or legacy path is missing)"
     required: false
     default: ""
   receipt-path:

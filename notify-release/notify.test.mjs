@@ -207,3 +207,60 @@ test('dispatchNotification auto-populates bounded failure step summary when NOTI
   );
   assert.ok(res.markdown.includes('Failed step: publish_after_auto_merge / publish → Build and gate exact package tarballs'));
 });
+
+test('dispatchNotification falls back to $RUNNER_TEMP/promotion-batch/ when batch-result-path is empty or missing legacy path', async () => {
+  const { mkdir, mkdtemp, rm, utimes, writeFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const runnerTemp = await mkdtemp(join(tmpdir(), 'notify-runner-temp-'));
+  try {
+    const batchDir = join(runnerTemp, 'promotion-batch');
+    await mkdir(batchDir, { recursive: true });
+
+    // Case 1: scoped unit files only -> picks newest batch-result*.json
+    const olderPath = join(batchDir, 'batch-result-formula-wrapper.json');
+    const newerPath = join(batchDir, 'batch-result-exchange-wrapper.json');
+    await writeFile(olderPath, JSON.stringify({ packages: [{ name: '@a/old', status: 'submitted' }] }));
+    await writeFile(
+      newerPath,
+      JSON.stringify({
+        packages: [
+          { name: '@a/new-1', status: 'submitted' },
+          { name: '@a/new-2', status: 'reused' },
+        ],
+      }),
+    );
+    await utimes(olderPath, new Date('2026-12-15T00:00:00Z'), new Date('2026-12-15T00:00:00Z'));
+    await utimes(newerPath, new Date('2026-12-15T00:01:00Z'), new Date('2026-12-15T00:01:00Z'));
+
+    const resScoped = await dispatchNotification({
+      NOTIFY_EVENT: 'public-promote',
+      NOTIFY_STATUS: 'success',
+      NOTIFY_PRODUCT: 'univer-rs',
+      NOTIFY_BATCH_RESULT_PATH: '.promotion/batch/batch-result.json',
+      RUNNER_TEMP: runnerTemp,
+    });
+    assert.match(resScoped.markdown, /total 2, published 1, skipped 1/);
+
+    // Case 2: default batch-result.json exists -> prefers batch-result.json when NOTIFY_BATCH_RESULT_PATH is omitted
+    await writeFile(
+      join(batchDir, 'batch-result.json'),
+      JSON.stringify({
+        packages: [
+          { name: '@a/default-1', status: 'submitted' },
+          { name: '@a/default-2', status: 'submitted' },
+          { name: '@a/default-3', status: 'submitted' },
+        ],
+      }),
+    );
+    const resDefault = await dispatchNotification({
+      NOTIFY_EVENT: 'public-promote',
+      NOTIFY_STATUS: 'success',
+      NOTIFY_PRODUCT: 'univer-cli-sdk',
+      RUNNER_TEMP: runnerTemp,
+    });
+    assert.match(resDefault.markdown, /total 3, published 3/);
+  } finally {
+    await rm(runnerTemp, { recursive: true, force: true });
+  }
+});

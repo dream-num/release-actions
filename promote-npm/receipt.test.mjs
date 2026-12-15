@@ -445,13 +445,27 @@ test('B2: resolveTrustedReceipt fails closed when newest run for version failed 
     /did not succeed/,
   );
 
-  // Case 2: Same commit has a newer failed run #102 (no artifact uploaded) -> must block
+  // Case 2: Same commit has a newer failed run #102 that produced the same receipt artifact -> must block
   const mock2 = makeMockGitHub({
     runs: [
       makeRun({ id: 102, attempt: 1, headSha: sha, conclusion: 'failure', createdAt: '2026-12-14T11:00:00Z' }),
       makeRun({ id: 100, attempt: 1, headSha: sha, conclusion: 'success', createdAt: '2026-12-14T10:00:00Z' }),
     ],
+    artifacts: [
+      makeArtifact({ id: 300, runId: 100, version: '1.7.0', headSha: sha, createdAt: '2026-12-14T10:02:00Z', zip: zipOld }),
+    ],
     artifactsByRun: {
+      102: [
+        makeArtifact({
+          id: 302,
+          runId: 102,
+          version: '1.7.0',
+          headSha: sha,
+          expired: true,
+          createdAt: '2026-12-14T11:02:00Z',
+          zip: zipOld,
+        }),
+      ],
       100: [makeArtifact({ id: 300, runId: 100, version: '1.7.0', headSha: sha, createdAt: '2026-12-14T10:02:00Z', zip: zipOld })],
     },
     zipsByArtifact: { 300: zipOld },
@@ -464,6 +478,59 @@ test('B2: resolveTrustedReceipt fails closed when newest run for version failed 
     ),
     /Newer release run #102 for commit/,
   );
+});
+
+test('resolveTrustedReceipt allows same-commit newer runs for different units or dry_run without receipt', async () => {
+  const pkgNode = { name: '@univerjs-pro/exchange-node', version: '1.7.0', integrity: hash512('node') };
+  const pkgWasm = { name: '@univerjs-pro/exchange-wasm', version: '1.7.0', integrity: hash512('wasm') };
+  const zipNode = makeReceiptZip({
+    'insider-receipt.json': JSON.stringify({
+      schema: 1,
+      repo: 'dream-num/univer-rs',
+      runId: 100,
+      attempt: 1,
+      ref: 'refs/heads/main',
+      commit: sha,
+      packages: [pkgNode],
+    }),
+  });
+  const zipWasm = makeReceiptZip({
+    'insider-receipt.json': JSON.stringify({
+      schema: 1,
+      repo: 'dream-num/univer-rs',
+      runId: 102,
+      attempt: 1,
+      ref: 'refs/heads/main',
+      commit: sha,
+      packages: [pkgWasm],
+    }),
+  });
+
+  const mock = makeMockGitHub({
+    repo: 'dream-num/univer-rs',
+    runs: [
+      // Newer dry_run: true run on the same commit (no receipt artifact)
+      makeRun({ id: 103, repo: 'dream-num/univer-rs', headSha: sha, conclusion: 'success', createdAt: '2026-12-14T11:30:00Z' }),
+      // Newer release run on the same commit for a DIFFERENT unit (wasm)
+      makeRun({ id: 102, repo: 'dream-num/univer-rs', headSha: sha, conclusion: 'success', createdAt: '2026-12-14T11:00:00Z' }),
+      // Target release run for exchange-node
+      makeRun({ id: 100, repo: 'dream-num/univer-rs', headSha: sha, conclusion: 'success', createdAt: '2026-12-14T10:00:00Z' }),
+    ],
+    artifactsByRun: {
+      103: [],
+      102: [makeArtifact({ id: 302, runId: 102, version: '1.7.0', unit: 'wasm', headSha: sha, createdAt: '2026-12-14T11:02:00Z', zip: zipWasm })],
+      100: [makeArtifact({ id: 300, runId: 100, version: '1.7.0', unit: 'exchange-node', headSha: sha, createdAt: '2026-12-14T10:02:00Z', zip: zipNode })],
+    },
+    zipsByArtifact: { 300: zipNode, 302: zipWasm },
+  });
+
+  const resolved = await resolveTrustedReceipt(
+    { sourceRepo: 'dream-num/univer-rs', version: '1.7.0', unit: 'exchange-node' },
+    { fetcher: mock.fetcher, now: Date.parse('2026-12-14T12:00:00Z') },
+  );
+
+  assert.equal(resolved.runId, 100);
+  assert.deepEqual(resolved.packages, [pkgNode]);
 });
 
 test('B1: resolveTrustedReceipt uses per_page=30, deduplicates paged runs/artifacts, and skips historically renamed workflow paths', async () => {

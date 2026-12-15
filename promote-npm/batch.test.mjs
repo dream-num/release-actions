@@ -7,8 +7,10 @@ import {join} from 'node:path';
 import {INSIDER} from './engine.mjs';
 import {
   formatBatchPromotionSummary,
+  formatBatchResultFilename,
   formatPromotionEvidenceArtifactName,
   parseBatch,
+  resolveDefaultBatchDirectory,
   runBatch,
   runPromotion,
 } from './batch.mjs';
@@ -296,4 +298,58 @@ test('formatPromotionEvidenceArtifactName produces collision-free, valid artifac
   });
   assert.ok(veryLong.length<=128,`expected <=128 chars, got ${veryLong.length}`);
   assert.match(veryLong,/^[A-Za-z0-9._-]+-[a-f0-9]{8}$/u);
+});
+
+test('resolveDefaultBatchDirectory uses RUNNER_TEMP with os.tmpdir fallback and scopes filenames by unit/anchorPackage',async t=>{
+  const fakeRunnerTemp=await mkdtemp(join(tmpdir(),'runner-temp-'));
+  t.after(()=>rm(fakeRunnerTemp,{recursive:true,force:true}));
+
+  assert.equal(resolveDefaultBatchDirectory({RUNNER_TEMP:fakeRunnerTemp}),join(fakeRunnerTemp,'promotion-batch'));
+  assert.equal(resolveDefaultBatchDirectory({}),join(tmpdir(),'promotion-batch'));
+  assert.equal(formatBatchResultFilename({}),'batch-result.json');
+  assert.equal(formatBatchResultFilename({unit:'formula-wrapper'}),'batch-result-formula-wrapper.json');
+  assert.equal(
+    formatBatchResultFilename({anchorPackage:'@univerjs-pro/exchange-node'}),
+    'batch-result-univerjs-pro-exchange-node.json',
+  );
+  const longFilename=formatBatchResultFilename({
+    unit:'unit-'+'segment-'.repeat(15),
+    anchorPackage:'@univerjs-pro/'+'pkg-'.repeat(15),
+  });
+  assert.ok(longFilename.endsWith('.json')&&longFilename.length<=125);
+
+  const pkgA={name:'@synthetic/formula',version:'1.0.0',integrity:h('formula')};
+  const pkgB={name:'@synthetic/exchange',version:'1.0.0',integrity:h('exchange')};
+  const runUnit=(unit,pkg)=>runPromotion({
+    sourceRepo:'dream-num/univer-rs',
+    version:'1.0.0',
+    unit,
+    mode:'validate',
+    env:{...env,RUNNER_TEMP:fakeRunnerTemp},
+    deps:{
+      plan:async ()=>({status:'completed',dryRun:true,publicRegistryWriteVerified:false,packageCount:1,
+        packages:[{name:pkg.name,version:pkg.version,publicVersion:'publish'}]}),
+      prepare:async ()=>({integrity:pkg.integrity}),
+      resolveReceipt:async ()=>({
+        sourceRepo:'dream-num/univer-rs',
+        sourcePrivate:false,
+        repositoryId:1001,
+        version:'1.0.0',
+        commit:'e'.repeat(40),
+        runId:555,
+        attempt:1,
+        ref:'refs/heads/main',
+        packages:[pkg],
+      }),
+      readPublicLatest:async ()=>'0.9.0',
+    },
+  });
+
+  await runUnit('formula-wrapper',pkgA);
+  await runUnit('exchange-wrapper',pkgB);
+
+  const formulaOnDisk=JSON.parse(await readFile(join(fakeRunnerTemp,'promotion-batch','batch-result-formula-wrapper.json'),'utf8'));
+  const exchangeOnDisk=JSON.parse(await readFile(join(fakeRunnerTemp,'promotion-batch','batch-result-exchange-wrapper.json'),'utf8'));
+  assert.equal(formulaOnDisk.packages[0].name,'@synthetic/formula');
+  assert.equal(exchangeOnDisk.packages[0].name,'@synthetic/exchange');
 });
