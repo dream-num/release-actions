@@ -91,7 +91,7 @@
      attempted. Never assume npm batch atomicity or blindly retry.
 
 ## Other Actions & Shared Internals
-- `_shared/`: internal pure-logic modules (`oidc.mjs`, `semver.mjs`, `git-pr.mjs`) shared by Actions to avoid duplicating GitHub OIDC token exchange, SemVer/dist-tag rules, and bot PR management.
+- `_shared/`: internal pure-logic modules (`oidc.mjs`, `semver.mjs`, `git-pr.mjs`, `promote-context.mjs`) shared by Actions to avoid duplicating GitHub OIDC token exchange, SemVer/dist-tag rules, bot PR management, and promote workflow naming contracts.
 - `tag-release`: creates and pushes an immutable annotated Git tag at a
   verified 40-hex commit SHA.
 - `bump-npm-versions`: bumps `package.json` versions either by selected units in
@@ -109,7 +109,7 @@
 ## Test and review
 Run all unit tests locally with:
 ```bash
-node --test _shared/*.test.mjs assemble-npm-batch/*.test.mjs promote-npm/*.test.mjs publish-npm-insider/*.test.mjs bump-npm-versions/*.test.mjs tag-release/*.test.mjs sync-public-sdk/*.test.mjs sync-insiders-sdk/*.test.mjs notify-release/*.test.mjs detect-changed-targets/*.test.mjs lint-release-workflows/*.test.mjs
+node --test _shared/*.test.mjs promote-npm/*.test.mjs publish-npm-insider/*.test.mjs bump-npm-versions/*.test.mjs tag-release/*.test.mjs sync-public-sdk/*.test.mjs sync-insiders-sdk/*.test.mjs notify-release/*.test.mjs detect-changed-targets/*.test.mjs lint-release-workflows/*.test.mjs
 ```
 Do not call a live registry to validate npm behavior. Never move released tags
 without an explicit request.

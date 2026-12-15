@@ -5,10 +5,11 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { INSIDER_REGISTRY as INSIDER, mintGithubOidcToken } from "../_shared/oidc.mjs";
+import { PROMOTE_WORKFLOW_FILENAME_RE } from "../_shared/promote-context.mjs";
 import { compareSemVer, validateVersion } from "../_shared/semver.mjs";
 
 const execute = promisify(execFile);
-export { INSIDER, validateVersion };
+export { INSIDER, PROMOTE_WORKFLOW_FILENAME_RE, validateVersion };
 export const PUBLIC = "https://registry.npmjs.org/";
 const TARBALL = "original.tgz";
 const RECORD = "promotion.json";
@@ -46,8 +47,6 @@ export function isValidPromotionTag(tag) {
 export function isMaintenanceDistTag(tag) {
   return typeof tag === "string" && MAINTENANCE_TAG_RE.test(tag);
 }
-
-export const PROMOTE_WORKFLOW_FILENAME_RE = /^promote-[A-Za-z0-9._-]+\.yml$/u;
 
 function isAllowedPromoteWorkflowRef(workflowRef, repository, baseBranch) {
   if (typeof workflowRef !== "string") return false;

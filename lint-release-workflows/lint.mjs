@@ -1,7 +1,7 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { PROMOTE_WORKFLOW_FILENAME_RE } from '../promote-npm/engine.mjs';
+import { PROMOTE_WORKFLOW_FILENAME_RE } from '../_shared/promote-context.mjs';
 
 const OIDC_ACTIONS = new Set(['publish-npm-insider', 'promote-npm', 'notify-release', 'sync-insiders-sdk']);
 const REMOVED_ACTIONS = new Map([
@@ -12,6 +12,10 @@ const REMOVED_ACTIONS = new Map([
   [
     'check-npm-public',
     'Action "dream-num/release-actions/check-npm-public" has been removed; promote-npm already verifies public registry readback and exact SHA-512 integrity',
+  ],
+  [
+    'assemble-npm-batch',
+    'Action "dream-num/release-actions/assemble-npm-batch" has been removed; call dream-num/release-actions/promote-npm@v1 directly with version',
   ],
 ]);
 const RELEASE_ACTIONS_USES_RE =
