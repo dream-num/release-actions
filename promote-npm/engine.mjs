@@ -47,25 +47,30 @@ export function isMaintenanceDistTag(tag) {
   return typeof tag === "string" && MAINTENANCE_TAG_RE.test(tag);
 }
 
+export const PROMOTE_WORKFLOW_FILENAME_RE = /^promote-[A-Za-z0-9._-]+\.yml$/u;
+
+function isAllowedPromoteWorkflowRef(workflowRef, repository, baseBranch) {
+  if (typeof workflowRef !== "string") return false;
+  const prefix = `${repository}/.github/workflows/`;
+  const suffix = `@refs/heads/${baseBranch}`;
+  if (!workflowRef.startsWith(prefix) || !workflowRef.endsWith(suffix)) return false;
+  const filename = workflowRef.slice(prefix.length, workflowRef.length - suffix.length);
+  return PROMOTE_WORKFLOW_FILENAME_RE.test(filename);
+}
+
 export function assertPublishContext(env) {
-  // Canonical entry is promote-public.yml.
-  // promote-office-sdk-public.yml is a temporary npm/cli#9969 cross-repo OIDC bridge exemption.
-  const allowedWorkflowRefs = [
-    `${env.GITHUB_REPOSITORY}/.github/workflows/promote-public.yml@refs/heads/${env.BASE_BRANCH}`,
-    `${env.GITHUB_REPOSITORY}/.github/workflows/promote-office-sdk-public.yml@refs/heads/${env.BASE_BRANCH}`,
-  ];
   if (
     env.GITHUB_ACTIONS !== "true" ||
     env.GITHUB_EVENT_NAME !== "workflow_dispatch" ||
     !/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/u.test(env.GITHUB_REPOSITORY ?? "") ||
     !env.BASE_BRANCH ||
     env.GITHUB_REF !== `refs/heads/${env.BASE_BRANCH}` ||
-    !allowedWorkflowRefs.includes(env.GITHUB_WORKFLOW_REF) ||
+    !isAllowedPromoteWorkflowRef(env.GITHUB_WORKFLOW_REF, env.GITHUB_REPOSITORY, env.BASE_BRANCH) ||
     !env.ACTIONS_ID_TOKEN_REQUEST_URL ||
     !env.ACTIONS_ID_TOKEN_REQUEST_TOKEN
   ) {
     throw new Error(
-      "Public publication requires manual dispatch of promote-public.yml on the default branch with OIDC.",
+      "Public publication requires manual dispatch of a promote-*.yml workflow on the default branch with OIDC.",
     );
   }
 }
@@ -341,13 +346,14 @@ export function npmPublishArguments(tarball, tag, registry = PUBLIC, { provenanc
   return args;
 }
 
-export function npmTagArguments(packageName, version, registry = PUBLIC) {
-  validateSelection(packageName, version, true);
+export function npmTagArguments(packageName, version, registry = PUBLIC, tag = "latest") {
+  if (!isValidPromotionTag(tag)) throw new Error("Unsupported promotion tag.");
+  validateSelection(packageName, version, tag === "latest");
   return [
     "dist-tag",
     "add",
     `${packageName}@${version}`,
-    "latest",
+    tag,
     `--registry=${registry}`,
     "--userconfig=/dev/null",
   ];
@@ -447,8 +453,12 @@ export function publishTarball(tarball, env, tag, { provenance = true } = {}) {
   return runPublicNpm(npmPublishArguments(resolve(tarball), tag, PUBLIC, { provenance }), env);
 }
 
-export function setLatest(packageName, version, env) {
-  return runPublicNpm(npmTagArguments(packageName, version), env);
+export function setDistTag(packageName, version, env, tag = "latest") {
+  return runPublicNpm(npmTagArguments(packageName, version, PUBLIC, tag), env);
+}
+
+export function setLatest(packageName, version, env, tag = "latest") {
+  return setDistTag(packageName, version, env, tag);
 }
 
 async function publicVersion(packageName, version, fetcher) {
@@ -568,8 +578,8 @@ export async function publishPromotion({
     }
     action = "submitted";
   }
-  if (latest && existing && before.latest !== version) {
-    await tagger(packageName, version, env);
+  if (existing && before[record.tag] !== version) {
+    await tagger(packageName, version, env, record.tag);
     tagUpdated = true;
   }
   const submission = { ...record, action, tagUpdated, previousLatest: before.latest ?? null,

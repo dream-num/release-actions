@@ -259,3 +259,51 @@ jobs:
     findings.some((f) => f.rule === 'release-actions-input-contract' && /Unknown input "wecom-webhook-key"/u.test(f.message)),
   );
 });
+
+test('lint-release-workflows enforces promote-*.yml filename for promote-npm unless mode is explicitly validate', async () => {
+  const schemas = await loadActionSchemas(actionsRoot);
+  const makeWorkflow = (modeLine = '') => `
+name: Promote
+on:
+  workflow_dispatch:
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - uses: dream-num/release-actions/promote-npm@v1
+        with:
+          version: '1.0.0'${modeLine ? `\n          mode: ${modeLine}` : ''}
+      - uses: dream-num/release-actions/notify-release@v1
+        with:
+          event: public-promote
+          status: success
+          product: demo
+`;
+
+  // Compliant filenames pass with submit, dynamic mode, or omitted mode
+  for (const file of ['.github/workflows/promote-public.yml', '.github/workflows/promote-cli-public.yml']) {
+    for (const mode of ['', 'submit', "${{ inputs.dry_run && 'validate' || 'submit' }}"]) {
+      assert.deepEqual(lintWorkflowContent(file, makeWorkflow(mode), schemas), []);
+    }
+  }
+
+  // Non-matching filenames fail when mode is submit, dynamic, or omitted
+  for (const file of ['.github/workflows/promote.yml', '.github/workflows/release.yml', '.github/workflows/promote-public.yaml']) {
+    for (const mode of ['', 'submit', "${{ inputs.dry_run && 'validate' || 'submit' }}"]) {
+      const findings = lintWorkflowContent(file, makeWorkflow(mode), schemas);
+      assert.ok(
+        findings.some((f) => f.rule === 'promote-npm-workflow-filename'),
+        `Expected promote-npm-workflow-filename for ${file} (mode=${mode}), got: ${JSON.stringify(findings)}`,
+      );
+    }
+  }
+
+  // Non-matching filename passes when mode is explicitly validate
+  for (const mode of ['validate', "'validate'", '"validate"']) {
+    assert.deepEqual(lintWorkflowContent('.github/workflows/check-release.yml', makeWorkflow(mode), schemas), []);
+  }
+});

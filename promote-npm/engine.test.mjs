@@ -125,11 +125,11 @@ async function fixture(
     state.packageExists = true;
     state.tags[tag] = selectedVersion;
   };
-  const tagger = async (name, exactVersion) => {
+  const tagger = async (name, exactVersion, _env, tag = "latest") => {
     assert.equal(name, packageName);
     assert.equal(exactVersion, selectedVersion);
-    state.writes.push("latest");
-    state.tags.latest = selectedVersion;
+    state.writes.push(tag);
+    state.tags[tag] = selectedVersion;
   };
   return {
     packageName,
@@ -345,19 +345,29 @@ test("new versions and first publication submit an explicit tag without claiming
     }
 });
 
-test("existing identical version updates latest only when requested and needed", async (t) => {
-  for (const latest of [true, false])
-    for (const alreadyLatest of [true, false]) {
-      const f = await prepared(t, { latest });
-      f.state.tags.latest = alreadyLatest ? version : "0.6.0";
+test("existing identical version backfills targetTag (latest or non-latest) only when needed", async (t) => {
+  for (const [selectedVersion, latest, targetTag] of [
+    [version, true, "latest"],
+    [version, false, "release-0.7"],
+    ["1.2.3-rc.1", false, "rc"],
+    ["1.2.3-alpha.1", false, "alpha"],
+    ["1.2.3-beta.1", false, "beta"],
+  ]) {
+    for (const alreadyTagged of [true, false]) {
+      const f = await prepared(t, { selectedVersion, latest, targetTag });
+      f.state.tags = { latest: "0.6.0", ...(alreadyTagged ? { [targetTag]: selectedVersion } : {}) };
       const result = await publishPromotion(f);
-      const shouldWrite = latest && !alreadyLatest;
+      const shouldWrite = !alreadyTagged;
       assert.equal(result.action, "reused");
       assert.equal(result.tagUpdated, shouldWrite);
       assert.equal(result.publicRegistryWriteVerified, false);
-      assert.deepEqual(f.state.writes, shouldWrite ? ["latest"] : []);
-      assert.equal(f.state.tags.latest, latest || alreadyLatest ? version : "0.6.0");
+      assert.deepEqual(f.state.writes, shouldWrite ? [targetTag] : []);
+      assert.equal(f.state.tags[targetTag], selectedVersion);
+      if (!latest) {
+        assert.equal(f.state.tags.latest, "0.6.0");
+      }
     }
+  }
 });
 
 test("rejects context/run/version/hash/public conflicts before any write", async (t) => {
@@ -651,8 +661,13 @@ test("public publication explicitly requests provenance by default and omits it 
   assert.ok(!alphaArgs.some((a) => a.startsWith("--provenance")));
 });
 
-test("assertPublishContext accepts promote-public.yml and temporary bridge promote-office-sdk-public.yml, and rejects promote-cli-public.yml", () => {
-  for (const wf of ["promote-public.yml", "promote-office-sdk-public.yml"]) {
+test("assertPublishContext accepts any promote-*.yml workflow and rejects non-matching filenames", () => {
+  for (const wf of [
+    "promote-public.yml",
+    "promote-office-sdk-public.yml",
+    "promote-cli-public.yml",
+    "promote-doc-typst.yml",
+  ]) {
     assertPublishContext({
       GITHUB_ACTIONS: "true",
       GITHUB_EVENT_NAME: "workflow_dispatch",
@@ -664,21 +679,35 @@ test("assertPublishContext accepts promote-public.yml and temporary bridge promo
       ACTIONS_ID_TOKEN_REQUEST_TOKEN: "oidc-token",
     });
   }
-  assert.throws(
-    () =>
-      assertPublishContext({
-        GITHUB_ACTIONS: "true",
-        GITHUB_EVENT_NAME: "workflow_dispatch",
-        GITHUB_REPOSITORY: "dream-num/univer-cli",
-        BASE_BRANCH: "main",
-        GITHUB_REF: "refs/heads/main",
-        GITHUB_WORKFLOW_REF: "dream-num/univer-cli/.github/workflows/promote-cli-public.yml@refs/heads/main",
-        ACTIONS_ID_TOKEN_REQUEST_URL: "https://token.actions.githubusercontent.com",
-        ACTIONS_ID_TOKEN_REQUEST_TOKEN: "oidc-token",
-      }),
-    /manual dispatch/u,
-  );
+  for (const badWf of [
+    "promote.yml",
+    "promote-.yml",
+    "promote-public.yaml",
+    "promote-sub/public.yml",
+    "release.yml",
+  ]) {
+    assert.throws(
+      () =>
+        assertPublishContext({
+          GITHUB_ACTIONS: "true",
+          GITHUB_EVENT_NAME: "workflow_dispatch",
+          GITHUB_REPOSITORY: "dream-num/univer-cli",
+          BASE_BRANCH: "main",
+          GITHUB_REF: "refs/heads/main",
+          GITHUB_WORKFLOW_REF: `dream-num/univer-cli/.github/workflows/${badWf}@refs/heads/main`,
+          ACTIONS_ID_TOKEN_REQUEST_URL: "https://token.actions.githubusercontent.com",
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: "oidc-token",
+        }),
+      /manual dispatch/u,
+    );
+  }
   assert.throws(() => npmPublishArguments("original.tgz", "promoted"), /Unsupported promotion tag/u);
+  assert.deepEqual(
+    npmTagArguments(PACKAGE, "1.2.3-rc.1", PUBLIC, "rc"),
+    ["dist-tag", "add", `${PACKAGE}@1.2.3-rc.1`, "rc", `--registry=${PUBLIC}`, "--userconfig=/dev/null"],
+  );
+  assert.throws(() => npmTagArguments(PACKAGE, "1.2.3-rc.1", PUBLIC, "latest"), /stable X.Y.Z/u);
+  assert.throws(() => npmTagArguments(PACKAGE, version, PUBLIC, "promoted"), /Unsupported promotion tag/u);
 });
 
 test("planPromotion mints a GitHub Actions OIDC JWT when INSIDER_TOKEN is omitted", async () => {
