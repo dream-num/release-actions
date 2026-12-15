@@ -270,7 +270,7 @@ test('runBump enforces mutual exclusion between version mode and config/inputs m
   }
 });
 
-test('runBump rejects invalid delivery-mode and treats createPr=false as no-op for direct-push', async () => {
+test('runBump rejects invalid delivery-mode and contradictory direct-push + createPr=false', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'bump-delivery-validation-'));
   try {
     await mkdir(join(dir, 'packages/a'), {recursive: true});
@@ -281,12 +281,17 @@ test('runBump rejects invalid delivery-mode and treats createPr=false as no-op f
       /Unsupported delivery-mode "force-push"/,
     );
 
+    await assert.rejects(
+      () => runBump({version: '1.1.0', workingDirectory: dir, createPr: false, deliveryMode: 'direct-push'}),
+      /delivery-mode "direct-push" cannot be combined with create-pr: false/,
+    );
+
     const calls = [];
     const res = await runBump({
       version: '1.1.0',
       workingDirectory: dir,
       createPr: false,
-      deliveryMode: 'direct-push',
+      deliveryMode: 'pr',
       exec: (cmd, args) => {
         calls.push([cmd, ...args]);
         return '';
@@ -339,7 +344,54 @@ test('runBump delivery-mode direct-push fast-forward pushes to base, returns com
     assert.equal(git(['log', '-1', '--format=%s', res.commit], remoteDir), 'chore(release): bump workspace -> 1.1.0');
     assert.equal(git(['show', '--name-only', '--format=', res.commit], remoteDir), 'packages/a/package.json');
 
-    // Advance remote main from a second clone so localDir is behind -> non-fast-forward must fail closed.
+    // Nonexistent remote base branch must fail closed (no implicit branch creation).
+    await assert.rejects(
+      () => runBump({
+        version: '1.1.1',
+        workingDirectory: localDir,
+        createPr: true,
+        deliveryMode: 'direct-push',
+        base: 'does-not-exist',
+      }),
+      /Remote base branch "refs\/heads\/does-not-exist" does not exist on origin/,
+    );
+    git(['checkout', '--', 'packages/a/package.json'], localDir);
+
+    // Pre-staged file in git index must fail closed so unrelated changes cannot leak into direct-push.
+    await writeFile(join(localDir, 'leaked.txt'), 'do not commit', 'utf8');
+    git(['add', 'leaked.txt'], localDir);
+    await assert.rejects(
+      () => runBump({
+        version: '1.1.2',
+        workingDirectory: localDir,
+        createPr: true,
+        deliveryMode: 'direct-push',
+        base: 'main',
+      }),
+      /git index already contains staged changes/,
+    );
+    git(['reset', 'HEAD', '--', 'leaked.txt'], localDir);
+    git(['checkout', '--', 'packages/a/package.json'], localDir);
+
+    // Feature branch ahead of origin/main must fail closed (never fast-forward unreviewed commits onto main).
+    git(['checkout', '-b', 'feat/unreviewed'], localDir);
+    await writeFile(join(localDir, 'feature.txt'), 'unreviewed commit\n', 'utf8');
+    git(['add', 'feature.txt'], localDir);
+    git(['commit', '-m', 'unreviewed feature commit'], localDir);
+    await assert.rejects(
+      () => runBump({
+        version: '1.1.3',
+        workingDirectory: localDir,
+        createPr: true,
+        deliveryMode: 'direct-push',
+        base: 'main',
+      }),
+      /Refusing direct-push: HEAD \([0-9a-f]{40}\) does not match origin\/main/,
+    );
+    git(['checkout', '--', 'packages/a/package.json'], localDir);
+    git(['checkout', 'main'], localDir);
+
+    // Advance remote main from a second clone so localDir is behind -> must fail closed.
     git(['clone', remoteDir, otherDir], dir);
     git(['config', 'user.name', 'Other User'], otherDir);
     git(['config', 'user.email', 'other@example.com'], otherDir);
@@ -357,6 +409,7 @@ test('runBump delivery-mode direct-push fast-forward pushes to base, returns com
         deliveryMode: 'direct-push',
         base: 'main',
       }),
+      /Refusing direct-push: HEAD \([0-9a-f]{40}\) does not match origin\/main/,
     );
     assert.equal(git(['rev-parse', 'refs/heads/main'], remoteDir), remoteHeadBefore);
   } finally {

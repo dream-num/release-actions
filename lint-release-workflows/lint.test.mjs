@@ -452,7 +452,7 @@ jobs:
     );
   }
 
-  // delivery-mode: direct-push still requires a minted App token in public repos unless create-pr is 'false'
+  // delivery-mode: direct-push still requires a minted App token in public repos
   const directPushNoToken = lintWorkflowContent(
     '.github/workflows/bump.yml',
     makeBumpWorkflow('          delivery-mode: direct-push'),
@@ -462,15 +462,6 @@ jobs:
   assert.ok(
     directPushNoToken.some((f) => f.rule === 'public-repo-pr-token' && f.severity === 'error'),
     `Expected public-repo-pr-token error for direct-push without App token, got: ${JSON.stringify(directPushNoToken)}`,
-  );
-  assert.deepEqual(
-    lintWorkflowContent(
-      '.github/workflows/bump.yml',
-      makeBumpWorkflow("          delivery-mode: direct-push\n          create-pr: 'false'"),
-      schemas,
-      { repoPrivate: false },
-    ),
-    [],
   );
 
   // Private repo (true) or unknown (undefined) is NOT flagged

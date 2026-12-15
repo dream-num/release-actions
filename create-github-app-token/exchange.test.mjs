@@ -444,6 +444,32 @@ test('exchangeGithubAppToken fails fast with 0 retries on 4xx, 500, and unexpect
   );
   assert.equal(redirectCalls, 1);
   assert.deepEqual(redirectSleeps, []);
+
+  // Permanent/unknown TLS transport errors must fail fast on attempt 1 (0 retries)
+  for (const tlsCode of ['ERR_TLS_CERT_ALTNAME_INVALID', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'CERT_HAS_EXPIRED']) {
+    let tlsCalls = 0;
+    const tlsSleeps = [];
+    await assert.rejects(
+      () =>
+        exchangeGithubAppToken({
+          tokenEndpoint: 'https://broker.example.com/oidc/github-token',
+          env: oidcEnv,
+          sleep: async (ms) => {
+            tlsSleeps.push(ms);
+          },
+          fetcher: async (url) => {
+            if (url.includes('token.actions.githubusercontent.com')) {
+              return Response.json({ value: 'eyJ.oidc.jwt' });
+            }
+            tlsCalls += 1;
+            throw new TypeError('fetch failed', { cause: { code: tlsCode } });
+          },
+        }),
+      /GitHub App token exchange:/u,
+    );
+    assert.equal(tlsCalls, 1, `Expected 0 retries for ${tlsCode}`);
+    assert.deepEqual(tlsSleeps, [], `Expected no sleep for ${tlsCode}`);
+  }
 });
 
 test('exchangeGithubAppToken throws redacted error cleanly after exhausting all 3 attempts', async () => {

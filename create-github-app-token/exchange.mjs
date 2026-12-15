@@ -7,10 +7,15 @@ export const DEFAULT_MAX_ATTEMPTS = 3;
 export const DEFAULT_RETRY_DELAYS_MS = [1000, 3000];
 
 const RETRYABLE_HTTP_STATUSES = new Set([502, 503, 504]);
-const NON_RETRYABLE_TRANSPORT_DETAILS = new Set([
-  'unexpected redirect',
-  'CERT_HAS_EXPIRED',
-  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+const RETRYABLE_TRANSPORT_DETAILS = new Set([
+  'request timed out',
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ETIMEDOUT',
+  'EAI_AGAIN',
+  'ENOTFOUND',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_SOCKET',
 ]);
 
 const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -108,7 +113,7 @@ export async function exchangeGithubAppToken({
       });
     } catch (error) {
       const detail = redactTransportDetail(error);
-      if (attempt < attempts && !NON_RETRYABLE_TRANSPORT_DETAILS.has(detail)) {
+      if (attempt < attempts && RETRYABLE_TRANSPORT_DETAILS.has(detail)) {
         const delayMs = retryDelaysMs[attempt - 1] ?? retryDelaysMs[retryDelaysMs.length - 1] ?? 0;
         if (delayMs > 0) await sleep(delayMs);
         continue;
@@ -118,6 +123,13 @@ export async function exchangeGithubAppToken({
 
     if (res.ok) {
       break;
+    }
+
+    if (attempt < attempts && RETRYABLE_HTTP_STATUSES.has(res.status)) {
+      await res.body?.cancel?.().catch(() => {});
+      const delayMs = retryDelaysMs[attempt - 1] ?? retryDelaysMs[retryDelaysMs.length - 1] ?? 0;
+      if (delayMs > 0) await sleep(delayMs);
+      continue;
     }
 
     let detail = '';
@@ -132,12 +144,6 @@ export async function exchangeGithubAppToken({
       }
     } catch {
       await res.body?.cancel?.().catch(() => {});
-    }
-
-    if (attempt < attempts && RETRYABLE_HTTP_STATUSES.has(res.status)) {
-      const delayMs = retryDelaysMs[attempt - 1] ?? retryDelaysMs[retryDelaysMs.length - 1] ?? 0;
-      if (delayMs > 0) await sleep(delayMs);
-      continue;
     }
     throw new Error(`GitHub App token exchange: HTTP ${res.status}${detail}`);
   }

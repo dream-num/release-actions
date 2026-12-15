@@ -166,6 +166,10 @@ export async function runBump({
     normalizedDeliveryMode === 'pr' || normalizedDeliveryMode === 'direct-push',
     `Unsupported delivery-mode "${deliveryMode}" (expected "pr" or "direct-push")`,
   );
+  require(
+    !(normalizedDeliveryMode === 'direct-push' && !createPr),
+    'delivery-mode "direct-push" cannot be combined with create-pr: false',
+  );
 
   const trimmedVersion = String(version ?? '').trim();
   const trimmedConfig = String(configPath ?? '').trim();
