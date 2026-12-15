@@ -1,8 +1,5 @@
 # Release Actions: engineering contract
 
-> [!CAUTION]
-> **`v1` tag is currently frozen at `v1.8.3` (`9d174f1`).** Do NOT move or force-push the floating `v1` tag until all L4 business repositories complete migration to the converged single-path contracts on `main`.
-
 ## Responsibility and identity
 - Shared Actions hold implementation, not product workflow dispatch, allowlists,
   GitHub permissions, or npm Trusted Publisher identity.
