@@ -319,9 +319,7 @@ export function lintWorkflowContent(relPath, content, schemas, { repoPrivate } =
       }
     }
 
-    // Validate public-repo PR actions use a short-lived App token rather than github.token or static secrets.
-    // Staged as 'warn' for @v1 rollout safety; promote to 'error' once univerkit,
-    // univer-collaboration-examples, and univer-cli-examples finish migrating on @v1.
+    // Enforce public-repo PR actions use a short-lived App token rather than github.token or static secrets.
     if (
       repoPrivate === false &&
       (actionName === 'bump-npm-versions' || actionName === 'sync-public-sdk')
@@ -341,7 +339,7 @@ export function lintWorkflowContent(relPath, content, schemas, { repoPrivate } =
             file: relPath,
             line: tokenInput?.line ?? usesLine,
             rule: 'public-repo-pr-token',
-            severity: 'warn',
+            severity: 'error',
             message: `Public repository workflow "${relPath}" calls dream-num/release-actions/${actionName} without a short-lived App token; mint one via dream-num/release-actions/create-github-app-token@v1 and pass "\${{ steps.<id>.outputs.token }}" to "token"`,
           });
         }
