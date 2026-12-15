@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { appendFile, mkdir, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -431,6 +431,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       `evidence_artifact_name=${evidenceArtifactName}\nbatch_result_path=${batchResultPath}\n`,
     );
   }
+  await rm(batchResultPath, { force: true });
   try {
     const result = await runPromotion({
       sourceRepo,

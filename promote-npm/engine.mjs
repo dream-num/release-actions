@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { INSIDER_REGISTRY as INSIDER, mintGithubOidcToken } from "../_shared/oidc.mjs";
-import { validateVersion } from "../_shared/semver.mjs";
+import { compareSemVer, validateVersion } from "../_shared/semver.mjs";
 
 const execute = promisify(execFile);
 export { INSIDER, validateVersion };
@@ -578,7 +578,9 @@ export async function publishPromotion({
     }
     action = "submitted";
   }
-  if (existing && before[record.tag] !== version) {
+  const currentTagVersion = before[record.tag];
+  const canAdvanceTag = !currentTagVersion || compareSemVer(version, currentTagVersion) > 0;
+  if (existing && currentTagVersion !== version && canAdvanceTag) {
     await tagger(packageName, version, env, record.tag);
     tagUpdated = true;
   }

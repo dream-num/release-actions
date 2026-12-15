@@ -370,6 +370,34 @@ test("existing identical version backfills targetTag (latest or non-latest) only
   }
 });
 
+test("existing identical version never rolls back a dist-tag pointing to a higher SemVer", async (t) => {
+  // Retrying an older version must NOT regress rc, release-*, or latest dist-tags.
+  for (const [selectedVersion, latest, targetTag, higherVersion] of [
+    ["1.2.3-rc.1", false, "rc", "1.2.3-rc.2"],
+    ["1.2.3-alpha.1", false, "alpha", "1.2.3-alpha.2"],
+    ["0.7.0", false, "release-0.7", "0.7.2"],
+    ["0.7.0", true, "latest", "0.8.0"],
+  ]) {
+    const f = await prepared(t, { selectedVersion, latest, targetTag });
+    f.state.tags = { latest: "0.8.0", [targetTag]: higherVersion };
+    const result = await publishPromotion(f);
+    assert.equal(result.action, "reused");
+    assert.equal(result.tagUpdated, false);
+    assert.deepEqual(f.state.writes, []);
+    assert.equal(f.state.tags[targetTag], higherVersion);
+  }
+
+  // Retrying a strictly higher version DOES advance the dist-tag.
+  const f = await prepared(t, { selectedVersion: "1.2.3-rc.2", latest: false, targetTag: "rc" });
+  f.state.tags = { latest: "1.2.2", rc: "1.2.3-rc.1" };
+  const result = await publishPromotion(f);
+  assert.equal(result.action, "reused");
+  assert.equal(result.tagUpdated, true);
+  assert.deepEqual(f.state.writes, ["rc"]);
+  assert.equal(f.state.tags.rc, "1.2.3-rc.2");
+  assert.equal(f.state.tags.latest, "1.2.2");
+});
+
 test("rejects context/run/version/hash/public conflicts before any write", async (t) => {
   const f = await prepared(t);
   for (const change of [
