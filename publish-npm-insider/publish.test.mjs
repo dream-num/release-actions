@@ -9,6 +9,7 @@ import {
   normalizeReleaseUnit,
   publishPrepackedTarballs,
   resolveChannelAndDistTag,
+  resolveCheckedOutCommit,
   resolvePublishToken,
 } from './publish.mjs';
 
@@ -401,4 +402,23 @@ test('B2: formatReceiptArtifactName and unit option produce collision-free artif
   } finally {
     await rm(dir, {recursive: true, force: true});
   }
+});
+
+test('resolveCheckedOutCommit prefers checked-out git HEAD over event fallback SHA', () => {
+  const realHead = 'b'.repeat(40);
+  const eventSha = 'c'.repeat(40);
+  assert.equal(
+    resolveCheckedOutCommit('.', eventSha, () => `${realHead}\n`),
+    realHead,
+  );
+  assert.equal(
+    resolveCheckedOutCommit('.', eventSha, () => {
+      throw new Error('not a git repo');
+    }),
+    eventSha,
+  );
+  assert.equal(
+    resolveCheckedOutCommit('.', eventSha, () => 'invalid-sha'),
+    eventSha,
+  );
 });
