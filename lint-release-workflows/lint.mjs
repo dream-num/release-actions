@@ -123,6 +123,8 @@ export function lintWorkflowContent(relPath, content, schemas, { repoPrivate } =
   let hasIdTokenWrite = false;
   let firstReleasePublishLine = 0;
   let usesNotifyRelease = false;
+  let usesSyncInsidersLine = 0;
+  const reusableReleaseCallLines = [];
 
   for (let i = 0; i < lines.length; i += 1) {
     const raw = lines[i];
@@ -188,6 +190,10 @@ export function lintWorkflowContent(relPath, content, schemas, { repoPrivate } =
       firstReleasePublishLine = i + 1;
     }
 
+    if (/^uses\s*:\s*['"]?\.\/\.github\/workflows\/[^\s'"]*release[^\s'"]*\.ya?ml['"]?\s*$/u.test(trimmed)) {
+      reusableReleaseCallLines.push(i + 1);
+    }
+
     const usesMatch = RELEASE_ACTIONS_USES_RE.exec(code);
     if (!usesMatch) continue;
 
@@ -199,6 +205,10 @@ export function lintWorkflowContent(relPath, content, schemas, { repoPrivate } =
     if (OIDC_ACTIONS.has(actionName) && usesOidcActionLine === 0) {
       usesOidcActionLine = usesLine;
       usesOidcActionName = actionName;
+    }
+
+    if (actionName === 'sync-insiders-sdk' && usesSyncInsidersLine === 0) {
+      usesSyncInsidersLine = usesLine;
     }
 
     if (REMOVED_ACTIONS.has(actionName)) {
@@ -377,6 +387,16 @@ export function lintWorkflowContent(relPath, content, schemas, { repoPrivate } =
       rule: 'release-workflow-notify-release',
       severity: 'error',
       message: `Release workflow "${relPath}" publishes or promotes npm packages without invoking dream-num/release-actions/notify-release@v1`,
+    });
+  }
+
+  if (usesSyncInsidersLine > 0 && reusableReleaseCallLines.length > 1) {
+    findings.push({
+      file: relPath,
+      line: reusableReleaseCallLines[1],
+      rule: 'sync-insiders-single-publish-path',
+      severity: 'error',
+      message: `Workflow "${relPath}" calls dream-num/release-actions/sync-insiders-sdk and invokes a reusable release workflow ${reusableReleaseCallLines.length} times; App-token PR merges already emit pull_request: closed, so converge to a single post-merge publish job to prevent duplicate publishes`,
     });
   }
 
