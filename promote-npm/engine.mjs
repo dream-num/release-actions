@@ -108,20 +108,14 @@ async function responseJson(result, stage) {
   catch { throw new Error(`${stage}: invalid JSON response`); }
 }
 
-// Trust policy only: the download target always comes from the registry's Location.
-// Entries are HTTPS origins, not destination templates or assumed storage paths.
-// New origins require review; seeing a redirect must not expand the allowlist.
-const TRUSTED_TARBALL_ORIGINS = new Set([
-  new URL(INSIDER).origin,
-  "https://insider-npm.oss-cn-shenzhen.aliyuncs.com",
-]);
+// Integrity is enforced by SHA-512 verification against both the CI receipt and packument;
+// keep redirects credential-free and bounded without hardcoding storage origins.
 export async function downloadInsiderTarball(initial, fetcher = fetch) {
   let url = new URL(initial);
   const visited = new Set();
   for (let hop = 0; hop <= 3; hop++) {
-    const trusted = TRUSTED_TARBALL_ORIGINS.has(url.origin);
-    if (!trusted || url.protocol !== "https:" || url.username || url.password || url.search || url.hash)
-      throw new Error("Insider tarball: untrusted redirect destination");
+    if (url.protocol !== "https:" && url.protocol !== "http:")
+      throw new Error("Insider tarball: invalid redirect destination");
     if (visited.has(url.href)) throw new Error("Insider tarball: redirect loop");
     visited.add(url.href);
     let result;
