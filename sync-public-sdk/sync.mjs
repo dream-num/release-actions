@@ -54,6 +54,7 @@ function updateManifestDependencies(manifestPath, targetVersion) {
     if (!deps || typeof deps !== 'object') continue;
     for (const [name, current] of Object.entries(deps)) {
       if (!UNIVER_SCOPES.some((prefix) => name.startsWith(prefix))) continue;
+      if (name.endsWith("-binding")) continue;
       if (typeof current !== 'string' || current.startsWith('workspace:')) continue;
       const prefix = current.startsWith('^') ? '^' : current.startsWith('~') ? '~' : '';
       const nextVal = `${prefix}${targetVersion}`;
