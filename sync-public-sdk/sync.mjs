@@ -168,17 +168,23 @@ export async function runSync(env = process.env) {
   }
 
   const installArgs = isInsiderMode
-    ? ['install', '--lockfile-only']
-    : ['install', '--lockfile-only', `--registry=${PUBLIC_NPM_REGISTRY}`];
+    ? ['install', '--lockfile-only', '--no-frozen-lockfile']
+    : ['install', '--lockfile-only', '--no-frozen-lockfile', `--registry=${PUBLIC_NPM_REGISTRY}`];
   const lockfilesToCheck = [];
   if (layout === 'per-subdir') {
     const entries = readdirSync(subdirsGlobRoot, { withFileTypes: true }).filter((d) => d.isDirectory());
-    for (const entry of entries) {
-      const dir = join(subdirsGlobRoot, entry.name);
-      if (!existsSync(join(dir, 'package.json'))) continue;
-      const lf = join(dir, 'pnpm-lock.yaml');
-      execCmd('pnpm', installArgs, dir);
-      lockfilesToCheck.push(lf);
+    const dirs = entries
+      .map((entry) => join(subdirsGlobRoot, entry.name))
+      .filter((dir) => existsSync(join(dir, 'package.json')));
+    if (existsSync('pnpm-workspace.yaml')) {
+      execCmd('pnpm', installArgs);
+    } else {
+      for (const dir of dirs) {
+        execCmd('pnpm', installArgs, dir);
+      }
+    }
+    for (const dir of dirs) {
+      lockfilesToCheck.push(join(dir, 'pnpm-lock.yaml'));
     }
   } else {
     execCmd('pnpm', installArgs);
