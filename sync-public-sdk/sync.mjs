@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -137,15 +137,6 @@ export async function runSync(env = process.env) {
 
   if (isInsiderMode) {
     writeFileSync('.npmrc', INSIDER_NPMRC_CONTENT);
-    if (layout === 'per-subdir') {
-      const entries = readdirSync(subdirsGlobRoot, { withFileTypes: true }).filter((d) => d.isDirectory());
-      for (const entry of entries) {
-        const dir = join(subdirsGlobRoot, entry.name);
-        if (existsSync(join(dir, 'package.json'))) {
-          writeFileSync(join(dir, '.npmrc'), INSIDER_NPMRC_CONTENT);
-        }
-      }
-    }
   } else {
     const trackedNpmrcs = execGit(['ls-files', '--', '*.npmrc', '.npmrc'], true)
       .split('\n')
@@ -176,14 +167,8 @@ export async function runSync(env = process.env) {
     const dirs = entries
       .map((entry) => join(subdirsGlobRoot, entry.name))
       .filter((dir) => existsSync(join(dir, 'package.json')));
-    if (existsSync('pnpm-workspace.yaml')) {
-      execCmd('pnpm', installArgs);
-    } else {
-      for (const dir of dirs) {
-        execCmd('pnpm', installArgs, dir);
-      }
-    }
     for (const dir of dirs) {
+      execCmd('pnpm', ['--dir', dir, ...installArgs]);
       lockfilesToCheck.push(join(dir, 'pnpm-lock.yaml'));
     }
   } else {
