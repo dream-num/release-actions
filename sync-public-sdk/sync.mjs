@@ -7,8 +7,13 @@ import { commitAndPushBranch, mergePullRequest, upsertPullRequest } from '../_sh
 import { parseSemVer, planSyncRoute } from './plan.mjs';
 
 const PUBLIC_NPM_REGISTRY = 'https://registry.npmjs.org/';
+const INSIDER_NPM_REGISTRY = 'https://insider-npm-registry.univer.work/';
 const INSIDER_OR_DEV_RE = /insider-npm-registry\.univer\.work|-dev\./;
 const UNIVER_SCOPES = ['@univerjs/', '@univerjs-pro/', '@univer-cli/'];
+const INSIDER_NPMRC_CONTENT =
+  '@univerjs:registry=https://insider-npm-registry.univer.work/\n' +
+  '@univerjs-pro:registry=https://insider-npm-registry.univer.work/\n' +
+  '@univer-cli:registry=https://insider-npm-registry.univer.work/\n';
 
 function execGit(args, allowFail = false) {
   try {
@@ -84,6 +89,11 @@ export async function runSync(env = process.env) {
   const versionManifestPath = (env.SYNC_VERSION_MANIFEST ?? 'package.json').trim();
   const versionPackage = (env.SYNC_VERSION_PACKAGE ?? '').trim();
   const bumpDeps = (env.SYNC_BUMP_UNIVER_DEPS ?? 'false').trim() === 'true';
+  const registryMode = (env.SYNC_REGISTRY_MODE ?? 'public').trim() || 'public';
+  if (!['public', 'insider'].includes(registryMode)) {
+    throw new Error(`Invalid SYNC_REGISTRY_MODE "${registryMode}" (expected "public" or "insider")`);
+  }
+  const isInsiderMode = registryMode === 'insider';
 
   execGit(['fetch', 'origin', mainBranch]);
   const nextBranchExists = Boolean(execGit(['ls-remote', '--heads', 'origin', nextBranch], true));
@@ -116,18 +126,22 @@ export async function runSync(env = process.env) {
   }
 
   console.log(
-    `Planned public SDK sync for ${version}: base=${plan.baseBranch} -> target=${plan.targetBranch} (${plan.reason})`,
+    `Planned ${registryMode} SDK sync for ${version}: base=${plan.baseBranch} -> target=${plan.targetBranch} (${plan.reason})`,
   );
 
-  const branchName = `chore/public-npm-${version}`;
+  const branchName = isInsiderMode ? `chore/verify-insider-${version}` : `chore/public-npm-${version}`;
   execGit(['checkout', '-B', branchName, `origin/${plan.baseBranch}`]);
 
-  const trackedNpmrcs = execGit(['ls-files', '--', '*.npmrc', '.npmrc'], true)
-    .split('\n')
-    .filter(Boolean);
-  for (const file of trackedNpmrcs) {
-    if (existsSync(file) && readFileSync(file, 'utf8').includes('insider-npm-registry.univer.work')) {
-      execGit(['rm', '-f', file]);
+  if (isInsiderMode) {
+    writeFileSync('.npmrc', INSIDER_NPMRC_CONTENT);
+  } else {
+    const trackedNpmrcs = execGit(['ls-files', '--', '*.npmrc', '.npmrc'], true)
+      .split('\n')
+      .filter(Boolean);
+    for (const file of trackedNpmrcs) {
+      if (existsSync(file) && readFileSync(file, 'utf8').includes('insider-npm-registry.univer.work')) {
+        execGit(['rm', '-f', file]);
+      }
     }
   }
 
@@ -140,6 +154,9 @@ export async function runSync(env = process.env) {
     }
   }
 
+  const installArgs = isInsiderMode
+    ? ['install', '--lockfile-only']
+    : ['install', '--lockfile-only', `--registry=${PUBLIC_NPM_REGISTRY}`];
   const lockfilesToCheck = [];
   if (layout === 'per-subdir') {
     const entries = readdirSync(subdirsGlobRoot, { withFileTypes: true }).filter((d) => d.isDirectory());
@@ -148,26 +165,28 @@ export async function runSync(env = process.env) {
       if (!existsSync(join(dir, 'package.json'))) continue;
       const lf = join(dir, 'pnpm-lock.yaml');
       rmSync(lf, { force: true });
-      execCmd('pnpm', ['install', '--lockfile-only', `--registry=${PUBLIC_NPM_REGISTRY}`], dir);
+      execCmd('pnpm', installArgs, dir);
       lockfilesToCheck.push(lf);
     }
   } else {
     rmSync('pnpm-lock.yaml', { force: true });
-    execCmd('pnpm', ['install', '--lockfile-only', `--registry=${PUBLIC_NPM_REGISTRY}`]);
+    execCmd('pnpm', installArgs);
     lockfilesToCheck.push('pnpm-lock.yaml');
   }
 
-  for (const lf of lockfilesToCheck) {
-    if (!existsSync(lf)) continue;
-    const content = readFileSync(lf, 'utf8');
-    if (INSIDER_OR_DEV_RE.test(content)) {
-      throw new Error(`Regenerated lockfile "${lf}" still contains Insider or -dev prerelease entries`);
+  if (!isInsiderMode) {
+    for (const lf of lockfilesToCheck) {
+      if (!existsSync(lf)) continue;
+      const content = readFileSync(lf, 'utf8');
+      if (INSIDER_OR_DEV_RE.test(content)) {
+        throw new Error(`Regenerated lockfile "${lf}" still contains Insider or -dev prerelease entries`);
+      }
     }
   }
 
   const dirty = execGit(['status', '--porcelain'], true);
   if (!dirty && plan.baseBranch === plan.targetBranch) {
-    console.log(`Target branch ${plan.targetBranch} is already clean on public npm for ${version}.`);
+    console.log(`Target branch ${plan.targetBranch} is already clean on ${registryMode} npm for ${version}.`);
     writeOutputs({
       action: 'noop',
       reason: 'already-clean',
@@ -177,8 +196,12 @@ export async function runSync(env = process.env) {
     return;
   }
 
-  const prTitle = `chore(release): sync public npm ${version}`;
-  const prBody = `Automated public npm sync for \`${version}\` (\`${plan.baseBranch}\` -> \`${plan.targetBranch}\`, reason: \`${plan.reason}\`).\n\n- Removes any temporary Insider \`.npmrc\`\n- Refreshes lockfile(s) cleanly from \`https://registry.npmjs.org/\`\n- Auto-merge enabled once all CI & merge-gate checks pass.`;
+  const prTitle = isInsiderMode
+    ? `chore(release): verify insider candidate ${version}`
+    : `chore(release): sync public npm ${version}`;
+  const prBody = isInsiderMode
+    ? `Automated Insider candidate verification for \`${version}\` (\`${plan.baseBranch}\` -> \`${plan.targetBranch}\`, reason: \`${plan.reason}\`).\n\n- Uses temporary scoped Insider \`.npmrc\` (\`${INSIDER_NPM_REGISTRY}\`)\n- Refreshes lockfile(s) against Insider candidate packages for pre-promotion CI verification\n- **Do not merge before public promotion** (auto-merge is disabled; superseded by \`chore/public-npm-${version}\` after promotion).`
+    : `Automated public npm sync for \`${version}\` (\`${plan.baseBranch}\` -> \`${plan.targetBranch}\`, reason: \`${plan.reason}\`).\n\n- Removes any temporary Insider \`.npmrc\`\n- Refreshes lockfile(s) cleanly from \`https://registry.npmjs.org/\`\n- Auto-merge enabled once all CI & merge-gate checks pass.`;
 
   commitAndPushBranch({
     branch: branchName,
@@ -193,12 +216,14 @@ export async function runSync(env = process.env) {
     body: prBody,
   });
 
-  mergePullRequest({
-    prUrl,
-    mode: 'auto-squash',
-    deleteBranch: true,
-    bestEffort: true,
-  });
+  if (!isInsiderMode) {
+    mergePullRequest({
+      prUrl,
+      mode: 'auto-squash',
+      deleteBranch: true,
+      bestEffort: true,
+    });
+  }
 
   writeOutputs({
     action: 'pr',
