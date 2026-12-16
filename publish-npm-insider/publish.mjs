@@ -546,6 +546,16 @@ export async function publishPrepackedTarballs({
   };
 }
 
+export function resolveCheckedOutCommit(workingDirectory = '.', fallbackSha = '', exec = defaultExec) {
+  try {
+    const head = String(exec('git', ['rev-parse', 'HEAD'], {cwd: resolve(workingDirectory)}) ?? '').trim();
+    if (shaPattern.test(head)) return head;
+  } catch {
+    // Non-git working directories fall back to the workflow event SHA.
+  }
+  return fallbackSha;
+}
+
 export async function resolvePublishToken(env = process.env, fetcher = fetch) {
   return mintGithubOidcToken({
     audience: new URL(INSIDER).origin,
@@ -560,18 +570,20 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const uploadTimeoutMs = Number(process.env.PUBLISH_UPLOAD_TIMEOUT_SECONDS || 120) * 1000;
     const uploadAttempts = Number(process.env.PUBLISH_UPLOAD_ATTEMPTS || 2);
     const checkPublicDeps = process.env.PUBLISH_CHECK_PUBLIC_DEPS !== 'false';
+    const workingDirectory = process.env.PUBLISH_WORKING_DIRECTORY || '.';
+    const commit = resolveCheckedOutCommit(workingDirectory, process.env.GITHUB_SHA);
     const result = await publishPrepackedTarballs({
       tarballsDir: process.env.PUBLISH_TARBALLS_DIR,
       channel: process.env.PUBLISH_CHANNEL,
       version: process.env.PUBLISH_VERSION,
-      workingDirectory: process.env.PUBLISH_WORKING_DIRECTORY || '.',
+      workingDirectory,
       unit: process.env.PUBLISH_UNIT || '',
       token: resolvedToken,
       repo: process.env.GITHUB_REPOSITORY,
       runId: process.env.GITHUB_RUN_ID,
       attempt: process.env.GITHUB_RUN_ATTEMPT,
       ref: process.env.GITHUB_REF,
-      commit: process.env.GITHUB_SHA,
+      commit,
       uploadTimeoutMs,
       uploadAttempts,
       checkPublicDeps,
