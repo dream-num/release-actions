@@ -45,7 +45,7 @@ function readBranchSdkVersion(ref, versionManifestPath, versionPackage) {
   }
 }
 
-function updateManifestDependencies(manifestPath, targetVersion) {
+function updateManifestDependencies(manifestPath, targetVersion, baseCohortVersion) {
   const raw = readFileSync(manifestPath, 'utf8');
   const pkg = JSON.parse(raw);
   let changed = false;
@@ -57,6 +57,8 @@ function updateManifestDependencies(manifestPath, targetVersion) {
       if (name.endsWith("-binding")) continue;
       if (typeof current !== 'string' || current.startsWith('workspace:')) continue;
       const prefix = current.startsWith('^') ? '^' : current.startsWith('~') ? '~' : '';
+      const bareCurrent = current.slice(prefix.length);
+      if (baseCohortVersion && bareCurrent !== baseCohortVersion) continue;
       const nextVal = `${prefix}${targetVersion}`;
       if (current !== nextVal) {
         deps[name] = nextVal;
@@ -147,11 +149,12 @@ export async function runSync(env = process.env) {
   }
 
   if (bumpDeps) {
+    const baseCohortVersion = plan.baseBranch === nextBranch ? nextVersion : mainVersion;
     const manifests = execGit(['ls-files', '--', 'package.json', '*/package.json', '*/*/package.json'], true)
       .split('\n')
       .filter(Boolean);
     for (const manifest of manifests) {
-      updateManifestDependencies(manifest, version);
+      updateManifestDependencies(manifest, version, baseCohortVersion);
     }
   }
 
