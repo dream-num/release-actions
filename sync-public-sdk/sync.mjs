@@ -136,7 +136,17 @@ export async function runSync(env = process.env) {
   execGit(['checkout', '-B', branchName, `origin/${plan.baseBranch}`]);
 
   if (isInsiderMode) {
-    writeFileSync('.npmrc', INSIDER_NPMRC_CONTENT);
+    if (layout === 'per-subdir') {
+      const entries = readdirSync(subdirsGlobRoot, { withFileTypes: true }).filter((d) => d.isDirectory());
+      for (const entry of entries) {
+        const dir = join(subdirsGlobRoot, entry.name);
+        if (existsSync(join(dir, 'package.json'))) {
+          writeFileSync(join(dir, '.npmrc'), INSIDER_NPMRC_CONTENT);
+        }
+      }
+    } else {
+      writeFileSync('.npmrc', INSIDER_NPMRC_CONTENT);
+    }
   } else {
     const trackedNpmrcs = execGit(['ls-files', '--', '*.npmrc', '.npmrc'], true)
       .split('\n')
