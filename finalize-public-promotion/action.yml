@@ -1,0 +1,76 @@
+name: Finalize Public NPM Promotion
+description: Wait for promoted packages to become publicly visible on npmjs.org default edge cache, retire promoted Insider artifacts, and optionally dispatch downstream sync events.
+
+inputs:
+  batch-result-paths:
+    description: Newline- or comma-separated paths to promote-npm batch-result*.json files (or directories containing them)
+    required: false
+    default: ''
+  packages-json:
+    description: Optional JSON array of { name, version, integrity? } entries to verify
+    required: false
+    default: ''
+  poll-interval-seconds:
+    description: Seconds between public npm visibility checks
+    required: false
+    default: '15'
+  timeout-seconds:
+    description: Maximum seconds to wait for all packages to become visible on public npm
+    required: false
+    default: '600'
+  retire-insider:
+    description: Call Insider retire-promoted once all packages are verified visible on public npm
+    required: false
+    default: 'true'
+  dispatch-repos:
+    description: Optional newline- or comma-separated downstream owner/repo targets for repository_dispatch after public visibility is confirmed
+    required: false
+    default: ''
+  dispatch-event-type:
+    description: repository_dispatch event_type to send to dispatch-repos
+    required: false
+    default: sdk-public-promoted
+  dispatch-version:
+    description: Version payload sent in repository_dispatch (defaults to version from batch-result JSON when unambiguous)
+    required: false
+    default: ''
+  dispatch-target-branch:
+    description: Optional target_branch override sent in repository_dispatch client_payload
+    required: false
+    default: ''
+  github-token:
+    description: Short-lived GitHub token with write access to dispatch-repos (required when dispatch-repos is non-empty)
+    required: false
+    default: ''
+
+outputs:
+  verified-count:
+    description: Total number of packages confirmed visible on public npm
+    value: ${{ steps.finalize.outputs.verified_count }}
+  retired-count:
+    description: Number of Insider packages retired in this run
+    value: ${{ steps.finalize.outputs.retired_count }}
+  already-retired-count:
+    description: Number of Insider packages already retired
+    value: ${{ steps.finalize.outputs.already_retired_count }}
+  dispatched-repos:
+    description: Comma-separated list of downstream repos dispatched
+    value: ${{ steps.finalize.outputs.dispatched_repos }}
+
+runs:
+  using: composite
+  steps:
+    - id: finalize
+      shell: bash
+      env:
+        FINALIZE_BATCH_RESULT_PATHS: ${{ inputs.batch-result-paths }}
+        FINALIZE_PACKAGES_JSON: ${{ inputs.packages-json }}
+        FINALIZE_POLL_INTERVAL_SECONDS: ${{ inputs.poll-interval-seconds }}
+        FINALIZE_TIMEOUT_SECONDS: ${{ inputs.timeout-seconds }}
+        FINALIZE_RETIRE_INSIDER: ${{ inputs.retire-insider }}
+        FINALIZE_DISPATCH_REPOS: ${{ inputs.dispatch-repos }}
+        FINALIZE_DISPATCH_EVENT_TYPE: ${{ inputs.dispatch-event-type }}
+        FINALIZE_DISPATCH_VERSION: ${{ inputs.dispatch-version }}
+        FINALIZE_DISPATCH_TARGET_BRANCH: ${{ inputs.dispatch-target-branch }}
+        FINALIZE_GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: node "$GITHUB_ACTION_PATH/finalize.mjs"
