@@ -15,32 +15,6 @@ const INSIDER_NPMRC_CONTENT =
   '@univerjs-pro:registry=https://insider-npm-registry.univer.work/\n' +
   '@univer-cli:registry=https://insider-npm-registry.univer.work/\n';
 
-const WORKSPACE_REGISTRIES_MARKER_START = "# BEGIN_INSIDER_REGISTRIES";
-const WORKSPACE_REGISTRIES_MARKER_END = "# END_INSIDER_REGISTRIES";
-const WORKSPACE_REGISTRIES_BLOCK =
-  WORKSPACE_REGISTRIES_MARKER_START + "\n" +
-  "registries:\n" +
-  "  \"@univerjs\": https://insider-npm-registry.univer.work/\n" +
-  "  \"@univerjs-pro\": https://insider-npm-registry.univer.work/\n" +
-  "  \"@univer-cli\": https://insider-npm-registry.univer.work/\n" +
-  WORKSPACE_REGISTRIES_MARKER_END + "\n";
-
-function setWorkspaceInsiderRegistries(enabled) {
-  if (!existsSync("pnpm-workspace.yaml")) return;
-  let content = readFileSync("pnpm-workspace.yaml", "utf8");
-  const blockRe = new RegExp(
-    "\n?" + WORKSPACE_REGISTRIES_MARKER_START + "[\s\S]*?" + WORKSPACE_REGISTRIES_MARKER_END + "\n?",
-    "g",
-  );
-  content = content.replace(blockRe, "");
-  if (enabled) {
-    content = content.trimEnd() + "\n\n" + WORKSPACE_REGISTRIES_BLOCK;
-  } else {
-    content = content.trimEnd() + "\n";
-  }
-  writeFileSync("pnpm-workspace.yaml", content);
-}
-
 function execGit(args, allowFail = false) {
   try {
     return execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -163,9 +137,16 @@ export async function runSync(env = process.env) {
 
   if (isInsiderMode) {
     writeFileSync('.npmrc', INSIDER_NPMRC_CONTENT);
-    setWorkspaceInsiderRegistries(true);
+    if (layout === 'per-subdir') {
+      const entries = readdirSync(subdirsGlobRoot, { withFileTypes: true }).filter((d) => d.isDirectory());
+      for (const entry of entries) {
+        const dir = join(subdirsGlobRoot, entry.name);
+        if (existsSync(join(dir, 'package.json'))) {
+          writeFileSync(join(dir, '.npmrc'), INSIDER_NPMRC_CONTENT);
+        }
+      }
+    }
   } else {
-    setWorkspaceInsiderRegistries(false);
     const trackedNpmrcs = execGit(['ls-files', '--', '*.npmrc', '.npmrc'], true)
       .split('\n')
       .filter(Boolean);
