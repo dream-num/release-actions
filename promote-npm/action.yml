@@ -36,6 +36,10 @@ inputs:
     description: Automatically upload the promotion batch result JSON as a GitHub Actions artifact
     required: false
     default: 'true'
+  skip-retire:
+    description: Skip synchronous Insider retirement after npm publish (set true when delegating public visibility verification and retirement to finalize-public-promotion)
+    required: false
+    default: 'false'
   source-repo:
     description: "[Temporary npm/cli#9969 bridge] Source repository (owner/repo) where the promoted tarballs were built; defaults to the calling repository"
     required: false
@@ -101,6 +105,7 @@ runs:
         ACTION_ANCHOR_PACKAGE: ${{ inputs.anchor-package }}
         ACTION_SOURCE_REPO: ${{ inputs.source-repo }}
         ACTION_TOKEN: ${{ inputs.token }}
+        ACTION_SKIP_RETIRE: ${{ inputs.skip-retire }}
         ACTION_REPO_PRIVATE: ${{ github.event.repository.private }}
         BASE_BRANCH: ${{ env.BASE_BRANCH || github.event.repository.default_branch }}
       run: node "$GITHUB_ACTION_PATH/batch.mjs"

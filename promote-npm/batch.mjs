@@ -128,6 +128,7 @@ export async function runBatch({
   deps = {},
   insiderTag,
   metadata = {},
+  skipRetire = false,
 }) {
   const m = parseBatch(raw);
   if (!['validate', 'submit'].includes(mode)) throw Error('Invalid batch mode');
@@ -224,20 +225,24 @@ export async function runBatch({
     await save(report);
   }
   report.phase = 'submission_complete';
-  try {
-    const retired = await retire({
-      packages: m.packages.map(({ name, version }) => ({ name, version })),
-      env,
-    });
-    report.retirement = {
-      status: 'completed',
-      retiredCount: retired?.retiredCount ?? 0,
-      alreadyRetiredCount: retired?.alreadyRetiredCount ?? 0,
-    };
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    console.warn(`::warning::Public npm promotion succeeded, but Insider retirement failed: ${message}`);
-    report.retirement = { status: 'failed', error: message };
+  if (skipRetire) {
+    report.retirement = { status: 'deferred' };
+  } else {
+    try {
+      const retired = await retire({
+        packages: m.packages.map(({ name, version }) => ({ name, version })),
+        env,
+      });
+      report.retirement = {
+        status: 'completed',
+        retiredCount: retired?.retiredCount ?? 0,
+        alreadyRetiredCount: retired?.alreadyRetiredCount ?? 0,
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.warn(`::warning::Public npm promotion succeeded, but Insider retirement failed: ${message}`);
+      report.retirement = { status: 'failed', error: message };
+    }
   }
   await save(report);
   return report;
@@ -256,6 +261,7 @@ export async function runPromotion({
   directory,
   env = process.env,
   deps = {},
+  skipRetire = false,
 }) {
   if (!['validate', 'submit'].includes(mode)) throw Error('Invalid promotion mode');
   if (mode === 'submit') assertPublishContext(env);
@@ -337,6 +343,7 @@ export async function runPromotion({
     deps: batchDeps,
     insiderTag,
     metadata,
+    skipRetire,
   });
 }
 
@@ -444,6 +451,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       token: process.env.ACTION_TOKEN,
       mode: process.env.ACTION_MODE || 'validate',
       directory,
+      skipRetire: process.env.ACTION_SKIP_RETIRE === 'true',
     });
     if (process.env.GITHUB_OUTPUT) {
       await appendFile(
