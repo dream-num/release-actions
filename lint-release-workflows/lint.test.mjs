@@ -556,3 +556,51 @@ jobs:
     [],
   );
 });
+
+test('lint-release-workflows rejects dual reusable release calls in sync-insiders-sdk workflows', async () => {
+  const schemas = await loadActionSchemas(actionsRoot);
+  const dualPublish = `
+name: Sync Insiders SDK
+on:
+  repository_dispatch:
+    types: [univer-sdk-insiders-ready]
+  pull_request:
+    types: [closed]
+    branches: [main]
+jobs:
+  sync:
+    runs-on: [spot, 8c16g]
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: dream-num/release-actions/sync-insiders-sdk@v1
+        with:
+          token: \${{ steps.app-token.outputs.token }}
+          version: 1.7.0-insiders.20261216-4c9cbbb
+          product: univer-cli-sdk
+          update-command: pnpm update:sdk -- "$TARGET_VERSION"
+          check-command: pnpm check
+  publish_after_auto_merge:
+    needs: sync
+    uses: ./.github/workflows/release.yml
+  publish_after_manual_merge:
+    needs: resolve_manual_merge
+    uses: ./.github/workflows/release.yml
+`;
+
+  const findings = lintWorkflowContent('.github/workflows/sync-insiders.yml', dualPublish, schemas);
+  assert.ok(
+    findings.some((f) => f.rule === 'sync-insiders-single-publish-path' && f.severity === 'error'),
+    `Expected sync-insiders-single-publish-path error, got: ${JSON.stringify(findings)}`,
+  );
+
+  const singlePublish = dualPublish.replace(
+    /  publish_after_auto_merge:\n    needs: sync\n    uses: \.\/\.github\/workflows\/release\.yml\n/u,
+    '',
+  );
+  assert.deepEqual(
+    lintWorkflowContent('.github/workflows/sync-insiders.yml', singlePublish, schemas),
+    [],
+  );
+});
