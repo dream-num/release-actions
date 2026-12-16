@@ -411,7 +411,7 @@ export async function publishPrepackedTarballs({
   commit,
   uploadTimeoutMs = DEFAULT_UPLOAD_TIMEOUT_MS,
   uploadAttempts = DEFAULT_UPLOAD_ATTEMPTS,
-  checkPublicDeps = true,
+  checkPublicDeps = false,
 }, {exec = defaultExec, fetcher = fetch} = {}) {
   const root = resolve(workingDirectory);
   require(typeof tarballsDir === 'string' && tarballsDir.trim().length > 0, 'tarballs-dir is required');
@@ -569,7 +569,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const resolvedToken = await resolvePublishToken(process.env);
     const uploadTimeoutMs = Number(process.env.PUBLISH_UPLOAD_TIMEOUT_SECONDS || 120) * 1000;
     const uploadAttempts = Number(process.env.PUBLISH_UPLOAD_ATTEMPTS || 2);
-    const checkPublicDeps = process.env.PUBLISH_CHECK_PUBLIC_DEPS !== 'false';
+    const checkPublicDeps = process.env.PUBLISH_CHECK_PUBLIC_DEPS === 'true';
     const workingDirectory = process.env.PUBLISH_WORKING_DIRECTORY || '.';
     const commit = resolveCheckedOutCommit(workingDirectory, process.env.GITHUB_SHA);
     const result = await publishPrepackedTarballs({

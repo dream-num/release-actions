@@ -31,9 +31,9 @@ inputs:
     required: false
     default: '2'
   check-public-deps:
-    description: When channel=candidate, verify all external runtime dependencies already exist on public registry.npmjs.org before publishing to Insider (never restricts dev/insiders channels)
+    description: Optional opt-in check requiring external runtime dependencies to already exist on public registry.npmjs.org before publishing to Insider (disabled by default; public dependency chain validation belongs to public promotion)
     required: false
-    default: 'true'
+    default: 'false'
 outputs:
   receipt-path:
     description: Path to generated insider-receipt.json
