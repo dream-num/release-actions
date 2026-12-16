@@ -177,12 +177,10 @@ export async function runSync(env = process.env) {
       const dir = join(subdirsGlobRoot, entry.name);
       if (!existsSync(join(dir, 'package.json'))) continue;
       const lf = join(dir, 'pnpm-lock.yaml');
-      rmSync(lf, { force: true });
       execCmd('pnpm', installArgs, dir);
       lockfilesToCheck.push(lf);
     }
   } else {
-    rmSync('pnpm-lock.yaml', { force: true });
     execCmd('pnpm', installArgs);
     lockfilesToCheck.push('pnpm-lock.yaml');
   }
