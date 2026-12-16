@@ -591,10 +591,10 @@ test("real insider protocol selects versions from one packument and follows trus
   }
 });
 
-test("tarball rejects untrusted, downgrade, userinfo, query, lookalike hosts and loop redirects before following", async () => {
-  for (const target of ["https://evil.invalid/a", "http://insider-npm-registry.univer.work/a", "https://user:secret@insider-npm-registry.univer.work/a", `${INSIDER}a?token=secret`, "https://insider-npm.oss-cn-shenzhen.aliyuncs.com.evil.invalid/other/key", `${INSIDER}artifact.tgz`]) {
+test("tarball rejects non-http(s) and loop redirects before following", async () => {
+  for (const target of ["file:///etc/passwd", "ftp://example.invalid/a", `${INSIDER}artifact.tgz`]) {
     let calls=0;
-    await assert.rejects(downloadInsiderTarball(`${INSIDER}artifact.tgz`,async()=>{calls++;return new Response(null,{status:302,headers:{location:target}})}),/untrusted|loop/u);
+    await assert.rejects(downloadInsiderTarball(`${INSIDER}artifact.tgz`,async()=>{calls++;return new Response(null,{status:302,headers:{location:target}})}),/invalid redirect destination|loop/u);
     assert.equal(calls,1);
   }
 });
@@ -640,10 +640,13 @@ test("HTTP 200 invalid JSON never echoes sensitive response prefixes", async (t)
 });
 
 
-test("allowlist is not a destination: actual Location and paths stay intact", async () => {
+test("tarball follows storage redirects across public, internal, http, and presigned URLs without credentials", async () => {
   for (const target of [
     `${INSIDER}new-layout/original.tgz`,
     "https://insider-npm.oss-cn-shenzhen.aliyuncs.com/changed-layout/object-123",
+    "https://insider-npm.oss-cn-shenzhen-internal.aliyuncs.com/insider-npm-registry/v1/object-123",
+    "http://insider-npm.oss-cn-shenzhen-internal.aliyuncs.com/insider-npm-registry/v1/object-123",
+    "https://storage.example.com/tarballs/object-123?Expires=1800000000&Signature=abc",
   ]) {
     const calls=[];
     const bytes=await downloadInsiderTarball(`${INSIDER}original.tgz`,async (url,options)=>{
