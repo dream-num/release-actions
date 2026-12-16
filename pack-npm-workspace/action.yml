@@ -1,0 +1,53 @@
+name: Pack and verify pnpm NPM workspace
+description: Auto-discover non-private packages from pnpm-workspace.yaml, verify release readiness (version alignment, provenance repository metadata, files whitelist, exports targets, and resolved workspace:* dependencies), and pack tarballs for Insider NPM publishing.
+inputs:
+  mode:
+    description: "Execution mode: 'check' (PR release-readiness verification in temp dir) or 'pack' (verify, resolve/override version, and emit tarballs)"
+    required: false
+    default: pack
+  channel:
+    description: "Release channel for mode=pack: candidate | insiders | dev"
+    required: false
+    default: candidate
+  version-override:
+    description: "Optional SemVer override for insiders/dev channels (leave empty to auto-derive; rejected in candidate)"
+    required: false
+    default: ""
+  tarballs-dir:
+    description: "Relative output directory for packed .tgz tarballs (mode=pack)"
+    required: false
+    default: .release/tarballs
+  working-directory:
+    description: "Repository working directory"
+    required: false
+    default: "."
+  check-repository:
+    description: "Verify each package.json repository.url matches GITHUB_REPOSITORY and repository.directory matches its relative path for npm OIDC provenance"
+    required: false
+    default: "true"
+outputs:
+  version:
+    description: "Resolved SemVer across all public workspace packages"
+    value: ${{ steps.run.outputs.version }}
+  tarballs-dir:
+    description: "Relative directory containing packed tarballs (mode=pack)"
+    value: ${{ steps.run.outputs.tarballs_dir }}
+  packages:
+    description: "JSON array of discovered public package names"
+    value: ${{ steps.run.outputs.packages }}
+runs:
+  using: composite
+  steps:
+    - id: run
+      shell: bash
+      env:
+        PACK_MODE: ${{ inputs.mode }}
+        PACK_CHANNEL: ${{ inputs.channel }}
+        PACK_VERSION_OVERRIDE: ${{ inputs.version-override }}
+        PACK_TARBALLS_DIR: ${{ inputs.tarballs-dir }}
+        PACK_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        PACK_CHECK_REPOSITORY: ${{ inputs.check-repository }}
+        PACK_GITHUB_REPOSITORY: ${{ github.repository }}
+        PACK_GITHUB_REF_NAME: ${{ github.ref_name }}
+        PACK_GITHUB_SHA: ${{ github.sha }}
+      run: node "${{ github.action_path }}/pack.ts"

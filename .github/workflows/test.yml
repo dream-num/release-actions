@@ -18,6 +18,19 @@ jobs:
           bash <(curl -sSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
           ./actionlint -color
 
+  typecheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm install --no-audit --no-fund && npm run typecheck
+
   no-publish:
     runs-on: ubuntu-latest
     timeout-minutes: 8
@@ -29,7 +42,7 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-      - run: node --test _shared/*.test.mjs create-github-app-token/*.test.mjs promote-npm/*.test.mjs publish-npm-insider/*.test.mjs bump-npm-versions/*.test.mjs tag-release/*.test.mjs sync-public-sdk/*.test.mjs sync-insiders-sdk/*.test.mjs notify-release/*.test.mjs detect-changed-targets/*.test.mjs lint-release-workflows/*.test.mjs
+      - run: node --test _shared/*.test.mjs create-github-app-token/*.test.mjs promote-npm/*.test.mjs publish-npm-insider/*.test.mjs bump-npm-versions/*.test.mjs pack-npm-workspace/*.test.ts tag-release/*.test.mjs sync-public-sdk/*.test.mjs sync-insiders-sdk/*.test.mjs notify-release/*.test.mjs detect-changed-targets/*.test.mjs lint-release-workflows/*.test.mjs
       - id: validate
         continue-on-error: true
         uses: ./promote-npm
@@ -75,6 +88,12 @@ jobs:
         uses: ./create-github-app-token
         with:
           token-endpoint: https://example.invalid/oidc/github-token
+      - id: bad_pack
+        continue-on-error: true
+        uses: ./pack-npm-workspace
+        with:
+          mode: check
+          working-directory: synthetic-missing-workspace
       - name: Ensure the composite entrypoints fail closed without credentials or valid inputs
         shell: bash
         run: |
@@ -85,6 +104,7 @@ jobs:
           test '${{ steps.bad_publish.outcome }}' = failure
           test '${{ steps.bad_tag.outcome }}' = failure
           test '${{ steps.bad_app_token.outcome }}' = failure
+          test '${{ steps.bad_pack.outcome }}' = failure
       - id: fixture
         env:
           FIXTURE_DIRECTORY: ${{ runner.temp }}/action-batch-fixture
