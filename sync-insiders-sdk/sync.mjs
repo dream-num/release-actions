@@ -57,6 +57,73 @@ export function configurePrivateScopes(npmrcPath = join(homedir(), '.npmrc'), re
   appendFileSync(npmrcPath, `\n${lines.join('\n')}\n`, 'utf8');
 }
 
+export function isBotAuthor({ name = '', email = '' } = {}) {
+  const normalizedName = String(name).trim();
+  const normalizedEmail = String(email).trim();
+  return (
+    /\[bot\]$/iu.test(normalizedName) ||
+    /\[bot\]@users\.noreply\.github\.com$/iu.test(normalizedEmail)
+  );
+}
+
+export function findHumanCommits(logOutput) {
+  return String(logOutput ?? '')
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((line) => line !== '')
+    .map((line) => {
+      const [sha = '', name = '', email = ''] = line.split('\t');
+      return { sha, name, email };
+    })
+    .filter((commit) => commit.sha !== '' && !isBotAuthor(commit));
+}
+
+export function findOpenSyncPr({ baseBranch, syncBranch, env, exec = runCommand }) {
+  try {
+    const out = exec(
+      'gh',
+      ['pr', 'list', '--head', syncBranch, '--base', baseBranch, '--state', 'open', '--json', 'url', '--jq', '.[0].url'],
+      { env },
+    );
+    return out && out !== 'null' ? out : '';
+  } catch {
+    return '';
+  }
+}
+
+export function detectProtectedHumanSyncPr({
+  baseBranch,
+  syncBranch,
+  cwd,
+  env,
+  exec = runCommand,
+}) {
+  const openPrUrl = findOpenSyncPr({ baseBranch, syncBranch, env, exec });
+  if (!openPrUrl) {
+    return { protected: false, prUrl: '', humanCommits: [] };
+  }
+  const hasSyncBranch =
+    spawnSync('git', ['ls-remote', '--exit-code', '--heads', 'origin', syncBranch], {
+      cwd,
+      stdio: 'ignore',
+    }).status === 0;
+  if (!hasSyncBranch) {
+    return { protected: false, prUrl: openPrUrl, humanCommits: [] };
+  }
+  exec('git', ['fetch', 'origin', syncBranch], { cwd });
+  const logOutput = exec(
+    'git',
+    ['log', `origin/${baseBranch}..origin/${syncBranch}`, '--format=%H%x09%an%x09%ae'],
+    { cwd },
+  );
+  const humanCommits = findHumanCommits(logOutput);
+  return {
+    protected: humanCommits.length > 0,
+    prUrl: openPrUrl,
+    humanCommits,
+  };
+}
+
 export function runSync(env = process.env) {
   const version = validateInsidersVersion(env.INPUT_VERSION);
   const baseBranch = String(env.INPUT_BASE_BRANCH ?? 'main').trim() || 'main';
@@ -76,6 +143,47 @@ export function runSync(env = process.env) {
   } else {
     runCommand('git', ['checkout', '-B', baseBranch, 'origin/main']);
     runCommand('git', ['push', '-u', 'origin', baseBranch]);
+  }
+
+  const ghEnv = { ...env, GH_TOKEN: env.INPUT_TOKEN || env.GH_TOKEN || '' };
+  const humanProtection = detectProtectedHumanSyncPr({
+    baseBranch,
+    syncBranch,
+    env: ghEnv,
+  });
+  if (humanProtection.protected) {
+    const summary =
+      `Skipping automatic insiders sync for \`${version}\`: open PR ${humanProtection.prUrl} on ` +
+      `\`${syncBranch}\` contains ${humanProtection.humanCommits.length} human commit(s).`;
+    process.stdout.write(`${summary}\n`);
+    try {
+      runCommand(
+        'gh',
+        [
+          'pr',
+          'comment',
+          humanProtection.prUrl,
+          '--body',
+          `Upstream insiders \`${version}\` is available, but automatic overwrite was skipped because \`${syncBranch}\` contains ${humanProtection.humanCommits.length} human commit(s). Merge or rebase this PR to resume automated syncs.`,
+        ],
+        { env: ghEnv },
+      );
+    } catch {
+      // Best-effort PR notification; protection still holds.
+    }
+    writeOutput('check-passed', 'true');
+    writeOutput('merged-version', '');
+    writeOutput('merged-sha', '');
+    writeOutput('pr-url', humanProtection.prUrl);
+    return {
+      version,
+      checkPassed: true,
+      changed: false,
+      skippedHumanCommits: true,
+      prUrl: humanProtection.prUrl,
+      mergedVersion: '',
+      mergedSha: '',
+    };
   }
 
   configurePrivateScopes(join(homedir(), '.npmrc'), registry);
@@ -104,7 +212,6 @@ export function runSync(env = process.env) {
   });
 
   const { title, body } = buildSyncPrCopy({ version, checkPassed, updateCommand, baseBranch });
-  const ghEnv = { ...env, GH_TOKEN: env.INPUT_TOKEN || env.GH_TOKEN || '' };
   const prUrl = upsertPullRequest({
     base: baseBranch,
     head: syncBranch,
