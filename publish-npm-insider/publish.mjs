@@ -1,7 +1,7 @@
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {appendFile, mkdir, readdir, readFile, writeFile} from 'node:fs/promises';
-import {dirname, join, relative, resolve, sep} from 'node:path';
+import {appendFile, copyFile, mkdir, readdir, readFile, rm, writeFile} from 'node:fs/promises';
+import {basename, dirname, join, relative, resolve, sep} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {INSIDER_REGISTRY as INSIDER, mintGithubOidcToken} from '../_shared/oidc.mjs';
 import {
@@ -40,6 +40,24 @@ export function formatReceiptArtifactName(version, unit = '') {
   validateVersion(version);
   const normalizedUnit = normalizeReleaseUnit(unit);
   return normalizedUnit ? `insider-release-v1-${version}-${normalizedUnit}` : `insider-release-v1-${version}`;
+}
+
+export function formatFallbackArtifactName(runId, attempt, unit = '') {
+  const numericRunId = Number(runId);
+  const numericAttempt = Number(attempt);
+  require(safePositiveInt(numericRunId) && safePositiveInt(numericAttempt), 'Invalid GitHub run ID or attempt');
+  const normalizedUnit = normalizeReleaseUnit(unit);
+  return normalizedUnit
+    ? `insider-fallback-${numericRunId}-${numericAttempt}-${normalizedUnit}`
+    : `insider-fallback-${numericRunId}-${numericAttempt}`;
+}
+
+export function formatErrorWithCause(error) {
+  const base = error?.message ?? String(error ?? 'Unknown error');
+  const cause = error?.cause;
+  if (!cause || typeof cause !== 'object') return base;
+  const parts = [cause.code, cause.message].filter((v) => typeof v === 'string' && v.length > 0);
+  return parts.length > 0 ? `${base} (${parts.join(': ')})` : base;
 }
 
 export function resolveChannelAndDistTag({channel, version, ref}) {
@@ -411,6 +429,7 @@ export async function publishPrepackedTarballs({
   commit,
   uploadTimeoutMs = DEFAULT_UPLOAD_TIMEOUT_MS,
   uploadAttempts = DEFAULT_UPLOAD_ATTEMPTS,
+  enablePullFallback = true,
   checkPublicDeps = false,
 }, {exec = defaultExec, fetcher = fetch} = {}) {
   const root = resolve(workingDirectory);
@@ -484,21 +503,6 @@ export async function publishPrepackedTarballs({
     }
   });
 
-  // Phase 2: Publish package-by-package in topological order via standard npm PUT /<package>.
-  let reusedCount = alreadyPublished.size;
-  for (const item of ordered) {
-    if (alreadyPublished.has(item.name)) continue;
-    const outcome = await publishSinglePackage({
-      item,
-      distTag,
-      token,
-      maxAttempts,
-      perAttemptTimeoutMs,
-      fetcher,
-    });
-    if (outcome.reused) reusedCount += 1;
-  }
-
   const receipt = {
     schema: 1,
     repo,
@@ -512,8 +516,110 @@ export async function publishPrepackedTarballs({
   const receiptDir = normalizedUnit
     ? join(root, '.release', 'receipt', normalizedUnit)
     : join(root, '.release', 'receipt');
-  await mkdir(receiptDir, {recursive: true});
   const receiptPath = join(receiptDir, 'insider-receipt.json');
+  const footprintPath = join(receiptDir, 'package-footprint.observation.json');
+
+  // Phase 2: Publish package-by-package in topological order via standard npm PUT /<package>.
+  // If a package exhausts transient retries (e.g. cross-border large tarball timeout) and
+  // pull fallback is enabled, stage remaining unpublished tarballs for server-side ingest.
+  let reusedCount = alreadyPublished.size;
+  for (let idx = 0; idx < ordered.length; idx += 1) {
+    const item = ordered[idx];
+    if (alreadyPublished.has(item.name)) continue;
+    try {
+      const outcome = await publishSinglePackage({
+        item,
+        distTag,
+        token,
+        maxAttempts,
+        perAttemptTimeoutMs,
+        fetcher,
+      });
+      if (outcome.reused) reusedCount += 1;
+    } catch (error) {
+      if (!enablePullFallback || !isTransientPublishError(error)) {
+        throw error;
+      }
+
+      const remaining = ordered.slice(idx).filter((entry) => !alreadyPublished.has(entry.name));
+      const fallbackDir = normalizedUnit
+        ? join(root, '.release', 'fallback-tarballs', normalizedUnit)
+        : join(root, '.release', 'fallback-tarballs');
+      const fallbackArtifactName = formatFallbackArtifactName(numericRunId, numericAttempt, normalizedUnit);
+      await rm(fallbackDir, {recursive: true, force: true});
+      await mkdir(fallbackDir, {recursive: true});
+
+      const fallbackPackages = [];
+      for (const entry of remaining) {
+        const fileName = basename(entry.tarballPath);
+        await copyFile(entry.tarballPath, join(fallbackDir, fileName));
+        fallbackPackages.push({
+          name: entry.name,
+          version: entry.version,
+          integrity: entry.integrity,
+          tarballFileName: fileName,
+          footprint: entry.footprint,
+        });
+      }
+
+      const fallbackPlanPath = join(fallbackDir, 'fallback-plan.json');
+      await writeFile(
+        fallbackPlanPath,
+        JSON.stringify(
+          {
+            schema: 1,
+            repo,
+            runId: numericRunId,
+            attempt: numericAttempt,
+            ref,
+            commit,
+            channel,
+            distTag,
+            unit: normalizedUnit,
+            receiptDir,
+            receiptPath,
+            footprintPath,
+            receipt,
+            allPackages: ordered.map(({name, version: v, integrity, footprint}) => ({
+              name,
+              version: v,
+              integrity,
+              footprint,
+            })),
+            packages: fallbackPackages,
+          },
+          null,
+          2,
+        ) + '\n',
+        'utf8',
+      );
+
+      console.warn(
+        `::warning::Direct PUT failed transiently for ${item.name}@${item.version} (${formatErrorWithCause(error)}); staged ${remaining.length} remaining package(s) for Insider artifact pull fallback.`,
+      );
+
+      return {
+        receipt,
+        receiptPath,
+        receiptDir,
+        receiptArtifactName,
+        footprintPath,
+        footprints: ordered,
+        distTag,
+        version,
+        channel,
+        transport: 'artifact-pull-fallback',
+        reusedCount,
+        fallbackNeeded: true,
+        fallbackDir,
+        fallbackPlanPath,
+        fallbackArtifactName,
+        fallbackPackages,
+      };
+    }
+  }
+
+  await mkdir(receiptDir, {recursive: true});
   await writeFile(receiptPath, JSON.stringify(receipt, null, 2) + '\n', 'utf8');
 
   const transport = 'direct-single-publish';
@@ -528,7 +634,6 @@ export async function publishPrepackedTarballs({
     transport,
     packages: ordered,
   });
-  const footprintPath = join(receiptDir, 'package-footprint.observation.json');
   await writeFile(footprintPath, JSON.stringify(footprintDoc, null, 2) + '\n', 'utf8');
 
   return {
@@ -543,6 +648,9 @@ export async function publishPrepackedTarballs({
     channel,
     transport,
     reusedCount,
+    fallbackNeeded: false,
+    fallbackDir: '',
+    fallbackArtifactName: '',
   };
 }
 
@@ -569,6 +677,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const resolvedToken = await resolvePublishToken(process.env);
     const uploadTimeoutMs = Number(process.env.PUBLISH_UPLOAD_TIMEOUT_SECONDS || 120) * 1000;
     const uploadAttempts = Number(process.env.PUBLISH_UPLOAD_ATTEMPTS || 2);
+    const enablePullFallback = process.env.PUBLISH_ENABLE_PULL_FALLBACK !== 'false';
     const checkPublicDeps = process.env.PUBLISH_CHECK_PUBLIC_DEPS === 'true';
     const workingDirectory = process.env.PUBLISH_WORKING_DIRECTORY || '.';
     const commit = resolveCheckedOutCommit(workingDirectory, process.env.GITHUB_SHA);
@@ -586,6 +695,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       commit,
       uploadTimeoutMs,
       uploadAttempts,
+      enablePullFallback,
       checkPublicDeps,
     });
     if (process.env.GITHUB_OUTPUT) {
@@ -596,10 +706,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         `receipt_dir=${receiptDir}\n` +
         `receipt_artifact_name=${result.receiptArtifactName}\n` +
         `dist_tag=${result.distTag}\n` +
-        `version=${result.version}\n`,
+        `version=${result.version}\n` +
+        `fallback_needed=${result.fallbackNeeded ? 'true' : 'false'}\n` +
+        `fallback_dir=${result.fallbackDir ?? ''}\n` +
+        `fallback_artifact_name=${result.fallbackArtifactName ?? ''}\n`,
       );
     }
-    if (process.env.GITHUB_STEP_SUMMARY) {
+    if (process.env.GITHUB_STEP_SUMMARY && !result.fallbackNeeded) {
       const footprintByName = new Map((result.footprints ?? []).map(p => [p.name, p.footprint]));
       const rows = result.receipt.packages
         .map(p => {
@@ -622,7 +735,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       );
     }
   } catch (error) {
-    console.error(error.message);
+    console.error(formatErrorWithCause(error));
     process.exitCode = 1;
   }
 }

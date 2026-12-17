@@ -30,6 +30,10 @@ inputs:
     description: Maximum attempts per package for transient preflight or publish failures
     required: false
     default: '2'
+  enable-pull-fallback:
+    description: Fall back to uploading a temporary GitHub Artifact and asking Insider to pull remaining tarballs via /-/insider/v1/ingest-artifact when direct PUT exhausts transient retries
+    required: false
+    default: 'true'
   check-public-deps:
     description: Optional opt-in check requiring external runtime dependencies to already exist on public registry.npmjs.org before publishing to Insider (disabled by default; public dependency chain validation belongs to public promotion)
     required: false
@@ -60,8 +64,29 @@ runs:
         PUBLISH_UNIT: ${{ inputs.unit }}
         PUBLISH_UPLOAD_TIMEOUT_SECONDS: ${{ inputs.upload-timeout-seconds }}
         PUBLISH_UPLOAD_ATTEMPTS: ${{ inputs.upload-attempts }}
+        PUBLISH_ENABLE_PULL_FALLBACK: ${{ inputs.enable-pull-fallback }}
         PUBLISH_CHECK_PUBLIC_DEPS: ${{ inputs.check-public-deps }}
       run: node "$GITHUB_ACTION_PATH/publish.mjs"
+
+    - id: upload-fallback
+      name: Upload temporary tarball artifact for Insider pull fallback
+      if: steps.publish.outputs.fallback_needed == 'true'
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ steps.publish.outputs.fallback_artifact_name }}
+        path: ${{ steps.publish.outputs.fallback_dir }}
+        if-no-files-found: error
+        retention-days: 1
+
+    - name: Ingest tarballs via Insider pull fallback
+      if: steps.publish.outputs.fallback_needed == 'true'
+      shell: bash
+      env:
+        PUBLISH_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        FALLBACK_DIR: ${{ steps.publish.outputs.fallback_dir }}
+        FALLBACK_ARTIFACT_ID: ${{ steps.upload-fallback.outputs.artifact-id }}
+        GITHUB_TOKEN: ${{ github.token }}
+      run: node "$GITHUB_ACTION_PATH/ingest-fallback.mjs"
 
     - name: Upload insider receipt and package footprint artifact
       if: inputs.upload-receipt == 'true'

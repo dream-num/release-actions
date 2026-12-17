@@ -1,13 +1,18 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { gzipSync } from 'node:zlib';
 
 import { buildFootprintObservationDocument, inspectTarballFootprint } from './footprint.mjs';
-import { publishPrepackedTarballs, verifyPublicDependenciesForCandidate } from './publish.mjs';
+import { resolveArtifactDownloadUrl, runArtifactIngestFallback } from './ingest-fallback.mjs';
+import {
+  formatFallbackArtifactName,
+  publishPrepackedTarballs,
+  verifyPublicDependenciesForCandidate,
+} from './publish.mjs';
 import { formatBatchPromotionSummary } from '../promote-npm/batch.mjs';
 
 function makeTarEntry(name, contentBuf) {
@@ -236,4 +241,263 @@ test('formatBatchPromotionSummary renders clickable build provenance links for p
     ACTION_REPO_PRIVATE: 'true',
   });
   assert.doesNotMatch(privateMd, /https:\/\/github\.com\/dream-num\/univer-cli-sdk/u);
+});
+
+test('publishPrepackedTarballs stages remaining tarballs on PUT timeout and ingest-fallback completes via OIDC + full receipt', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'publish-fallback-'));
+  try {
+    const tgzDir = join(root, 'tarballs');
+    await mkdir(tgzDir, { recursive: true });
+
+    const coreManifest = { name: '@demo/core', version: '0.15.2' };
+    const heavyManifest = { name: '@demo/heavy', version: '0.15.2', dependencies: { '@demo/core': '0.15.2' } };
+    const appManifest = { name: '@demo/app', version: '0.15.2', dependencies: { '@demo/heavy': '0.15.2' } };
+
+    const coreTgz = buildTestTgz([['package/package.json', JSON.stringify(coreManifest)]]);
+    const heavyTgz = buildTestTgz([
+      ['package/package.json', JSON.stringify(heavyManifest)],
+      ['package/dist/native.node', 'x'.repeat(2048)],
+    ]);
+    const appTgz = buildTestTgz([['package/package.json', JSON.stringify(appManifest)]]);
+
+    const corePath = join(tgzDir, '01-core.tgz');
+    const heavyPath = join(tgzDir, '02-heavy.tgz');
+    const appPath = join(tgzDir, '03-app.tgz');
+    await writeFile(corePath, coreTgz);
+    await writeFile(heavyPath, heavyTgz);
+    await writeFile(appPath, appTgz);
+
+    const manifests = new Map([
+      [corePath, JSON.stringify(coreManifest)],
+      [heavyPath, JSON.stringify(heavyManifest)],
+      [appPath, JSON.stringify(appManifest)],
+    ]);
+
+    let heavyPutAttempts = 0;
+    const publishResult = await publishPrepackedTarballs(
+      {
+        tarballsDir: 'tarballs',
+        channel: 'candidate',
+        version: '0.15.2',
+        unit: 'exchange-node',
+        workingDirectory: root,
+        token: 'oidc-jwt-step1',
+        repo: 'dream-num/univer-rs',
+        runId: 505,
+        attempt: 1,
+        ref: 'refs/heads/main',
+        commit: 'c'.repeat(40),
+        uploadAttempts: 2,
+        uploadTimeoutMs: 5000,
+        enablePullFallback: true,
+        checkPublicDeps: false,
+      },
+      {
+        exec: (_cmd, args) => manifests.get(args[1]),
+        fetcher: async (url, init) => {
+          if (init.method === 'PUT' && url.endsWith('?dryRun=true')) {
+            return new Response(JSON.stringify({ dryRun: true, ok: true }), { status: 200 });
+          }
+          if (init.method === 'PUT' && url.includes('%40demo%2Fcore')) {
+            return new Response(JSON.stringify({ ok: true }), { status: 201 });
+          }
+          if (init.method === 'PUT' && url.includes('%40demo%2Fheavy')) {
+            heavyPutAttempts += 1;
+            const err = new Error('The operation was aborted due to timeout');
+            err.name = 'TimeoutError';
+            throw err;
+          }
+          if (init.method === 'GET') {
+            return new Response('Not Found', { status: 404 });
+          }
+          throw new Error(`Unexpected request: ${init.method} ${url}`);
+        },
+      },
+    );
+
+    assert.equal(heavyPutAttempts, 2);
+    assert.equal(publishResult.fallbackNeeded, true);
+    assert.equal(publishResult.transport, 'artifact-pull-fallback');
+    assert.equal(publishResult.fallbackArtifactName, 'insider-fallback-505-1-exchange-node');
+    assert.equal(formatFallbackArtifactName(505, 1), 'insider-fallback-505-1');
+    assert.deepEqual(
+      publishResult.fallbackPackages.map((p) => p.name),
+      ['@demo/heavy', '@demo/app'],
+    );
+    // Receipt must not exist on disk yet before ingest completes.
+    await assert.rejects(() => access(publishResult.receiptPath));
+    // Staged tarballs exist in unit-scoped fallbackDir.
+    await access(join(publishResult.fallbackDir, '02-heavy.tgz'));
+    await access(join(publishResult.fallbackDir, '03-app.tgz'));
+
+    const signedDownloadUrl = 'https://pipelinesghubeus1.actions.githubusercontent.com/artifact-download-token';
+    let ingestRequest;
+    const ingestResult = await runArtifactIngestFallback(
+      {
+        planPath: publishResult.fallbackPlanPath,
+        artifactId: '987654321',
+        githubToken: 'ghs_short_lived_token',
+        insiderToken: 'oidc-jwt-step2',
+        repo: 'dream-num/univer-rs',
+      },
+      {
+        fetcher: async (url, init) => {
+          if (url === 'https://api.github.com/repos/dream-num/univer-rs/actions/artifacts/987654321/zip') {
+            assert.equal(init.redirect, 'manual');
+            assert.equal(init.headers.authorization, 'Bearer ghs_short_lived_token');
+            return new Response(null, { status: 302, headers: { location: signedDownloadUrl } });
+          }
+          if (url === 'https://insider-npm-registry.univer.work/-/insider/v1/ingest-artifact') {
+            assert.equal(init.method, 'POST');
+            assert.equal(init.headers.authorization, 'Bearer oidc-jwt-step2');
+            ingestRequest = JSON.parse(init.body);
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                success: true,
+                ingested: ingestRequest.packages.map((p) => ({
+                  name: p.name,
+                  version: p.version,
+                  distTag: p.distTag,
+                  integrity: p.integrity,
+                })),
+              }),
+              { status: 201 },
+            );
+          }
+          throw new Error(`Unexpected ingest fetch: ${url}`);
+        },
+      },
+    );
+
+    assert.equal(ingestResult.transport, 'artifact-pull-fallback');
+    assert.equal(ingestRequest.packages.length, 2);
+    assert.deepEqual(
+      ingestRequest.packages.map((p) => ({
+        name: p.name,
+        version: p.version,
+        distTag: p.distTag,
+        archiveFormat: p.archiveFormat,
+        tarballFileName: p.tarballFileName,
+        downloadUrl: p.downloadUrl,
+      })),
+      [
+        {
+          name: '@demo/heavy',
+          version: '0.15.2',
+          distTag: 'latest',
+          archiveFormat: 'zip',
+          tarballFileName: '02-heavy.tgz',
+          downloadUrl: signedDownloadUrl,
+        },
+        {
+          name: '@demo/app',
+          version: '0.15.2',
+          distTag: 'latest',
+          archiveFormat: 'zip',
+          tarballFileName: '03-app.tgz',
+          downloadUrl: signedDownloadUrl,
+        },
+      ],
+    );
+
+    // Complete Schema 1 receipt written with all 3 packages (strict 7-key contract).
+    const writtenReceipt = JSON.parse(await readFile(publishResult.receiptPath, 'utf8'));
+    assert.deepEqual(Object.keys(writtenReceipt).sort(), [
+      'attempt',
+      'commit',
+      'packages',
+      'ref',
+      'repo',
+      'runId',
+      'schema',
+    ]);
+    assert.deepEqual(
+      writtenReceipt.packages.map((p) => p.name),
+      ['@demo/core', '@demo/heavy', '@demo/app'],
+    );
+
+    // Footprint observation written with artifact-pull-fallback transport and all 3 packages.
+    const writtenFootprint = JSON.parse(await readFile(publishResult.footprintPath, 'utf8'));
+    assert.equal(writtenFootprint.transport, 'artifact-pull-fallback');
+    assert.deepEqual(
+      writtenFootprint.observations.map((o) => o.case),
+      ['@demo/core', '@demo/heavy', '@demo/app'],
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('publishPrepackedTarballs throws transient PUT timeout when enablePullFallback is false', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'publish-no-fallback-'));
+  try {
+    const tgzDir = join(root, 'tarballs');
+    await mkdir(tgzDir, { recursive: true });
+    const manifest = { name: '@demo/heavy', version: '1.0.0' };
+    const tgzPath = join(tgzDir, 'heavy.tgz');
+    await writeFile(tgzPath, buildTestTgz([['package/package.json', JSON.stringify(manifest)]]));
+
+    await assert.rejects(
+      () =>
+        publishPrepackedTarballs(
+          {
+            tarballsDir: 'tarballs',
+            channel: 'candidate',
+            version: '1.0.0',
+            workingDirectory: root,
+            token: 'oidc-jwt',
+            repo: 'dream-num/univer-rs',
+            runId: 101,
+            attempt: 1,
+            ref: 'refs/heads/main',
+            commit: 'd'.repeat(40),
+            uploadAttempts: 1,
+            enablePullFallback: false,
+            checkPublicDeps: false,
+          },
+          {
+            exec: () => JSON.stringify(manifest),
+            fetcher: async (url, init) => {
+              if (init.method === 'PUT' && url.endsWith('?dryRun=true')) {
+                return new Response(JSON.stringify({ ok: true }), { status: 200 });
+              }
+              if (init.method === 'PUT') {
+                const err = new Error('The operation was aborted due to timeout');
+                err.name = 'TimeoutError';
+                throw err;
+              }
+              return new Response('Not Found', { status: 404 });
+            },
+          },
+        ),
+      /timeout/iu,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('resolveArtifactDownloadUrl rejects non-https redirects and non-numeric artifact IDs', async () => {
+  await assert.rejects(
+    () =>
+      resolveArtifactDownloadUrl({
+        repo: 'dream-num/univer-rs',
+        artifactId: 'not-a-number',
+        githubToken: 'tok',
+      }),
+    /Invalid artifact ID/u,
+  );
+  await assert.rejects(
+    () =>
+      resolveArtifactDownloadUrl(
+        {
+          repo: 'dream-num/univer-rs',
+          artifactId: '12345',
+          githubToken: 'tok',
+        },
+        async () => new Response(null, { status: 302, headers: { location: 'http://insecure.invalid/a.zip' } }),
+      ),
+    /missing https location header/u,
+  );
 });
