@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
-import { dirname, resolve } from 'node:path';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { lintWorkflowContent, loadActionSchemas } from './lint.mjs';
+import { lintWorkflowContent, lintWorkflowsDirectory, loadActionSchemas } from './lint.mjs';
 
 const actionsRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -603,4 +605,132 @@ jobs:
     lintWorkflowContent('.github/workflows/sync-insiders.yml', singlePublish, schemas),
     [],
   );
+});
+
+test('lint-release-workflows enforces public-promote-provenance without breaking omitted provenance or multi-job workflows', async () => {
+  const schemas = await loadActionSchemas(actionsRoot);
+
+  const makePromote = ({ runsOn = 'ubuntu-latest', extraWith = '', prepJob = '' } = {}) => `
+name: Promote Public NPM
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: write
+  id-token: write
+jobs:
+${prepJob}  promote:
+    runs-on: ${runsOn}
+    steps:
+      - uses: dream-num/release-actions/promote-npm@v1
+        with:
+          version: 1.0.0
+          mode: submit
+${extraWith}      - uses: dream-num/release-actions/notify-release@v1
+        with:
+          event: public-promote
+          status: success
+          product: demo
+          version: 1.0.0
+`;
+
+  // Omitted provenance is allowed (promote-npm defaults to 'true', e.g. univer-cli)
+  assert.deepEqual(
+    lintWorkflowContent('.github/workflows/promote-public.yml', makePromote(), schemas, { repoPrivate: false }),
+    [],
+  );
+
+  // Explicit provenance: "false" fails in public repos
+  const disabledProv = lintWorkflowContent(
+    '.github/workflows/promote-public.yml',
+    makePromote({ extraWith: '          provenance: "false"\n' }),
+    schemas,
+    { repoPrivate: false },
+  );
+  assert.ok(
+    disabledProv.some((f) => f.rule === 'public-promote-provenance' && f.severity === 'error'),
+    `Expected provenance error, got: ${JSON.stringify(disabledProv)}`,
+  );
+
+  // Self-hosted/spot runner on promote job fails in public repos
+  const spotPromote = lintWorkflowContent(
+    '.github/workflows/promote-public.yml',
+    makePromote({ runsOn: '["spot", "io"]' }),
+    schemas,
+    { repoPrivate: false },
+  );
+  assert.ok(
+    spotPromote.some((f) => f.rule === 'public-promote-provenance' && f.severity === 'error'),
+    `Expected hosted-runner error, got: ${JSON.stringify(spotPromote)}`,
+  );
+
+  // Multi-job workflow: spot prep job + ubuntu-latest promote job MUST pass
+  const multiJobOk = lintWorkflowContent(
+    '.github/workflows/promote-public.yml',
+    makePromote({
+      prepJob: '  prep:\n    runs-on: ["spot", "io"]\n    steps:\n      - run: echo ok\n',
+      runsOn: 'ubuntu-latest',
+    }),
+    schemas,
+    { repoPrivate: false },
+  );
+  assert.deepEqual(multiJobOk, []);
+});
+
+test('lint-release-workflows warns on hand-written pnpm pack and redundant single-unit release-units.json', async () => {
+  const schemas = await loadActionSchemas(actionsRoot);
+  const handwrittenRelease = `
+name: Release
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: pnpm --dir packages/a pack --pack-destination .release
+      - uses: dream-num/release-actions/publish-npm-insider@v1
+        with:
+          tarballs-dir: .release
+          channel: candidate
+          version: 1.0.0
+      - uses: dream-num/release-actions/notify-release@v1
+        with:
+          event: insider-publish
+          status: success
+          product: demo
+          version: 1.0.0
+`;
+
+  const warnFindings = lintWorkflowContent('.github/workflows/release.yml', handwrittenRelease, schemas, {
+    hasReleaseUnits: false,
+    hasPnpmWorkspace: true,
+  });
+  assert.ok(
+    warnFindings.some((f) => f.rule === 'prefer-pack-npm-workspace' && f.severity === 'warn'),
+    `Expected prefer-pack-npm-workspace warn, got: ${JSON.stringify(warnFindings)}`,
+  );
+  assert.equal(warnFindings.filter((f) => f.severity === 'error').length, 0);
+
+  // Directory test with redundant single-unit .github/release-units.json
+  const tmpDir = await mkdtemp(join(tmpdir(), 'lint-wf-single-unit-'));
+  try {
+    await mkdir(join(tmpDir, '.github', 'workflows'), { recursive: true });
+    await writeFile(join(tmpDir, '.github', 'release-units.json'), JSON.stringify({ main_unit: ['packages/*'] }));
+    await writeFile(join(tmpDir, '.github', 'workflows', 'ci.yml'), 'name: CI\non: push\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n');
+    const res = await lintWorkflowsDirectory({ workingDirectory: tmpDir, actionsRoot });
+    assert.ok(
+      res.findings.some((f) => f.rule === 'redundant-single-release-unit' && f.severity === 'warn' && f.file === '.github/release-units.json'),
+      `Expected redundant-single-release-unit warn, got: ${JSON.stringify(res.findings)}`,
+    );
+
+    // Malformed JSON must not crash linter
+    await writeFile(join(tmpDir, '.github', 'release-units.json'), '{not-valid-json');
+    const resBad = await lintWorkflowsDirectory({ workingDirectory: tmpDir, actionsRoot });
+    assert.equal(resBad.findings.length, 0);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
 });
