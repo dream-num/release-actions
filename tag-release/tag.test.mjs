@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {createReleaseTag, parseRemoteTagCommit} from './tag.mjs';
+import {createReleaseTag, createReleaseTagViaApi, parseRemoteTagCommit} from './tag.mjs';
 
 const COMMIT_A = 'a'.repeat(40);
 const COMMIT_B = 'b'.repeat(40);
@@ -51,4 +51,66 @@ test('createReleaseTag fetches missing commit, creates annotated tag, and pushes
 test('createReleaseTag rejects invalid tag names and commit SHAs', () => {
   assert.throws(() => createReleaseTag({tag: 'bad..tag', commit: COMMIT_A}, {git: () => ''}), /Invalid Git tag/);
   assert.throws(() => createReleaseTag({tag: 'kit-v1.0.0', commit: 'not-a-sha'}, {git: () => ''}), /Invalid 40-hex commit/);
+});
+
+function mockResp(status, body) {
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    text: async () => (typeof body === 'string' ? body : JSON.stringify(body)),
+  };
+}
+
+test('createReleaseTagViaApi is idempotent when existing annotated tag points to target commit', async () => {
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({url, method: init?.method || 'GET'});
+    if (url.endsWith('/git/ref/tags/v1.7.0-alpha.2-sec.1')) {
+      return mockResp(200, {object: {type: 'tag', sha: 'c'.repeat(40)}});
+    }
+    if (url.endsWith(`/git/tags/${'c'.repeat(40)}`)) {
+      return mockResp(200, {object: {type: 'commit', sha: COMMIT_A}});
+    }
+    return mockResp(500, 'unexpected');
+  };
+  const res = await createReleaseTagViaApi(
+    {tag: 'v1.7.0-alpha.2-sec.1', commit: COMMIT_A, repository: 'dream-num/universer', token: 'tok'},
+    {fetchImpl},
+  );
+  assert.deepEqual(res, {status: 'existing', tag: 'v1.7.0-alpha.2-sec.1', commit: COMMIT_A});
+  assert.equal(calls.length, 2);
+});
+
+test('createReleaseTagViaApi fails closed when existing tag points to a different commit', async () => {
+  const fetchImpl = async (url) => {
+    if (url.endsWith('/git/ref/tags/v1.7.0')) {
+      return mockResp(200, {object: {type: 'commit', sha: COMMIT_B}});
+    }
+    return mockResp(500, 'unexpected');
+  };
+  await assert.rejects(
+    () => createReleaseTagViaApi({tag: 'v1.7.0', commit: COMMIT_A, repository: 'dream-num/universer', token: 'tok'}, {fetchImpl}),
+    /already exists on "dream-num\/universer" pointing to/,
+  );
+});
+
+test('createReleaseTagViaApi verifies commit, creates annotated tag object, and pushes ref without checkout', async () => {
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({url, method: init?.method || 'GET', body: init?.body ? JSON.parse(init.body) : null});
+    if (url.endsWith('/git/ref/tags/v1.7.0-alpha.2-sec.1')) return mockResp(404, {message: 'Not Found'});
+    if (url.endsWith(`/git/commits/${COMMIT_A}`)) return mockResp(200, {sha: COMMIT_A});
+    if (url.endsWith('/git/tags') && init?.method === 'POST') return mockResp(201, {sha: 'd'.repeat(40)});
+    if (url.endsWith('/git/refs') && init?.method === 'POST') return mockResp(201, {ref: 'refs/tags/v1.7.0-alpha.2-sec.1'});
+    return mockResp(500, 'unexpected');
+  };
+  const res = await createReleaseTagViaApi(
+    {tag: 'v1.7.0-alpha.2-sec.1', commit: COMMIT_A, repository: 'dream-num/universer', token: 'tok'},
+    {fetchImpl, now: () => '2026-12-18T00:00:00.000Z'},
+  );
+  assert.deepEqual(res, {status: 'created', tag: 'v1.7.0-alpha.2-sec.1', commit: COMMIT_A});
+  assert.equal(calls.length, 4);
+  assert.equal(calls[2].body.object, COMMIT_A);
+  assert.equal(calls[3].body.ref, 'refs/tags/v1.7.0-alpha.2-sec.1');
+  assert.equal(calls[3].body.sha, 'd'.repeat(40));
 });
