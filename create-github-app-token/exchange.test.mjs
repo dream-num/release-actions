@@ -10,6 +10,7 @@ import { promisify } from 'node:util';
 import {
   DEFAULT_AUDIENCE,
   exchangeGithubAppToken,
+  parsePermissionsInput,
   revokeGithubAppToken,
   validateHttpsUrl,
   writeGithubEnvFile,
@@ -729,4 +730,54 @@ globalThis.fetch = async (url, init) => {
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('parsePermissionsInput parses multiline YAML, ignores comments, and fails closed on invalid input', () => {
+  assert.equal(parsePermissionsInput(''), undefined);
+  assert.equal(parsePermissionsInput('   \n# comment\n'), undefined);
+  assert.deepEqual(
+    parsePermissionsInput(`
+      # minimal permissions
+      contents: write
+      pull_requests: "read" # inline comment
+    `),
+    { contents: 'write', pull_requests: 'read' },
+  );
+  assert.throws(() => parsePermissionsInput('contents: admin'), /level must be "read" or "write"/u);
+  assert.throws(() => parsePermissionsInput('contents: read\ncontents: write'), /duplicate scope/u);
+  assert.throws(() => parsePermissionsInput('not-a-mapping'), /expected "scope: read\|write"/u);
+});
+
+test('exchangeGithubAppToken sends JSON permissions body when permissions input is provided', async () => {
+  let capturedInit = null;
+  const fetcher = async (url, init) => {
+    if (String(url).startsWith('https://token.actions.githubusercontent.com/')) {
+      return new Response(JSON.stringify({ value: 'oidc-jwt-123' }), { status: 200 });
+    }
+    capturedInit = init;
+    return new Response(
+      JSON.stringify({
+        token: 'ghs_downscoped_tok',
+        expiresAt: '2026-12-18T13:00:00Z',
+        repository: 'dream-num/univerkit',
+      }),
+      { status: 200 },
+    );
+  };
+
+  const result = await exchangeGithubAppToken({
+    tokenEndpoint: 'https://broker.example.com/oidc/github-token',
+    permissions: 'contents: read\npull_requests: write',
+    env: {
+      ACTIONS_ID_TOKEN_REQUEST_URL: 'https://token.actions.githubusercontent.com/oidc',
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'req-tok',
+    },
+    fetcher,
+  });
+
+  assert.equal(result.token, 'ghs_downscoped_tok');
+  assert.equal(capturedInit.headers['content-type'], 'application/json');
+  assert.deepEqual(JSON.parse(capturedInit.body), {
+    permissions: { contents: 'read', pull_requests: 'write' },
+  });
 });

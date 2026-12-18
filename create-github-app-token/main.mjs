@@ -1,6 +1,7 @@
 import {
   DEFAULT_AUDIENCE,
   exchangeGithubAppToken,
+  parsePermissionsInput,
   validateHttpsUrl,
   writeGithubEnvFile,
 } from './exchange.mjs';
@@ -8,6 +9,7 @@ import {
 try {
   const tokenEndpoint = (process.env['INPUT_TOKEN-ENDPOINT'] ?? '').trim();
   const audience = (process.env['INPUT_AUDIENCE'] ?? '').trim() || DEFAULT_AUDIENCE;
+  const permissions = parsePermissionsInput(process.env['INPUT_PERMISSIONS'] ?? '');
   const revoke = (process.env['INPUT_REVOKE'] ?? 'true').trim().toLowerCase();
   const githubApiUrl = (process.env['INPUT_GITHUB-API-URL'] ?? '').trim() || 'https://api.github.com';
 
@@ -19,6 +21,7 @@ try {
   const result = await exchangeGithubAppToken({
     tokenEndpoint,
     audience,
+    permissions,
     env: process.env,
     onOidcToken: (oidcToken) => {
       process.stdout.write(`::add-mask::${oidcToken}\n`);
