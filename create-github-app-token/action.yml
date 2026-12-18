@@ -9,7 +9,7 @@ inputs:
     required: false
     default: 'spot-runner-public-token-broker'
   permissions:
-    description: Optional multiline YAML mapping of requested permissions (e.g. "contents: write"). Server enforces policy ceiling.
+    description: 'Optional multiline YAML mapping of requested permissions (e.g. "contents: write"). Server enforces policy ceiling.'
     required: false
     default: ''
   revoke:
