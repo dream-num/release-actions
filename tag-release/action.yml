@@ -12,13 +12,21 @@ inputs:
     required: false
     default: ''
   remote:
-    description: Git remote name to push the tag to.
+    description: Git remote name to push the tag to (local git mode only).
     required: false
     default: origin
   working-directory:
-    description: Repository working directory.
+    description: Repository working directory (local git mode only).
     required: false
     default: '.'
+  github-token:
+    description: Optional GitHub token; when provided, creates/verifies the immutable annotated tag via GitHub REST API without requiring a local git checkout.
+    required: false
+    default: ''
+  repository:
+    description: Target owner/repo for GitHub REST API mode (defaults to current github.repository).
+    required: false
+    default: ''
 outputs:
   status:
     description: Result status ("created" or "existing").
@@ -40,4 +48,7 @@ runs:
         TAG_MESSAGE: ${{ inputs.message }}
         TAG_REMOTE: ${{ inputs.remote }}
         TAG_WORKDIR: ${{ inputs.working-directory }}
+        TAG_GITHUB_TOKEN: ${{ inputs.github-token }}
+        TAG_REPOSITORY: ${{ inputs.repository || github.repository }}
+        GITHUB_API_URL: ${{ github.api_url }}
       run: node "${{ github.action_path }}/tag.mjs"
