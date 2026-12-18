@@ -74,9 +74,59 @@ export function validateHttpsUrl(rawUrl, label = 'URL') {
   return parsed.href;
 }
 
+export function parsePermissionsInput(raw) {
+  if (raw == null) return undefined;
+  if (typeof raw === 'object' && !Array.isArray(raw)) {
+    const out = {};
+    for (const [k, v] of Object.entries(raw)) {
+      const scope = String(k).trim();
+      const level = String(v ?? '').trim();
+      if (!/^[a-z][a-z0-9_-]*$/u.test(scope)) {
+        throw new Error(`permissions: invalid scope "${scope}"`);
+      }
+      if (level !== 'read' && level !== 'write') {
+        throw new Error(`permissions.${scope}: level must be "read" or "write"`);
+      }
+      out[scope] = level;
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  }
+  if (typeof raw !== 'string') {
+    throw new Error('permissions must be a multiline YAML string or object');
+  }
+  const lines = raw.split(/\r?\n/u);
+  const out = {};
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const colonIdx = line.indexOf(':');
+    if (colonIdx <= 0) {
+      throw new Error(`permissions: expected "scope: read|write", got "${line.slice(0, 60)}"`);
+    }
+    const scope = line.slice(0, colonIdx).trim();
+    const level = line
+      .slice(colonIdx + 1)
+      .replace(/\s+#.*$/u, '')
+      .trim()
+      .replace(/^['"]|['"]$/gu, '');
+    if (!/^[a-z][a-z0-9_-]*$/u.test(scope)) {
+      throw new Error(`permissions: invalid scope "${scope}"`);
+    }
+    if (level !== 'read' && level !== 'write') {
+      throw new Error(`permissions.${scope}: level must be "read" or "write"`);
+    }
+    if (Object.prototype.hasOwnProperty.call(out, scope)) {
+      throw new Error(`permissions: duplicate scope "${scope}"`);
+    }
+    out[scope] = level;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 export async function exchangeGithubAppToken({
   tokenEndpoint,
   audience = DEFAULT_AUDIENCE,
+  permissions,
   env = process.env,
   fetcher = fetch,
   timeoutMs = 30_000,
@@ -86,6 +136,7 @@ export async function exchangeGithubAppToken({
   sleep = defaultSleep,
 } = {}) {
   const endpointUrl = validateHttpsUrl(tokenEndpoint, 'token-endpoint');
+  const parsedPermissions = parsePermissionsInput(permissions);
   const resolvedAudience =
     typeof audience === 'string' && audience.trim() ? audience.trim() : DEFAULT_AUDIENCE;
   const attempts = Math.max(1, Math.floor(Number(maxAttempts) || 1));
@@ -99,15 +150,20 @@ export async function exchangeGithubAppToken({
   });
   onOidcToken?.(oidcToken);
 
+  const requestHeaders = {
+    authorization: `Bearer ${oidcToken}`,
+    accept: 'application/json',
+    ...(parsedPermissions ? { 'content-type': 'application/json' } : {}),
+  };
+  const requestBody = parsedPermissions ? JSON.stringify({ permissions: parsedPermissions }) : undefined;
+
   let res;
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     try {
       res = await fetcher(endpointUrl, {
         method: 'POST',
-        headers: {
-          authorization: `Bearer ${oidcToken}`,
-          accept: 'application/json',
-        },
+        headers: requestHeaders,
+        ...(requestBody !== undefined ? { body: requestBody } : {}),
         redirect: 'error',
         signal: AbortSignal.timeout(timeoutMs),
       });

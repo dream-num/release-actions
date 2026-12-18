@@ -8,6 +8,10 @@ inputs:
     description: OIDC JWT audience expected by the token endpoint.
     required: false
     default: 'spot-runner-public-token-broker'
+  permissions:
+    description: 'Optional multiline YAML mapping of requested permissions (e.g. "contents: write"). Server enforces policy ceiling.'
+    required: false
+    default: ''
   revoke:
     description: Automatically revoke the minted installation token in the post-job step.
     required: false
