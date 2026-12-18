@@ -29,6 +29,29 @@ const RELEASE_ACTIONS_USES_RE =
 const FORBIDDEN_PUBLIC_PR_TOKEN_RE =
   /\b(?:github(?:\.token|\[\s*['"]token['"]\s*\])|secrets(?:\.[A-Za-z0-9_]+|\[\s*['"][A-Za-z0-9_]+['"]\s*\]))/iu;
 const YAML_BLOCK_SCALAR_RE = /^[|>](?:[+-]?\d*|\d*[+-]?)$/u;
+const GITHUB_HOSTED_RUNNER_RE = /^(?:ubuntu|macos|windows)(?:-[A-Za-z0-9._-]+)?$/iu;
+const SELF_HOSTED_RUNNER_RE = /^(?:self-hosted|spot)$/iu;
+const HANDWRITTEN_PNPM_PACK_RE = /\bpnpm\b[^\n]*\bpack\b/u;
+
+function parseInlineRunsOnLabels(rawValue) {
+  const trimmed = rawValue.trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+    return trimmed
+      .slice(1, -1)
+      .split(',')
+      .map((s) => s.trim().replace(/^['"]|['"]$/gu, ''))
+      .filter(Boolean);
+  }
+  return [trimmed.replace(/^['"]|['"]$/gu, '')].filter(Boolean);
+}
+
+function isGithubHostedRunsOn(labels) {
+  if (!labels || labels.length === 0) return true;
+  if (labels.some((l) => /\$\{\{/u.test(l))) return true;
+  if (labels.some((l) => SELF_HOSTED_RUNNER_RE.test(l))) return false;
+  return labels.some((l) => GITHUB_HOSTED_RUNNER_RE.test(l));
+}
 
 function stripTrailingComment(line) {
   let inSingle = false;
@@ -113,7 +136,12 @@ export async function loadActionSchemas(actionsRoot) {
   return schemas;
 }
 
-export function lintWorkflowContent(relPath, content, schemas, { repoPrivate } = {}) {
+export function lintWorkflowContent(
+  relPath,
+  content,
+  schemas,
+  { repoPrivate, hasReleaseUnits = false, hasPnpmWorkspace = true } = {},
+) {
   const findings = [];
   const lines = content.split(/\r?\n/u);
   const allowNoNotify = /lint-release-workflows\s*:\s*allow-no-notify/u.test(content);
@@ -124,13 +152,69 @@ export function lintWorkflowContent(relPath, content, schemas, { repoPrivate } =
   let firstReleasePublishLine = 0;
   let usesNotifyRelease = false;
   let usesSyncInsidersLine = 0;
+  let usesPublishInsiderLine = 0;
+  let publishInsiderPassesUnit = false;
+  let usesPackNpmWorkspace = false;
+  let handwrittenPnpmPackLine = 0;
   const reusableReleaseCallLines = [];
+
+  // Job-level runs-on tracking for accurate per-job provenance runner validation.
+  let inJobs = false;
+  let jobsIndent = -1;
+  let jobKeyIndent = -1;
+  let currentJobRunsOn = [];
+  let inRunsOnList = false;
+  let runsOnIndent = -1;
 
   for (let i = 0; i < lines.length; i += 1) {
     const raw = lines[i];
     const code = stripTrailingComment(raw);
     const trimmed = code.trim();
     if (!trimmed) continue;
+    const indent = indentOf(code);
+
+    if (inRunsOnList) {
+      if (indent > runsOnIndent && trimmed.startsWith('-')) {
+        const item = trimmed.slice(1).trim().replace(/^['"]|['"]$/gu, '');
+        if (item) currentJobRunsOn.push(item);
+        continue;
+      }
+      inRunsOnList = false;
+    }
+
+    if (indent === 0 && /^jobs\s*:\s*$/u.test(trimmed)) {
+      inJobs = true;
+      jobsIndent = 0;
+      jobKeyIndent = -1;
+      currentJobRunsOn = [];
+    } else if (inJobs && indent <= jobsIndent) {
+      inJobs = false;
+      jobKeyIndent = -1;
+      currentJobRunsOn = [];
+    } else if (inJobs) {
+      if (jobKeyIndent === -1 && indent > jobsIndent && /^[A-Za-z0-9_.-]+\s*:\s*$/u.test(trimmed)) {
+        jobKeyIndent = indent;
+        currentJobRunsOn = [];
+      } else if (indent === jobKeyIndent && /^[A-Za-z0-9_.-]+\s*:\s*$/u.test(trimmed)) {
+        currentJobRunsOn = [];
+      } else if (jobKeyIndent !== -1 && indent > jobKeyIndent) {
+        const runsOnMatch = /^runs-on\s*:\s*(.*)$/u.exec(trimmed);
+        if (runsOnMatch) {
+          const rhs = runsOnMatch[1].trim();
+          if (rhs) {
+            currentJobRunsOn = parseInlineRunsOnLabels(rhs);
+          } else {
+            currentJobRunsOn = [];
+            inRunsOnList = true;
+            runsOnIndent = indent;
+          }
+        }
+      }
+    }
+
+    if (handwrittenPnpmPackLine === 0 && HANDWRITTEN_PNPM_PACK_RE.test(code)) {
+      handwrittenPnpmPackLine = i + 1;
+    }
 
     if (/\bid-token\s*:\s*write\b/u.test(trimmed)) {
       hasIdTokenWrite = true;
@@ -314,6 +398,14 @@ export function lintWorkflowContent(relPath, content, schemas, { repoPrivate } =
       }
     }
 
+    if (actionName === 'pack-npm-workspace') {
+      usesPackNpmWorkspace = true;
+    }
+    if (actionName === 'publish-npm-insider') {
+      if (usesPublishInsiderLine === 0) usesPublishInsiderLine = usesLine;
+      if (providedInputs.has('unit')) publishInsiderPassesUnit = true;
+    }
+
     // Validate promote-npm submit workflow filename matches assertPublishContext (promote-*.yml)
     if (actionName === 'promote-npm') {
       const rawMode = providedInputs.get('mode')?.value ?? '';
@@ -326,6 +418,33 @@ export function lintWorkflowContent(relPath, content, schemas, { repoPrivate } =
           severity: 'error',
           message: `Workflow "${relPath}" calls dream-num/release-actions/promote-npm without explicit "mode: validate"; filename must match "promote-*.yml" to satisfy assertPublishContext`,
         });
+      }
+
+      // Public repos submitting to npmjs must not disable provenance and must run on GitHub-hosted runners.
+      const isSubmitLike = normalizedMode !== '' && normalizedMode !== 'validate';
+      if (repoPrivate === false && isSubmitLike) {
+        const provInput = providedInputs.get('provenance');
+        if (provInput) {
+          const normalizedProv = provInput.value.replace(/^['"]|['"]$/gu, '').trim().toLowerCase();
+          if (normalizedProv !== 'true' && !/\$\{\{/u.test(normalizedProv)) {
+            findings.push({
+              file: relPath,
+              line: provInput.line,
+              rule: 'public-promote-provenance',
+              severity: 'error',
+              message: `Public repository workflow "${relPath}" must not disable SLSA provenance on promote-npm (got provenance: "${normalizedProv}"); set provenance: "true" or omit it to use the default`,
+            });
+          }
+        }
+        if (currentJobRunsOn.length > 0 && !isGithubHostedRunsOn(currentJobRunsOn)) {
+          findings.push({
+            file: relPath,
+            line: usesLine,
+            rule: 'public-promote-provenance',
+            severity: 'error',
+            message: `Public repository workflow "${relPath}" calls promote-npm in submit mode on non-GitHub-hosted runner [${currentJobRunsOn.join(', ')}]; use a GitHub-hosted runner (e.g. ubuntu-latest) for npm OIDC provenance`,
+          });
+        }
       }
     }
 
@@ -400,6 +519,23 @@ export function lintWorkflowContent(relPath, content, schemas, { repoPrivate } =
     });
   }
 
+  if (
+    usesPublishInsiderLine > 0 &&
+    !usesPackNpmWorkspace &&
+    !publishInsiderPassesUnit &&
+    !hasReleaseUnits &&
+    hasPnpmWorkspace &&
+    handwrittenPnpmPackLine > 0
+  ) {
+    findings.push({
+      file: relPath,
+      line: handwrittenPnpmPackLine,
+      rule: 'prefer-pack-npm-workspace',
+      severity: 'warn',
+      message: `Workflow "${relPath}" runs a hand-written "pnpm pack" step before publish-npm-insider; single/fixed pnpm workspaces should prefer dream-num/release-actions/pack-npm-workspace@v1 for zero-JS workspace packing`,
+    });
+  }
+
   return findings;
 }
 
@@ -428,11 +564,52 @@ export async function lintWorkflowsDirectory({
   }
 
   const findings = [];
+  let hasReleaseUnits = false;
+  try {
+    const rawUnits = await readFile(join(root, '.github', 'release-units.json'), 'utf8');
+    hasReleaseUnits = true;
+    const parsedUnits = JSON.parse(rawUnits);
+    const unitsObj =
+      parsedUnits && typeof parsedUnits === 'object' && !Array.isArray(parsedUnits)
+        ? parsedUnits.units && typeof parsedUnits.units === 'object' && !Array.isArray(parsedUnits.units)
+          ? parsedUnits.units
+          : parsedUnits
+        : null;
+    if (unitsObj && Object.keys(unitsObj).length === 1) {
+      findings.push({
+        file: '.github/release-units.json',
+        line: 1,
+        rule: 'redundant-single-release-unit',
+        severity: 'warn',
+        message:
+          '.github/release-units.json defines only 1 release unit; fixed-version workspaces can remove it and let bump-npm-versions@v1 / pack-npm-workspace@v1 discover packages from pnpm-workspace.yaml automatically',
+      });
+    }
+  } catch (error) {
+    if (error?.code !== 'ENOENT') {
+      // Ignore malformed JSON here; release-units schema validation belongs to bump-npm-versions.
+    }
+  }
+
+  let hasPnpmWorkspace = false;
+  try {
+    await readFile(join(root, 'pnpm-workspace.yaml'), 'utf8');
+    hasPnpmWorkspace = true;
+  } catch {
+    hasPnpmWorkspace = false;
+  }
+
   for (const file of files) {
     const absPath = join(absWorkflowsDir, file);
     const relPath = relative(root, absPath);
     const content = await readFile(absPath, 'utf8');
-    findings.push(...lintWorkflowContent(relPath, content, schemas, { repoPrivate }));
+    findings.push(
+      ...lintWorkflowContent(relPath, content, schemas, {
+        repoPrivate,
+        hasReleaseUnits,
+        hasPnpmWorkspace,
+      }),
+    );
   }
 
   return { filesChecked: files.length, findings };
