@@ -39,20 +39,22 @@ async function expandJsonFiles(paths) {
   return files;
 }
 
+const PROMOTED_PACKAGE_STATUSES = new Set(['submitted', 'reused', 'published']);
+
 export async function collectPackagesToVerify({ batchResultPaths = [], packagesJson = '' }) {
   const byKey = new Map();
-  let inferredVersion = '';
+  const inferredVersions = new Set();
 
   const files = await expandJsonFiles(batchResultPaths);
   for (const file of files) {
     const parsed = JSON.parse(await readFile(file, 'utf8'));
-    if (!inferredVersion && typeof parsed?.version === 'string' && parsed.version.trim()) {
-      inferredVersion = parsed.version.trim();
-    }
+    if (parsed?.mode === 'validate') continue;
     const list = Array.isArray(parsed?.packages) ? parsed.packages : [];
+    let addedFromFile = false;
     for (const pkg of list) {
       if (!pkg?.name || !pkg?.version) continue;
-      if (pkg.status === 'not_attempted' || pkg.status === 'failed_or_unknown') continue;
+      if (!PROMOTED_PACKAGE_STATUSES.has(pkg.status)) continue;
+      addedFromFile = true;
       const key = `${pkg.name}@${pkg.version}`;
       if (!byKey.has(key)) {
         byKey.set(key, {
@@ -62,7 +64,11 @@ export async function collectPackagesToVerify({ batchResultPaths = [], packagesJ
         });
       }
     }
+    if (addedFromFile && typeof parsed?.version === 'string' && parsed.version.trim()) {
+      inferredVersions.add(parsed.version.trim());
+    }
   }
+  const inferredVersion = inferredVersions.size === 1 ? [...inferredVersions][0] : '';
 
   if (packagesJson && packagesJson.trim()) {
     const list = JSON.parse(packagesJson);
