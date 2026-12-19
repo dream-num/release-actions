@@ -814,4 +814,161 @@ jobs:
     ),
     `Expected OIDC permission error for finalize-public-promotion, got: ${JSON.stringify(missingOidc)}`,
   );
+
+  // Per-job OIDC check: promote has id-token: write, finalize forgot it -> must fail
+  const jobMissingOidc = `
+name: Promote Public NPM
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+      id-token: write
+    steps:
+      - uses: dream-num/release-actions/promote-npm@v1
+        with:
+          version: 1.0.0
+          mode: submit
+          skip-retire: "true"
+      - uses: dream-num/release-actions/notify-release@v1
+        with:
+          event: public-promote
+          status: success
+          product: demo
+          version: 1.0.0
+  finalize:
+    needs: promote
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    steps:
+      - uses: dream-num/release-actions/finalize-public-promotion@v1
+        with:
+          batch-result-paths: .promotion/evidence
+`;
+  const perJobOidcFindings = lintWorkflowContent('.github/workflows/promote-public.yml', jobMissingOidc, schemas);
+  assert.ok(
+    perJobOidcFindings.some(
+      (f) => f.rule === 'release-actions-oidc-permission' && /finalize-public-promotion/u.test(f.message),
+    ),
+    `Expected per-job OIDC permission error on finalize, got: ${JSON.stringify(perJobOidcFindings)}`,
+  );
+
+  // Job-level permissions overriding workflow-level id-token: write -> must fail
+  const overrideDropOidc = `
+name: Promote Public NPM
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+  id-token: write
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: dream-num/release-actions/promote-npm@v1
+        with:
+          version: 1.0.0
+          mode: submit
+          skip-retire: "true"
+      - uses: dream-num/release-actions/notify-release@v1
+        with:
+          event: public-promote
+          status: success
+          product: demo
+          version: 1.0.0
+  finalize:
+    needs: promote
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    steps:
+      - uses: dream-num/release-actions/finalize-public-promotion@v1
+        with:
+          batch-result-paths: .promotion/evidence
+`;
+  const overrideFindings = lintWorkflowContent('.github/workflows/promote-public.yml', overrideDropOidc, schemas);
+  assert.ok(
+    overrideFindings.some(
+      (f) => f.rule === 'release-actions-oidc-permission' && /finalize-public-promotion/u.test(f.message),
+    ),
+    `Expected OIDC error when finalize overrides workflow permissions without id-token: write, got: ${JSON.stringify(overrideFindings)}`,
+  );
+
+  // finalize-public-promotion with retire-insider: 'false' does NOT satisfy promote-npm-decouple-finalize
+  const retireDisabled = `
+name: Promote Public NPM
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+  id-token: write
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: dream-num/release-actions/promote-npm@v1
+        with:
+          version: 1.0.0
+          mode: submit
+          skip-retire: "true"
+      - uses: dream-num/release-actions/notify-release@v1
+        with:
+          event: public-promote
+          status: success
+          product: demo
+          version: 1.0.0
+  finalize:
+    needs: promote
+    runs-on: ubuntu-latest
+    steps:
+      - uses: dream-num/release-actions/finalize-public-promotion@v1
+        with:
+          batch-result-paths: .promotion/evidence
+          retire-insider: "false"
+`;
+  const retireDisabledFindings = lintWorkflowContent('.github/workflows/promote-public.yml', retireDisabled, schemas);
+  assert.ok(
+    retireDisabledFindings.some((f) => f.rule === 'promote-npm-decouple-finalize'),
+    `Expected promote-npm-decouple-finalize error when retire-insider is false, got: ${JSON.stringify(retireDisabledFindings)}`,
+  );
+
+  // notify-release with status: ${{ job.status }} and unconditional static summary -> must fail
+  const badSummary = `
+name: Finalize
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  id-token: write
+jobs:
+  finalize:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: dream-num/release-actions/notify-release@v1
+        with:
+          event: public-promote
+          status: \${{ job.status }}
+          product: demo
+          version: 1.0.0
+          summary: "Confirmed visible on public npm (\${{ steps.finalize.outputs.verified-count || '0' }} packages)"
+`;
+  const badSummaryFindings = lintWorkflowContent('.github/workflows/finalize.yml', badSummary, schemas);
+  assert.ok(
+    badSummaryFindings.some((f) => f.rule === 'notify-release-conditional-summary' && f.severity === 'error'),
+    `Expected notify-release-conditional-summary error, got: ${JSON.stringify(badSummaryFindings)}`,
+  );
+
+  const goodSummary = badSummary.replace(
+    'summary: "Confirmed visible on public npm (${{ steps.finalize.outputs.verified-count || \'0\' }} packages)"',
+    'summary: "${{ job.status == \'success\' && format(\'Confirmed visible on public npm ({0} packages)\', steps.finalize.outputs.verified-count || \'0\') || \'\' }}"',
+  );
+  assert.deepEqual(lintWorkflowContent('.github/workflows/finalize.yml', goodSummary, schemas), []);
 });

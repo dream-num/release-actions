@@ -46,6 +46,61 @@ test('collectPackagesToVerify merges batch result files, skips unattempted, and 
   }
 });
 
+test('collectPackagesToVerify skips validate-mode files and non-promoted statuses, and clears ambiguous inferredVersion', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'finalize-allowlist-'));
+  try {
+    await writeFile(
+      join(dir, 'batch-result-dryrun.json'),
+      JSON.stringify({
+        mode: 'validate',
+        version: '9.9.9',
+        packages: [
+          { name: '@demo/dryrun', version: '9.9.9', integrity: 'sha512-dry', status: 'submitted' },
+        ],
+      }),
+    );
+    await writeFile(
+      join(dir, 'batch-result-failed.json'),
+      JSON.stringify({
+        mode: 'submit',
+        version: '1.0.0',
+        packages: [
+          { name: '@demo/validated-only', version: '1.0.0', status: 'validated' },
+          { name: '@demo/attempting', version: '1.0.0', status: 'attempting' },
+          { name: '@demo/failed', version: '1.0.0', status: 'failed_or_unknown' },
+        ],
+      }),
+    );
+    await writeFile(
+      join(dir, 'batch-result-ok-1.json'),
+      JSON.stringify({
+        mode: 'submit',
+        version: '1.0.0',
+        packages: [{ name: '@demo/ok1', version: '1.0.0', integrity: 'sha512-1', status: 'submitted' }],
+      }),
+    );
+    await writeFile(
+      join(dir, 'batch-result-ok-2.json'),
+      JSON.stringify({
+        mode: 'submit',
+        version: '2.0.0',
+        packages: [{ name: '@demo/ok2', version: '2.0.0', integrity: 'sha512-2', status: 'reused' }],
+      }),
+    );
+
+    const { packages, inferredVersion } = await collectPackagesToVerify({
+      batchResultPaths: [dir],
+    });
+    assert.equal(inferredVersion, '');
+    assert.deepEqual(packages, [
+      { name: '@demo/ok1', version: '1.0.0', integrity: 'sha512-1' },
+      { name: '@demo/ok2', version: '2.0.0', integrity: 'sha512-2' },
+    ]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('waitForPublicVisibility polls until all packages appear with matching integrity', async () => {
   let pollCount = 0;
   let clock = 0;

@@ -86,7 +86,7 @@
      edge visibility have non-deterministic latency), and internal Insider
      packages must only be retired once packages are externally visible on
      `registry.npmjs.org` with matching SHA-512 integrity.
-  4. Persists `.promotion/batch/batch-result.json` with full provenance
+  4. Persists `$RUNNER_TEMP/promotion-batch/batch-result*.json` with full provenance
      (`sourceRepo`, `sourcePrivate`, `runId`, `attempt`, `commit`, `ref`,
      `version`, `distTag`) on both success and failure so the uploaded evidence
      artifact matches `outputs.report`. Job Summary redacts source repository
@@ -132,7 +132,7 @@
 ## Test and review
 Run all unit tests locally with:
 ```bash
-node --test _shared/*.test.mjs create-github-app-token/*.test.mjs promote-npm/*.test.mjs publish-npm-insider/*.test.mjs bump-npm-versions/*.test.mjs tag-release/*.test.mjs sync-public-sdk/*.test.mjs sync-insiders-sdk/*.test.mjs notify-release/*.test.mjs detect-changed-targets/*.test.mjs lint-release-workflows/*.test.mjs
+node --test _shared/*.test.mjs create-github-app-token/*.test.mjs promote-npm/*.test.mjs finalize-public-promotion/*.test.mjs publish-npm-insider/*.test.mjs bump-npm-versions/*.test.mjs tag-release/*.test.mjs sync-public-sdk/*.test.mjs sync-insiders-sdk/*.test.mjs notify-release/*.test.mjs detect-changed-targets/*.test.mjs lint-release-workflows/*.test.mjs
 ```
 Do not call a live registry to validate npm behavior. Never move released tags
 without an explicit request.

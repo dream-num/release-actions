@@ -147,9 +147,8 @@ export function lintWorkflowContent(
   const lines = content.split(/\r?\n/u);
   const allowNoNotify = /lint-release-workflows\s*:\s*allow-no-notify/u.test(content);
 
-  let usesOidcActionLine = 0;
-  let usesOidcActionName = '';
-  let hasIdTokenWrite = false;
+  let workflowIdTokenWrite = false;
+  let inWorkflowPermissions = false;
   let firstReleasePublishLine = 0;
   let usesNotifyRelease = false;
   let usesSyncInsidersLine = 0;
@@ -161,13 +160,46 @@ export function lintWorkflowContent(
   let usesFinalizePublicPromotion = false;
   const reusableReleaseCallLines = [];
 
-  // Job-level runs-on tracking for accurate per-job provenance runner validation.
+  // Job-level runs-on & permissions tracking for accurate per-job provenance and OIDC validation.
   let inJobs = false;
   let jobsIndent = -1;
   let jobKeyIndent = -1;
   let currentJobRunsOn = [];
   let inRunsOnList = false;
   let runsOnIndent = -1;
+  let currentJobHasPermissions = false;
+  let inJobPermissions = false;
+  let jobPermissionsIndent = -1;
+  let currentJobIdTokenWrite = false;
+  let currentJobOidcCalls = [];
+
+  const flushJobOidcChecks = () => {
+    if (currentJobOidcCalls.length === 0) return;
+    const effectiveIdTokenWrite = currentJobHasPermissions
+      ? currentJobIdTokenWrite
+      : workflowIdTokenWrite;
+    if (!effectiveIdTokenWrite) {
+      for (const { line, actionName } of currentJobOidcCalls) {
+        findings.push({
+          file: relPath,
+          line,
+          rule: 'release-actions-oidc-permission',
+          severity: 'error',
+          message: `Workflow "${relPath}" calls dream-num/release-actions/${actionName} without effective "id-token: write" permission on that job`,
+        });
+      }
+    }
+    currentJobOidcCalls = [];
+  };
+
+  const resetJobState = () => {
+    flushJobOidcChecks();
+    currentJobRunsOn = [];
+    currentJobHasPermissions = false;
+    inJobPermissions = false;
+    jobPermissionsIndent = -1;
+    currentJobIdTokenWrite = false;
+  };
 
   for (let i = 0; i < lines.length; i += 1) {
     const raw = lines[i];
@@ -185,21 +217,53 @@ export function lintWorkflowContent(
       inRunsOnList = false;
     }
 
+    if (inWorkflowPermissions) {
+      if (indent > 0) {
+        if (/\bid-token\s*:\s*write\b/u.test(trimmed)) {
+          workflowIdTokenWrite = true;
+        }
+      } else {
+        inWorkflowPermissions = false;
+      }
+    }
+
+    if (indent === 0 && /^permissions\s*:/u.test(trimmed)) {
+      const rhs = trimmed.replace(/^permissions\s*:\s*/u, '').trim();
+      if (rhs === 'write-all') {
+        workflowIdTokenWrite = true;
+      } else if (rhs === '') {
+        inWorkflowPermissions = true;
+      } else if (/\bid-token\s*:\s*write\b/u.test(rhs)) {
+        workflowIdTokenWrite = true;
+      }
+    }
+
+    if (inJobPermissions) {
+      if (indent > jobPermissionsIndent) {
+        if (/\bid-token\s*:\s*write\b/u.test(trimmed)) {
+          currentJobIdTokenWrite = true;
+        }
+      } else {
+        inJobPermissions = false;
+        jobPermissionsIndent = -1;
+      }
+    }
+
     if (indent === 0 && /^jobs\s*:\s*$/u.test(trimmed)) {
       inJobs = true;
       jobsIndent = 0;
       jobKeyIndent = -1;
-      currentJobRunsOn = [];
+      resetJobState();
     } else if (inJobs && indent <= jobsIndent) {
       inJobs = false;
       jobKeyIndent = -1;
-      currentJobRunsOn = [];
+      resetJobState();
     } else if (inJobs) {
       if (jobKeyIndent === -1 && indent > jobsIndent && /^[A-Za-z0-9_.-]+\s*:\s*$/u.test(trimmed)) {
         jobKeyIndent = indent;
-        currentJobRunsOn = [];
+        resetJobState();
       } else if (indent === jobKeyIndent && /^[A-Za-z0-9_.-]+\s*:\s*$/u.test(trimmed)) {
-        currentJobRunsOn = [];
+        resetJobState();
       } else if (jobKeyIndent !== -1 && indent > jobKeyIndent) {
         const runsOnMatch = /^runs-on\s*:\s*(.*)$/u.exec(trimmed);
         if (runsOnMatch) {
@@ -212,15 +276,22 @@ export function lintWorkflowContent(
             runsOnIndent = indent;
           }
         }
+        if (indent === jobKeyIndent + 2 && /^permissions\s*:/u.test(trimmed)) {
+          currentJobHasPermissions = true;
+          currentJobIdTokenWrite = false;
+          const rhs = trimmed.replace(/^permissions\s*:\s*/u, '').trim();
+          if (rhs === 'write-all' || /\bid-token\s*:\s*write\b/u.test(rhs)) {
+            currentJobIdTokenWrite = true;
+          } else if (rhs === '') {
+            inJobPermissions = true;
+            jobPermissionsIndent = indent;
+          }
+        }
       }
     }
 
     if (handwrittenPnpmPackLine === 0 && HANDWRITTEN_PNPM_PACK_RE.test(code)) {
       handwrittenPnpmPackLine = i + 1;
-    }
-
-    if (/\bid-token\s*:\s*write\b/u.test(trimmed)) {
-      hasIdTokenWrite = true;
     }
 
     if (/^\s*INSIDER_TOKEN\s*:/u.test(code)) {
@@ -289,9 +360,8 @@ export function lintWorkflowContent(
     const isStepDash = /^\s*-\s+/u.test(code);
     const stepBaseIndent = isStepDash ? indentOf(code) : Math.max(0, indentOf(code) - 2);
 
-    if (OIDC_ACTIONS.has(actionName) && usesOidcActionLine === 0) {
-      usesOidcActionLine = usesLine;
-      usesOidcActionName = actionName;
+    if (OIDC_ACTIONS.has(actionName)) {
+      currentJobOidcCalls.push({ line: usesLine, actionName });
     }
 
     if (actionName === 'sync-insiders-sdk' && usesSyncInsidersLine === 0) {
@@ -409,7 +479,29 @@ export function lintWorkflowContent(
       if (providedInputs.has('unit')) publishInsiderPassesUnit = true;
     }
     if (actionName === 'finalize-public-promotion') {
-      usesFinalizePublicPromotion = true;
+      const retireInsiderInput = providedInputs.get('retire-insider');
+      const normalizedRetireInsider =
+        retireInsiderInput?.value.replace(/^['"]|['"]$/gu, '').trim().toLowerCase() ?? '';
+      if (normalizedRetireInsider !== 'false') {
+        usesFinalizePublicPromotion = true;
+      }
+    }
+
+    if (actionName === 'notify-release') {
+      const statusVal = providedInputs.get('status')?.value ?? '';
+      const summaryInput = providedInputs.get('summary');
+      if (/\bjob\.status\b/u.test(statusVal) && summaryInput) {
+        const strippedSummary = summaryInput.value.replace(/^['"]|['"]$/gu, '').trim();
+        if (strippedSummary && !/^\$\{\{[\s\S]*\}\}$/u.test(strippedSummary)) {
+          findings.push({
+            file: relPath,
+            line: summaryInput.line,
+            rule: 'notify-release-conditional-summary',
+            severity: 'error',
+            message: `Workflow "${relPath}" passes an unconditional static summary to notify-release when status uses job.status; guard summary with a pure "\${{ job.status == 'success' && ... || '' }}" expression so failure notifications do not emit misleading success text or suppress automatic failure diagnostics`,
+          });
+        }
+      }
     }
 
     // Validate promote-npm submit workflow filename matches assertPublishContext (promote-*.yml)
@@ -511,15 +603,7 @@ export function lintWorkflowContent(
     }
   }
 
-  if (usesOidcActionLine > 0 && !hasIdTokenWrite) {
-    findings.push({
-      file: relPath,
-      line: usesOidcActionLine,
-      rule: 'release-actions-oidc-permission',
-      severity: 'error',
-      message: `Workflow "${relPath}" calls dream-num/release-actions/${usesOidcActionName} without declaring "id-token: write" permission`,
-    });
-  }
+  flushJobOidcChecks();
 
   if (firstReleasePublishLine > 0 && !usesNotifyRelease && !allowNoNotify) {
     findings.push({
