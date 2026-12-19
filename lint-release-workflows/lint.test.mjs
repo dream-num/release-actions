@@ -971,4 +971,29 @@ jobs:
     'summary: "${{ job.status == \'success\' && format(\'Confirmed visible on public npm ({0} packages)\', steps.finalize.outputs.verified-count || \'0\') || \'\' }}"',
   );
   assert.deepEqual(lintWorkflowContent('.github/workflows/finalize.yml', goodSummary, schemas), []);
+
+  // tag-release without token -> must fail tag-release-prefer-api-mode
+  const tagWithoutToken = `
+name: Tag
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: dream-num/release-actions/tag-release@v1
+        with:
+          tag: v1.0.0
+          commit: 0123456789abcdef0123456789abcdef01234567
+`;
+  const missingTagToken = lintWorkflowContent('.github/workflows/tag.yml', tagWithoutToken, schemas);
+  assert.ok(
+    missingTagToken.some((f) => f.rule === 'tag-release-prefer-api-mode' && f.severity === 'error'),
+    `Expected tag-release-prefer-api-mode error, got: ${JSON.stringify(missingTagToken)}`,
+  );
+
+  const tagWithToken = `${tagWithoutToken.trimEnd()}\n          github-token: \${{ github.token }}\n`;
+  assert.deepEqual(lintWorkflowContent('.github/workflows/tag.yml', tagWithToken, schemas), []);
 });

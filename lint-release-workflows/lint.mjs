@@ -487,6 +487,20 @@ export function lintWorkflowContent(
       }
     }
 
+    if (actionName === 'tag-release') {
+      const tokenInput = providedInputs.get('github-token');
+      const normalizedToken = tokenInput?.value.replace(/^['"]|['"]$/gu, '').trim() ?? '';
+      if (!tokenInput || !normalizedToken) {
+        findings.push({
+          file: relPath,
+          line: tokenInput?.line ?? usesLine,
+          rule: 'tag-release-prefer-api-mode',
+          severity: 'error',
+          message: `Workflow "${relPath}" calls dream-num/release-actions/tag-release without "github-token"; pass "github-token: \${{ github.token }}" (or a minted App token) to use zero-checkout GitHub REST API mode and avoid git push rejections when the tagged commit touches .github/workflows/*`,
+        });
+      }
+    }
+
     if (actionName === 'notify-release') {
       const statusVal = providedInputs.get('status')?.value ?? '';
       const summaryInput = providedInputs.get('summary');

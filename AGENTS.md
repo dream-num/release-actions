@@ -126,7 +126,10 @@
   `resolve-npm-source-run` or `check-npm-public`, no `actions/upload-artifact@v4`,
   no private actions in public repositories, `promote-npm-decouple-finalize`
   enforcing `skip-retire: "true"` + `finalize-public-promotion` for submit-mode
-  promotions, and `public-repo-pr-token` enforcing a minted App token for
+  promotions, `tag-release-prefer-api-mode` enforcing zero-checkout REST API
+  mode (`github-token:`) on `tag-release`, `notify-release-conditional-summary`
+  forbidding unconditional static summaries on `status: ${{ job.status }}`,
+  and `public-repo-pr-token` enforcing a minted App token for
   `bump-npm-versions` and `sync-public-sdk` in public repos).
 
 ## Test and review
