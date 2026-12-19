@@ -279,6 +279,10 @@ jobs:
       - uses: dream-num/release-actions/promote-npm@v1
         with:
           version: '1.0.0'${modeLine ? `\n          mode: ${modeLine}` : ''}
+          skip-retire: 'true'
+      - uses: dream-num/release-actions/finalize-public-promotion@v1
+        with:
+          batch-result-paths: .promotion/evidence
       - uses: dream-num/release-actions/notify-release@v1
         with:
           event: public-promote
@@ -626,12 +630,21 @@ ${prepJob}  promote:
         with:
           version: 1.0.0
           mode: submit
+          skip-retire: "true"
 ${extraWith}      - uses: dream-num/release-actions/notify-release@v1
         with:
           event: public-promote
           status: success
           product: demo
           version: 1.0.0
+  finalize:
+    needs: promote
+    runs-on: ubuntu-latest
+    steps:
+      - uses: dream-num/release-actions/finalize-public-promotion@v1
+        with:
+          batch-result-paths: .promotion/evidence
+          retire-insider: "true"
 `;
 
   // Omitted provenance is allowed (promote-npm defaults to 'true', e.g. univer-cli)
@@ -733,4 +746,72 @@ jobs:
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('lint-release-workflows enforces decoupled finalize-public-promotion and OIDC permission', async () => {
+  const schemas = await loadActionSchemas(actionsRoot);
+  assert.ok(schemas.has('finalize-public-promotion'));
+
+  const syncRetirePromote = `
+name: Promote Public NPM
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: write
+  id-token: write
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: dream-num/release-actions/promote-npm@v1
+        with:
+          version: 1.0.0
+          mode: submit
+      - uses: dream-num/release-actions/notify-release@v1
+        with:
+          event: public-promote
+          status: success
+          product: demo
+          version: 1.0.0
+`;
+  const missingSkipRetire = lintWorkflowContent('.github/workflows/promote-public.yml', syncRetirePromote, schemas);
+  assert.ok(
+    missingSkipRetire.some((f) => f.rule === 'promote-npm-decouple-finalize' && f.severity === 'error'),
+    `Expected promote-npm-decouple-finalize error when skip-retire is omitted, got: ${JSON.stringify(missingSkipRetire)}`,
+  );
+
+  const skipWithoutFinalize = syncRetirePromote.replace(
+    '          mode: submit\n',
+    '          mode: submit\n          skip-retire: "true"\n',
+  );
+  const missingFinalize = lintWorkflowContent('.github/workflows/promote-public.yml', skipWithoutFinalize, schemas);
+  assert.ok(
+    missingFinalize.some(
+      (f) => f.rule === 'promote-npm-decouple-finalize' && /without invoking .*finalize-public-promotion/u.test(f.message),
+    ),
+    `Expected missing finalize-public-promotion error, got: ${JSON.stringify(missingFinalize)}`,
+  );
+
+  const finalizeMissingOidc = `
+name: Finalize
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+jobs:
+  finalize:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: dream-num/release-actions/finalize-public-promotion@v1
+        with:
+          batch-result-paths: .promotion/evidence
+`;
+  const missingOidc = lintWorkflowContent('.github/workflows/finalize.yml', finalizeMissingOidc, schemas);
+  assert.ok(
+    missingOidc.some(
+      (f) => f.rule === 'release-actions-oidc-permission' && /finalize-public-promotion/u.test(f.message),
+    ),
+    `Expected OIDC permission error for finalize-public-promotion, got: ${JSON.stringify(missingOidc)}`,
+  );
 });

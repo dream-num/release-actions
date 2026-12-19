@@ -78,9 +78,14 @@
   2. Downloads and SHA-512-verifies every original `.tgz` before the first
      public write — zero rebuild or repack.
   3. In `submit` mode, publishes each package via native `npm` with OIDC
-     (`--provenance=true` by default; `provenance: 'false'` for private repos),
-     then calls Insider `/-/insider/v1/retire-promoted` (non-fatal warning if
-     retirement fails after public publish succeeds).
+     (`--provenance=true` by default; `provenance: 'false'` for private repos).
+     Production `promote-*.yml` workflows must set `skip-retire: 'true'` and
+     delegate Insider `/-/insider/v1/retire-promoted` to a downstream
+     `finalize-public-promotion` job: delivering tarballs to public npmjs is
+     distinct from promotion completion (public npmjs review/processing and
+     edge visibility have non-deterministic latency), and internal Insider
+     packages must only be retired once packages are externally visible on
+     `registry.npmjs.org` with matching SHA-512 integrity.
   4. Persists `.promotion/batch/batch-result.json` with full provenance
      (`sourceRepo`, `sourcePrivate`, `runId`, `attempt`, `commit`, `ref`,
      `version`, `distTag`) on both success and failure so the uploaded evidence
@@ -110,12 +115,19 @@
 - `notify-release`: OIDC-only release notification (`prepare-release`,
   `insider-publish`, `public-promote`, `sdk-sync`) routed centrally (no static
   webhook keys).
+- `finalize-public-promotion`: polls `registry.npmjs.org` edge packuments until
+  all packages in `batch-result*.json` are publicly visible with matching
+  SHA-512 integrity, then executes Insider `retire-promoted` via OIDC
+  (`id-token: write`) and optionally dispatches `sdk-public-promoted` to
+  downstream repositories.
 - `lint-release-workflows`: enforces release workflow contracts (OIDC including
-  `create-github-app-token`, no static tokens or webhook keys, valid action
-  inputs, no removed actions such as `resolve-npm-source-run` or
-  `check-npm-public`, no `actions/upload-artifact@v4`, no private actions in
-  public repositories, and `public-repo-pr-token` enforcing a minted App token
-  for `bump-npm-versions` and `sync-public-sdk` in public repos).
+  `create-github-app-token` and `finalize-public-promotion`, no static tokens or
+  webhook keys, valid action inputs, no removed actions such as
+  `resolve-npm-source-run` or `check-npm-public`, no `actions/upload-artifact@v4`,
+  no private actions in public repositories, `promote-npm-decouple-finalize`
+  enforcing `skip-retire: "true"` + `finalize-public-promotion` for submit-mode
+  promotions, and `public-repo-pr-token` enforcing a minted App token for
+  `bump-npm-versions` and `sync-public-sdk` in public repos).
 
 ## Test and review
 Run all unit tests locally with:

@@ -6,6 +6,7 @@ import { PROMOTE_WORKFLOW_FILENAME_RE } from '../_shared/promote-context.mjs';
 const OIDC_ACTIONS = new Set([
   'publish-npm-insider',
   'promote-npm',
+  'finalize-public-promotion',
   'notify-release',
   'sync-insiders-sdk',
   'create-github-app-token',
@@ -156,6 +157,8 @@ export function lintWorkflowContent(
   let publishInsiderPassesUnit = false;
   let usesPackNpmWorkspace = false;
   let handwrittenPnpmPackLine = 0;
+  let promoteSubmitSkipRetireLine = 0;
+  let usesFinalizePublicPromotion = false;
   const reusableReleaseCallLines = [];
 
   // Job-level runs-on tracking for accurate per-job provenance runner validation.
@@ -405,6 +408,9 @@ export function lintWorkflowContent(
       if (usesPublishInsiderLine === 0) usesPublishInsiderLine = usesLine;
       if (providedInputs.has('unit')) publishInsiderPassesUnit = true;
     }
+    if (actionName === 'finalize-public-promotion') {
+      usesFinalizePublicPromotion = true;
+    }
 
     // Validate promote-npm submit workflow filename matches assertPublishContext (promote-*.yml)
     if (actionName === 'promote-npm') {
@@ -422,6 +428,22 @@ export function lintWorkflowContent(
 
       // Public repos submitting to npmjs must not disable provenance and must run on GitHub-hosted runners.
       const isSubmitLike = normalizedMode !== '' && normalizedMode !== 'validate';
+      if (isSubmitLike) {
+        const skipRetireInput = providedInputs.get('skip-retire');
+        const normalizedSkipRetire =
+          skipRetireInput?.value.replace(/^['"]|['"]$/gu, '').trim().toLowerCase() ?? '';
+        if (normalizedSkipRetire !== 'true') {
+          findings.push({
+            file: relPath,
+            line: skipRetireInput?.line ?? usesLine,
+            rule: 'promote-npm-decouple-finalize',
+            severity: 'error',
+            message: `Workflow "${relPath}" calls promote-npm in submit mode without skip-retire: "true"; decouple public npm visibility confirmation and Insider retirement into dream-num/release-actions/finalize-public-promotion@v1 so internal Insider packages are only retired after public npmjs review/visibility completes`,
+          });
+        } else if (promoteSubmitSkipRetireLine === 0) {
+          promoteSubmitSkipRetireLine = usesLine;
+        }
+      }
       if (repoPrivate === false && isSubmitLike) {
         const provInput = providedInputs.get('provenance');
         if (provInput) {
@@ -516,6 +538,16 @@ export function lintWorkflowContent(
       rule: 'sync-insiders-single-publish-path',
       severity: 'error',
       message: `Workflow "${relPath}" calls dream-num/release-actions/sync-insiders-sdk and invokes a reusable release workflow ${reusableReleaseCallLines.length} times; App-token PR merges already emit pull_request: closed, so converge to a single post-merge publish job to prevent duplicate publishes`,
+    });
+  }
+
+  if (promoteSubmitSkipRetireLine > 0 && !usesFinalizePublicPromotion) {
+    findings.push({
+      file: relPath,
+      line: promoteSubmitSkipRetireLine,
+      rule: 'promote-npm-decouple-finalize',
+      severity: 'error',
+      message: `Workflow "${relPath}" sets skip-retire: "true" on promote-npm without invoking dream-num/release-actions/finalize-public-promotion@v1; add a finalize job to confirm public npm visibility before retiring Insider artifacts`,
     });
   }
 
