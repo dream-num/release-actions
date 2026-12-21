@@ -11,6 +11,7 @@ import {
   assertPublishContext,
   downloadInsiderTarball,
   extractSanitizedOidcDiagnostics,
+  formatOidcRemediationHint,
   INSIDER,
   npmPublishArguments,
   npmTagArguments,
@@ -872,6 +873,35 @@ test("readSanitizedNpmOidcDiagnostics reads cache _logs safely and handles missi
   } finally {
     await rm(tempRoot, { recursive: true, force: true });
   }
+});
+
+test("formatOidcRemediationHint outputs actionable npm trust github CLI command on OIDC failures", () => {
+  assert.equal(formatOidcRemediationHint("plain network timeout"), "");
+
+  const notFoundHint = formatOidcRemediationHint(
+    "OIDC token exchange error - package not found",
+    {
+      packageName: "@univerkit/html-view",
+      repository: "dream-num/univerkit",
+      workflowRef: "dream-num/univerkit/.github/workflows/promote-public.yml@refs/heads/main",
+    },
+  );
+  assert.match(notFoundHint, /npm publish --registry=https:\/\/registry\.npmjs\.org\/ --access public --tag bootstrap/);
+  assert.match(
+    notFoundHint,
+    /npm trust github @univerkit\/html-view --file promote-public\.yml --repository dream-num\/univerkit --allow-publish --registry https:\/\/registry\.npmjs\.org\/ --yes/,
+  );
+
+  const genericOidcHint = formatOidcRemediationHint(
+    "OIDC token exchange error - invalid claims",
+    {
+      packageName: "@univerkit/html-view",
+      repository: "dream-num/univerkit",
+      workflowRef: "dream-num/univerkit/.github/workflows/promote-public.yml@refs/heads/main",
+    },
+  );
+  assert.doesNotMatch(genericOidcHint, /Bootstrap initial package/);
+  assert.match(genericOidcHint, /npm trust github @univerkit\/html-view --file promote-public\.yml/);
 });
 
 test("B5 & perf: readInsiderMetadata decouples insiderTag from targetTag and readPublicLatestTag uses abbreviated packument header", async (t) => {

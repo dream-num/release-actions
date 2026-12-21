@@ -997,3 +997,85 @@ jobs:
   const tagWithToken = `${tagWithoutToken.trimEnd()}\n          github-token: \${{ github.token }}\n`;
   assert.deepEqual(lintWorkflowContent('.github/workflows/tag.yml', tagWithToken, schemas), []);
 });
+
+test('lint-release-workflows blocks private NPM registries in .npmrc on public repo default branch only', async () => {
+  const tmpDir = await mkdtemp(join(tmpdir(), 'lint-wf-npmrc-'));
+  try {
+    await mkdir(join(tmpDir, '.github', 'workflows'), { recursive: true });
+    await mkdir(join(tmpDir, 'apps', 'sub'), { recursive: true });
+    await mkdir(join(tmpDir, 'config'), { recursive: true });
+    await writeFile(
+      join(tmpDir, '.github', 'workflows', 'ci.yml'),
+      'name: CI\non: push\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n',
+    );
+    await writeFile(
+      join(tmpDir, '.npmrc'),
+      '# comment https://insider-npm-registry.univer.work/\nengine-strict=true\n@univerkit:registry=https://insider-npm-registry.univer.work/\n',
+    );
+    await writeFile(
+      join(tmpDir, 'apps', 'sub', '.npmrc'),
+      'install-links=true\n',
+    );
+    await writeFile(
+      join(tmpDir, 'config', 'registry.npmrc'),
+      '@univerjs:registry=https://verdaccio.univer.work/\n',
+    );
+    await writeFile(
+      join(tmpDir, '.npmrc.example'),
+      '@univerjs:registry=https://insider-npm-registry.univer.work/\n',
+    );
+
+    // Public repo PR targeting default branch -> flags both private .npmrc files, ignores pure config, comments, and .npmrc.example
+    const prToMain = await lintWorkflowsDirectory({
+      workingDirectory: tmpDir,
+      actionsRoot,
+      repoPrivate: false,
+      eventName: 'pull_request',
+      baseRef: 'main',
+      defaultBranch: 'main',
+    });
+    const npmrcErrors = prToMain.findings.filter(
+      (f) => f.rule === 'no-private-npm-registry-in-public-default-branch' && f.severity === 'error',
+    );
+    assert.equal(npmrcErrors.length, 2, `Expected 2 private .npmrc errors, got: ${JSON.stringify(prToMain.findings)}`);
+    assert.deepEqual(
+      npmrcErrors.map((f) => `${f.file}:${f.line}`),
+      ['.npmrc:3', 'config/registry.npmrc:1'],
+    );
+
+    // Public repo PR targeting a feature branch -> allowed
+    const prToFeature = await lintWorkflowsDirectory({
+      workingDirectory: tmpDir,
+      actionsRoot,
+      repoPrivate: false,
+      eventName: 'pull_request',
+      baseRef: 'feat/insider-test',
+      defaultBranch: 'main',
+    });
+    assert.equal(prToFeature.findings.length, 0);
+
+    // Public repo push on a feature branch -> allowed
+    const pushFeature = await lintWorkflowsDirectory({
+      workingDirectory: tmpDir,
+      actionsRoot,
+      repoPrivate: false,
+      eventName: 'push',
+      refName: 'feat/insider-test',
+      defaultBranch: 'main',
+    });
+    assert.equal(pushFeature.findings.length, 0);
+
+    // Private repo -> allowed even on default branch
+    const privateRepo = await lintWorkflowsDirectory({
+      workingDirectory: tmpDir,
+      actionsRoot,
+      repoPrivate: true,
+      eventName: 'pull_request',
+      baseRef: 'main',
+      defaultBranch: 'main',
+    });
+    assert.equal(privateRepo.findings.length, 0);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -33,6 +33,75 @@ const YAML_BLOCK_SCALAR_RE = /^[|>](?:[+-]?\d*|\d*[+-]?)$/u;
 const GITHUB_HOSTED_RUNNER_RE = /^(?:ubuntu|macos|windows)(?:-[A-Za-z0-9._-]+)?$/iu;
 const SELF_HOSTED_RUNNER_RE = /^(?:self-hosted|spot)$/iu;
 const HANDWRITTEN_PNPM_PACK_RE = /\bpnpm\b[^\n]*\bpack\b/u;
+const INTERNAL_NPM_REGISTRY_RE =
+  /(?:https?:)?\/\/((?:[a-z0-9-]+\.)+univer\.work|[a-z0-9-]+-(?:vpc|internal)\.[a-z0-9.-]+\.aliyuncs\.com)(?::\d+)?(?:\/|$|[\s"'`,;)])/iu;
+const NPMRC_IGNORED_DIRS = new Set([
+  '.git',
+  'node_modules',
+  '.pnpm-store',
+  'dist',
+  'build',
+  '.next',
+  'coverage',
+]);
+
+export function isDefaultBranchTarget({ eventName = '', baseRef = '', refName = '', defaultBranch = '' } = {}) {
+  const normDefault = String(defaultBranch || '').trim();
+  const normEvent = String(eventName || '').trim().toLowerCase();
+  const normBase = String(baseRef || '').trim();
+  const normRef = String(refName || '').trim();
+  if (!normDefault) return true;
+  if (normEvent === 'pull_request' || normEvent === 'pull_request_target') {
+    return !normBase || normBase === normDefault;
+  }
+  if (normRef) {
+    return normRef === normDefault;
+  }
+  return true;
+}
+
+export function lintNpmrcContent(relPath, content, { defaultBranch = '' } = {}) {
+  const findings = [];
+  const lines = content.split(/\r?\n/u);
+  const targetLabel = defaultBranch || 'the default branch';
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim();
+    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';')) continue;
+    const match = INTERNAL_NPM_REGISTRY_RE.exec(trimmed);
+    if (match) {
+      findings.push({
+        file: relPath,
+        line: i + 1,
+        rule: 'no-private-npm-registry-in-public-default-branch',
+        severity: 'error',
+        message: `Public repository default branch must not configure private/internal NPM registry "${match[1]}" in "${relPath}"; remove the private registry entry before merging to ${targetLabel} (allowed on feature branches only)`,
+      });
+    }
+  }
+  return findings;
+}
+
+async function collectNpmrcFiles(rootDir, currentDir = rootDir, results = []) {
+  let entries;
+  try {
+    entries = await readdir(currentDir, { withFileTypes: true });
+  } catch {
+    return results;
+  }
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    if (entry.isDirectory()) {
+      if (NPMRC_IGNORED_DIRS.has(entry.name)) continue;
+      await collectNpmrcFiles(rootDir, join(currentDir, entry.name), results);
+    } else if (entry.isFile()) {
+      const lower = entry.name.toLowerCase();
+      if (lower === '.npmrc' || lower.endsWith('.npmrc')) {
+        results.push(join(currentDir, entry.name));
+      }
+    }
+  }
+  return results;
+}
 
 function parseInlineRunsOnLabels(rawValue) {
   const trimmed = rawValue.trim();
@@ -674,6 +743,10 @@ export async function lintWorkflowsDirectory({
   workflowsDir = '.github/workflows',
   actionsRoot,
   repoPrivate,
+  eventName = '',
+  baseRef = '',
+  refName = '',
+  defaultBranch = '',
 }) {
   const root = resolve(workingDirectory);
   const absWorkflowsDir = resolve(root, workflowsDir);
@@ -742,6 +815,18 @@ export async function lintWorkflowsDirectory({
     );
   }
 
+  if (
+    repoPrivate === false &&
+    isDefaultBranchTarget({ eventName, baseRef, refName, defaultBranch })
+  ) {
+    const npmrcFiles = await collectNpmrcFiles(root);
+    for (const absPath of npmrcFiles) {
+      const relPath = relative(root, absPath).split('\\').join('/');
+      const content = await readFile(absPath, 'utf8');
+      findings.push(...lintNpmrcContent(relPath, content, { defaultBranch }));
+    }
+  }
+
   return { filesChecked: files.length, findings };
 }
 
@@ -754,6 +839,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       workflowsDir: process.env.LINT_WORKFLOWS_DIR || '.github/workflows',
       actionsRoot: process.env.RELEASE_ACTIONS_ROOT || undefined,
       repoPrivate,
+      eventName: process.env.LINT_EVENT_NAME || '',
+      baseRef: process.env.LINT_BASE_REF || '',
+      refName: process.env.LINT_REF_NAME || '',
+      defaultBranch: process.env.LINT_DEFAULT_BRANCH || '',
     });
 
     for (const f of findings) {

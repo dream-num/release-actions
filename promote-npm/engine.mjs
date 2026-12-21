@@ -384,6 +384,32 @@ export function extractSanitizedOidcDiagnostics(logText) {
   return results;
 }
 
+export function formatOidcRemediationHint(errorMessage, { packageName, repository, workflowRef } = {}) {
+  const text = String(errorMessage || "");
+  if (!/OIDC token exchange error|\/-\/npm\/v1\/oidc\/token\/exchange\//iu.test(text)) {
+    return "";
+  }
+  const repo = String(repository || "<owner>/<repo>").trim() || "<owner>/<repo>";
+  const wfMatch = String(workflowRef || "").match(/\.github\/workflows\/([^@/\s]+)(?:@|$)/u);
+  const wfFile = wfMatch ? wfMatch[1] : "promote-public.yml";
+  const pkg = String(packageName || "<package>").trim() || "<package>";
+  const trustCmd = `npm trust github ${pkg} --file ${wfFile} --repository ${repo} --allow-publish --registry https://registry.npmjs.org/ --yes`;
+  if (/package not found/iu.test(text)) {
+    return [
+      `OIDC remediation: "${pkg}" does not exist on registry.npmjs.org yet (or lacks Trusted Publisher config).`,
+      `Run these CLI commands once with an npm account that has publish access, then re-run this workflow:`,
+      `  1. Bootstrap initial package (if not yet on npmjs.org):`,
+      `     npm publish --registry=https://registry.npmjs.org/ --access public --tag bootstrap`,
+      `  2. Bind GitHub Actions OIDC Trusted Publisher:`,
+      `     ${trustCmd}`,
+    ].join("\n");
+  }
+  return [
+    `OIDC remediation: verify GitHub Actions Trusted Publisher configuration for "${pkg}":`,
+    `  ${trustCmd}`,
+  ].join("\n");
+}
+
 export async function readSanitizedNpmOidcDiagnostics(cacheDirectory) {
   const logsDirectory = join(cacheDirectory, "_logs");
   let entries;
@@ -561,6 +587,14 @@ export async function publishPromotion({
         const isTlogTransient =
           /TLOG_CREATE_ENTRY_ERROR|unexpected result from transparency log/u.test(msg);
         if (!isTlogTransient || attempt >= tlogDelaysMs.length) {
+          const hint = formatOidcRemediationHint(msg, {
+            packageName,
+            repository: env.GITHUB_REPOSITORY,
+            workflowRef: env.GITHUB_WORKFLOW_REF,
+          });
+          if (hint && err instanceof Error && !err.message.includes("OIDC remediation:")) {
+            err.message = `${err.message}\n${hint}`;
+          }
           throw err;
         }
         console.warn(
