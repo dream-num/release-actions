@@ -18,5 +18,9 @@ runs:
         LINT_WORKFLOWS_DIR: ${{ inputs.workflows-dir }}
         LINT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
         LINT_REPO_PRIVATE: ${{ github.event.repository.private }}
+        LINT_EVENT_NAME: ${{ github.event_name }}
+        LINT_BASE_REF: ${{ github.base_ref || github.event.merge_group.base_ref }}
+        LINT_REF_NAME: ${{ github.ref_name }}
+        LINT_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         RELEASE_ACTIONS_ROOT: ${{ github.action_path }}/..
       run: node "$GITHUB_ACTION_PATH/lint.mjs"
