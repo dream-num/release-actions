@@ -33,6 +33,7 @@ const YAML_BLOCK_SCALAR_RE = /^[|>](?:[+-]?\d*|\d*[+-]?)$/u;
 const GITHUB_HOSTED_RUNNER_RE = /^(?:ubuntu|macos|windows)(?:-[A-Za-z0-9._-]+)?$/iu;
 const SELF_HOSTED_RUNNER_RE = /^(?:self-hosted|spot)$/iu;
 const HANDWRITTEN_PNPM_PACK_RE = /\bpnpm\b[^\n]*\bpack\b/u;
+// Keep in sync with dream-num/private-actions/lint-workflows/rules/public-npmrc-rules.ts.
 const INTERNAL_NPM_REGISTRY_RE =
   /(?:https?:)?\/\/((?:[a-z0-9-]+\.)+univer\.work|[a-z0-9-]+-(?:vpc|internal)\.[a-z0-9.-]+\.aliyuncs\.com)(?::\d+)?(?:\/|$|[\s"'`,;)])/iu;
 const NPMRC_IGNORED_DIRS = new Set([
@@ -43,16 +44,23 @@ const NPMRC_IGNORED_DIRS = new Set([
   'build',
   '.next',
   'coverage',
+  'target',
+  '.turbo',
+  '.cache',
 ]);
 
 export function isDefaultBranchTarget({ eventName = '', baseRef = '', refName = '', defaultBranch = '' } = {}) {
-  const normDefault = String(defaultBranch || '').trim();
+  const normDefault = String(defaultBranch || '').trim().replace(/^refs\/heads\//u, '');
   const normEvent = String(eventName || '').trim().toLowerCase();
-  const normBase = String(baseRef || '').trim();
-  const normRef = String(refName || '').trim();
+  const normBase = String(baseRef || '').trim().replace(/^refs\/heads\//u, '');
+  const normRef = String(refName || '').trim().replace(/^refs\/heads\//u, '');
   if (!normDefault) return true;
   if (normEvent === 'pull_request' || normEvent === 'pull_request_target') {
     return !normBase || normBase === normDefault;
+  }
+  if (normEvent === 'merge_group') {
+    if (normBase) return normBase === normDefault;
+    return normRef.startsWith(`gh-readonly-queue/${normDefault}/`);
   }
   if (normRef) {
     return normRef === normDefault;

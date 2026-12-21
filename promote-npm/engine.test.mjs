@@ -904,6 +904,33 @@ test("formatOidcRemediationHint outputs actionable npm trust github CLI command 
   assert.match(genericOidcHint, /npm trust github @univerkit\/html-view --file promote-public\.yml/);
 });
 
+test("publishPromotion appends OIDC remediation hint once when publisher fails on OIDC exchange", async (t) => {
+  const f = await prepared(t, { latest: true });
+  f.state.exists = false;
+  f.state.packageExists = false;
+
+  await assert.rejects(
+    publishPromotion({
+      ...f,
+      publisher: async () => {
+        throw new Error(
+          "npm publish failed\nOIDC diagnostics (redacted):\n30 http fetch POST 404 https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/@dream-num%2fdemo 526ms",
+        );
+      },
+    }),
+    (err) => {
+      assert.match(err.message, /OIDC remediation:/);
+      assert.match(err.message, /npm publish --registry=https:\/\/registry\.npmjs\.org\/ --access public --tag bootstrap/);
+      assert.match(
+        err.message,
+        /npm trust github univer-workspace-cli --file promote-public\.yml --repository dream-num\/univer-workspace --allow-publish --registry https:\/\/registry\.npmjs\.org\/ --yes/,
+      );
+      assert.equal((err.message.match(/OIDC remediation:/g) || []).length, 1);
+      return true;
+    },
+  );
+});
+
 test("B5 & perf: readInsiderMetadata decouples insiderTag from targetTag and readPublicLatestTag uses abbreviated packument header", async (t) => {
   const f = await fixture(t, {
     selectedVersion: "0.15.1",

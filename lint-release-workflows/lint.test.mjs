@@ -1065,6 +1065,35 @@ test('lint-release-workflows blocks private NPM registries in .npmrc on public r
     });
     assert.equal(pushFeature.findings.length, 0);
 
+    // Public repo merge_group targeting default branch -> blocked
+    const mergeGroupToMain = await lintWorkflowsDirectory({
+      workingDirectory: tmpDir,
+      actionsRoot,
+      repoPrivate: false,
+      eventName: 'merge_group',
+      baseRef: '',
+      refName: 'gh-readonly-queue/main/pr-42-deadbeef',
+      defaultBranch: 'main',
+    });
+    assert.equal(
+      mergeGroupToMain.findings.filter((f) => f.rule === 'no-private-npm-registry-in-public-default-branch').length,
+      2,
+    );
+
+    const mergeGroupBaseRef = await lintWorkflowsDirectory({
+      workingDirectory: tmpDir,
+      actionsRoot,
+      repoPrivate: false,
+      eventName: 'merge_group',
+      baseRef: 'refs/heads/main',
+      refName: 'gh-readonly-queue/main/pr-42-deadbeef',
+      defaultBranch: 'main',
+    });
+    assert.equal(
+      mergeGroupBaseRef.findings.filter((f) => f.rule === 'no-private-npm-registry-in-public-default-branch').length,
+      2,
+    );
+
     // Private repo -> allowed even on default branch
     const privateRepo = await lintWorkflowsDirectory({
       workingDirectory: tmpDir,

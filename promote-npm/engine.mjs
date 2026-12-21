@@ -394,7 +394,7 @@ export function formatOidcRemediationHint(errorMessage, { packageName, repositor
   const wfFile = wfMatch ? wfMatch[1] : "promote-public.yml";
   const pkg = String(packageName || "<package>").trim() || "<package>";
   const trustCmd = `npm trust github ${pkg} --file ${wfFile} --repository ${repo} --allow-publish --registry https://registry.npmjs.org/ --yes`;
-  if (/package not found/iu.test(text)) {
+  if (/package not found|POST\s+404\s+https?:\/\/[^\s]*\/-\/npm\/v1\/oidc\/token\/exchange\//iu.test(text)) {
     return [
       `OIDC remediation: "${pkg}" does not exist on registry.npmjs.org yet (or lacks Trusted Publisher config).`,
       `Run these CLI commands once with an npm account that has publish access, then re-run this workflow:`,
