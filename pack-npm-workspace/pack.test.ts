@@ -7,6 +7,7 @@ import { describe, it } from 'node:test';
 import {
   collectExportTargets,
   deriveSnapshotVersion,
+  resolveChannelAndTargetVersion,
   resolveTargetVersion,
   runPackWorkspace,
   type PackageManifest,
@@ -190,6 +191,56 @@ describe('pack-npm-workspace', () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it('derives channel automatically in single-version mode and rejects mismatched candidate versions', () => {
+    assert.deepEqual(
+      resolveChannelAndTargetVersion({ currentVersion: '1.7.0-alpha.2', version: '' }),
+      { channel: 'candidate', version: '1.7.0-alpha.2' },
+    );
+    assert.deepEqual(
+      resolveChannelAndTargetVersion({ currentVersion: '1.7.0-alpha.2', version: 'v1.7.0-alpha.2' }),
+      { channel: 'candidate', version: '1.7.0-alpha.2' },
+    );
+    assert.deepEqual(
+      resolveChannelAndTargetVersion({
+        currentVersion: '1.7.0-alpha.2',
+        version: '1.7.0-insiders.20261222-3941b06',
+      }),
+      { channel: 'insiders', version: '1.7.0-insiders.20261222-3941b06' },
+    );
+    assert.deepEqual(
+      resolveChannelAndTargetVersion({
+        currentVersion: '1.7.0-alpha.2',
+        version: '1.7.0-dev.20261222-abc1234',
+      }),
+      { channel: 'dev', version: '1.7.0-dev.20261222-abc1234' },
+    );
+    assert.throws(
+      () =>
+        resolveChannelAndTargetVersion({
+          currentVersion: '1.7.0-alpha.2',
+          version: '1.7.0-alpha.3',
+        }),
+      /Candidate version mismatch/u,
+    );
+    assert.throws(
+      () =>
+        resolveChannelAndTargetVersion({
+          currentVersion: '1.7.0-alpha.2',
+          version: '1.7.0-nightly.1',
+        }),
+      /Invalid release version/u,
+    );
+    assert.throws(
+      () =>
+        resolveChannelAndTargetVersion({
+          currentVersion: '1.7.0-alpha.2',
+          version: '1.7.0-dev.1',
+          versionOverride: '1.7.0-dev.2',
+        }),
+      /not both/u,
+    );
   });
 
   it('fails fast in pack mode when channel and branch ref violate release policy', async () => {

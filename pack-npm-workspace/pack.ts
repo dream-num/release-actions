@@ -23,6 +23,7 @@ import { discoverWorkspacePackageDirs } from '../bump-npm-versions/units.mjs';
 
 export type PackMode = 'check' | 'pack';
 export type ReleaseChannel = 'candidate' | 'insiders' | 'dev';
+export type PackChannelInput = ReleaseChannel | 'auto';
 
 export interface PackageManifest {
   name?: string;
@@ -55,7 +56,8 @@ export interface DiscoveredPackage {
 
 export interface RunPackWorkspaceOptions {
   mode: PackMode;
-  channel: ReleaseChannel;
+  channel?: PackChannelInput;
+  version?: string;
   versionOverride?: string;
   tarballsDir?: string;
   workingDirectory?: string;
@@ -69,6 +71,7 @@ export interface RunPackWorkspaceOptions {
 }
 
 export interface RunPackWorkspaceResult {
+  channel: ReleaseChannel;
   version: string;
   tarballsDir: string;
   packages: string[];
@@ -106,6 +109,72 @@ export function deriveSnapshotVersion(
   }
   const branchSlug = sanitizeSegment(refName);
   return `${core}-dev.${branchSlug}-${shortSha}`;
+}
+
+export function resolveChannelAndTargetVersion(params: {
+  currentVersion: string;
+  channel?: PackChannelInput;
+  version?: string;
+  versionOverride?: string;
+  refName?: string;
+  sha?: string;
+  now?: Date;
+}): { channel: ReleaseChannel; version: string } {
+  const rawChannel = (params.channel ?? 'auto').trim() as PackChannelInput;
+  const trimmedVersion = (params.version ?? '').trim().replace(/^v(?=\d)/u, '');
+  const trimmedOverride = (params.versionOverride ?? '').trim();
+
+  if (trimmedVersion && trimmedOverride) {
+    fail('Pass either version or version-override, not both.');
+  }
+
+  if (rawChannel === 'auto') {
+    if (trimmedOverride) {
+      fail('version-override requires an explicit channel (candidate, insiders, or dev); use version for channel=auto.');
+    }
+    if (!trimmedVersion) {
+      return {
+        channel: 'candidate',
+        version: resolveTargetVersion({
+          currentVersion: params.currentVersion,
+          channel: 'candidate',
+        }),
+      };
+    }
+    if (INSIDERS_SEMVER_RE.test(trimmedVersion)) {
+      return { channel: 'insiders', version: trimmedVersion };
+    }
+    if (DEV_SEMVER_RE.test(trimmedVersion)) {
+      return { channel: 'dev', version: trimmedVersion };
+    }
+    if (STABLE_SEMVER_RE.test(trimmedVersion) || PROMOTABLE_PRERELEASE_RE.test(trimmedVersion)) {
+      if (trimmedVersion !== params.currentVersion) {
+        fail(
+          `Candidate version mismatch: input "${trimmedVersion}" does not match package.json "${params.currentVersion}".`,
+        );
+      }
+      return { channel: 'candidate', version: params.currentVersion };
+    }
+    fail(
+      `Invalid release version "${params.version ?? ''}" (expected X.Y.Z, X.Y.Z-(alpha|beta|rc).<n>, X.Y.Z-insiders.<id>, or X.Y.Z-dev.<id>).`,
+    );
+  }
+
+  if (trimmedVersion) {
+    fail('version input is only supported when channel is omitted or "auto" (use version-override for explicit channels).');
+  }
+
+  return {
+    channel: rawChannel,
+    version: resolveTargetVersion({
+      currentVersion: params.currentVersion,
+      channel: rawChannel,
+      versionOverride: trimmedOverride,
+      refName: params.refName,
+      sha: params.sha,
+      now: params.now,
+    }),
+  };
 }
 
 export function resolveTargetVersion(params: {
@@ -284,7 +353,8 @@ export async function runPackWorkspace(
 ): Promise<RunPackWorkspaceResult> {
   const {
     mode,
-    channel,
+    channel = 'auto',
+    version = '',
     versionOverride = '',
     tarballsDir = '.release/tarballs',
     workingDirectory = '.',
@@ -329,20 +399,26 @@ export async function runPackWorkspace(
   }
 
   const currentVersion = uniqueVersions[0];
-  const targetVersion =
+  const resolved =
     mode === 'check'
-      ? currentVersion
-      : resolveTargetVersion({
+      ? {
+          channel: (channel === 'auto' ? 'candidate' : channel) as ReleaseChannel,
+          version: currentVersion,
+        }
+      : resolveChannelAndTargetVersion({
           currentVersion,
           channel,
+          version,
           versionOverride,
           refName,
           sha,
           now,
         });
+  const resolvedChannel = resolved.channel;
+  const targetVersion = resolved.version;
 
   if (mode === 'pack') {
-    resolveChannelAndDistTag({ channel, version: targetVersion, ref });
+    resolveChannelAndDistTag({ channel: resolvedChannel, version: targetVersion, ref });
   }
 
   const absOutDir =
@@ -355,7 +431,7 @@ export async function runPackWorkspace(
     mkdirSync(absOutDir, { recursive: true });
   }
 
-  const shouldRewriteVersion = mode === 'pack' && channel !== 'candidate';
+  const shouldRewriteVersion = mode === 'pack' && resolvedChannel !== 'candidate';
   const tarballErrors: string[] = [];
 
   try {
@@ -398,6 +474,7 @@ export async function runPackWorkspace(
   }
 
   return {
+    channel: resolvedChannel,
     version: targetVersion,
     tarballsDir: mode === 'pack' ? tarballsDir : '',
     packages: publicPkgs.map((pkg) => pkg.manifest.name as string),
@@ -406,10 +483,11 @@ export async function runPackWorkspace(
 
 async function main(): Promise<void> {
   const mode = (process.env.PACK_MODE || 'pack').trim() as PackMode;
-  const channel = (process.env.PACK_CHANNEL || 'candidate').trim() as ReleaseChannel;
+  const channel = (process.env.PACK_CHANNEL || 'auto').trim() as PackChannelInput;
   const result = await runPackWorkspace({
     mode,
     channel,
+    version: process.env.PACK_VERSION || '',
     versionOverride: process.env.PACK_VERSION_OVERRIDE || '',
     tarballsDir: process.env.PACK_TARBALLS_DIR || '.release/tarballs',
     workingDirectory: process.env.PACK_WORKING_DIRECTORY || '.',
@@ -421,12 +499,13 @@ async function main(): Promise<void> {
   });
 
   console.log(
-    `pack-npm-workspace (${mode}): verified ${result.packages.length} package(s) at ${result.version}.`,
+    `pack-npm-workspace (${mode}/${result.channel}): verified ${result.packages.length} package(s) at ${result.version}.`,
   );
 
   const outputFile = process.env.GITHUB_OUTPUT;
   if (outputFile) {
     const lines = [
+      `channel=${result.channel}`,
       `version=${result.version}`,
       `tarballs_dir=${result.tarballsDir}`,
       `packages=${JSON.stringify(result.packages)}`,
