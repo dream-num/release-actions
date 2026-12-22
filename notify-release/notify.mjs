@@ -11,7 +11,7 @@ export const DEFAULT_EVENTS_ENDPOINT = 'https://insider-npm-registry.univer.work
 const EVENT_LABELS = {
   'prepare-release': 'Prepare Release',
   'insider-publish': 'Insider Publish',
-  'public-promote': 'Public NPM Promotion',
+  'public-promote': 'Public Promotion',
   'sdk-sync': 'SDK Sync',
 };
 
