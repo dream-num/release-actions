@@ -23,7 +23,6 @@ import { discoverWorkspacePackageDirs } from '../bump-npm-versions/units.mjs';
 
 export type PackMode = 'check' | 'pack';
 export type ReleaseChannel = 'candidate' | 'insiders' | 'dev';
-export type PackChannelInput = ReleaseChannel | 'auto';
 
 export interface PackageManifest {
   name?: string;
@@ -56,9 +55,7 @@ export interface DiscoveredPackage {
 
 export interface RunPackWorkspaceOptions {
   mode: PackMode;
-  channel?: PackChannelInput;
   version?: string;
-  versionOverride?: string;
   tarballsDir?: string;
   workingDirectory?: string;
   checkRepository?: boolean;
@@ -111,114 +108,55 @@ export function deriveSnapshotVersion(
   return `${core}-dev.${branchSlug}-${shortSha}`;
 }
 
-export function resolveChannelAndTargetVersion(params: {
+export function resolveChannelAndVersion(params: {
   currentVersion: string;
-  channel?: PackChannelInput;
   version?: string;
-  versionOverride?: string;
   refName?: string;
   sha?: string;
   now?: Date;
 }): { channel: ReleaseChannel; version: string } {
-  const rawChannel = (params.channel ?? 'auto').trim() as PackChannelInput;
-  const trimmedVersion = (params.version ?? '').trim().replace(/^v(?=\d)/u, '');
-  const trimmedOverride = (params.versionOverride ?? '').trim();
+  const { currentVersion, refName = '', sha = '', now } = params;
+  const trimmed = (params.version ?? '').trim().replace(/^v(?=\d)/u, '');
 
-  if (trimmedVersion && trimmedOverride) {
-    fail('Pass either version or version-override, not both.');
-  }
-
-  if (rawChannel === 'auto') {
-    if (trimmedOverride) {
-      fail('version-override requires an explicit channel (candidate, insiders, or dev); use version for channel=auto.');
-    }
-    if (!trimmedVersion) {
-      return {
-        channel: 'candidate',
-        version: resolveTargetVersion({
-          currentVersion: params.currentVersion,
-          channel: 'candidate',
-        }),
-      };
-    }
-    if (INSIDERS_SEMVER_RE.test(trimmedVersion)) {
-      return { channel: 'insiders', version: trimmedVersion };
-    }
-    if (DEV_SEMVER_RE.test(trimmedVersion)) {
-      return { channel: 'dev', version: trimmedVersion };
-    }
-    if (STABLE_SEMVER_RE.test(trimmedVersion) || PROMOTABLE_PRERELEASE_RE.test(trimmedVersion)) {
-      if (trimmedVersion !== params.currentVersion) {
-        fail(
-          `Candidate version mismatch: input "${trimmedVersion}" does not match package.json "${params.currentVersion}".`,
-        );
-      }
-      return { channel: 'candidate', version: params.currentVersion };
-    }
-    fail(
-      `Invalid release version "${params.version ?? ''}" (expected X.Y.Z, X.Y.Z-(alpha|beta|rc).<n>, X.Y.Z-insiders.<id>, or X.Y.Z-dev.<id>).`,
-    );
-  }
-
-  if (trimmedVersion) {
-    fail('version input is only supported when channel is omitted or "auto" (use version-override for explicit channels).');
-  }
-
-  return {
-    channel: rawChannel,
-    version: resolveTargetVersion({
-      currentVersion: params.currentVersion,
-      channel: rawChannel,
-      versionOverride: trimmedOverride,
-      refName: params.refName,
-      sha: params.sha,
-      now: params.now,
-    }),
-  };
-}
-
-export function resolveTargetVersion(params: {
-  currentVersion: string;
-  channel: ReleaseChannel;
-  versionOverride?: string;
-  refName?: string;
-  sha?: string;
-  now?: Date;
-}): string {
-  const { currentVersion, channel, refName = '', sha = '', now } = params;
-  const trimmedOverride = (params.versionOverride ?? '').trim();
-
-  if (channel === 'candidate') {
-    if (trimmedOverride) {
-      fail('version-override is not allowed when channel=candidate.');
-    }
+  if (!trimmed) {
     if (!STABLE_SEMVER_RE.test(currentVersion) && !PROMOTABLE_PRERELEASE_RE.test(currentVersion)) {
       fail(
         `Workspace version "${currentVersion}" is not a promotable candidate SemVer (expected X.Y.Z or X.Y.Z-(alpha|beta|rc).<suffix>).`,
       );
     }
-    return currentVersion;
+    return { channel: 'candidate', version: currentVersion };
   }
 
-  if (channel === 'insiders') {
-    const target =
-      trimmedOverride || deriveSnapshotVersion(currentVersion, 'insiders', refName, sha, now);
-    if (!INSIDERS_SEMVER_RE.test(target)) {
-      fail(`Insiders version must match X.Y.Z-insiders.<suffix>, got "${target}".`);
+  if (trimmed === 'insiders') {
+    return {
+      channel: 'insiders',
+      version: deriveSnapshotVersion(currentVersion, 'insiders', refName, sha, now),
+    };
+  }
+  if (trimmed === 'dev') {
+    return {
+      channel: 'dev',
+      version: deriveSnapshotVersion(currentVersion, 'dev', refName, sha, now),
+    };
+  }
+  if (INSIDERS_SEMVER_RE.test(trimmed)) {
+    return { channel: 'insiders', version: trimmed };
+  }
+  if (DEV_SEMVER_RE.test(trimmed)) {
+    return { channel: 'dev', version: trimmed };
+  }
+  if (STABLE_SEMVER_RE.test(trimmed) || PROMOTABLE_PRERELEASE_RE.test(trimmed)) {
+    if (trimmed !== currentVersion) {
+      fail(
+        `Candidate version mismatch: input "${trimmed}" does not match package.json "${currentVersion}".`,
+      );
     }
-    return target;
+    return { channel: 'candidate', version: currentVersion };
   }
 
-  if (channel === 'dev') {
-    const target =
-      trimmedOverride || deriveSnapshotVersion(currentVersion, 'dev', refName, sha, now);
-    if (!DEV_SEMVER_RE.test(target)) {
-      fail(`Dev version must match X.Y.Z-dev.<suffix>, got "${target}".`);
-    }
-    return target;
-  }
-
-  fail(`Unsupported channel "${String(channel)}" (expected candidate, insiders, or dev).`);
+  fail(
+    `Invalid release version "${params.version ?? ''}" (expected empty, package.json version, 'insiders', X.Y.Z-insiders.<id>, 'dev', or X.Y.Z-dev.<id>).`,
+  );
 }
 
 export function collectExportTargets(exportsField: unknown): string[] {
@@ -353,9 +291,7 @@ export async function runPackWorkspace(
 ): Promise<RunPackWorkspaceResult> {
   const {
     mode,
-    channel = 'auto',
     version = '',
-    versionOverride = '',
     tarballsDir = '.release/tarballs',
     workingDirectory = '.',
     checkRepository = true,
@@ -401,19 +337,8 @@ export async function runPackWorkspace(
   const currentVersion = uniqueVersions[0];
   const resolved =
     mode === 'check'
-      ? {
-          channel: (channel === 'auto' ? 'candidate' : channel) as ReleaseChannel,
-          version: currentVersion,
-        }
-      : resolveChannelAndTargetVersion({
-          currentVersion,
-          channel,
-          version,
-          versionOverride,
-          refName,
-          sha,
-          now,
-        });
+      ? { channel: 'candidate' as ReleaseChannel, version: currentVersion }
+      : resolveChannelAndVersion({ currentVersion, version, refName, sha, now });
   const resolvedChannel = resolved.channel;
   const targetVersion = resolved.version;
 
@@ -483,12 +408,9 @@ export async function runPackWorkspace(
 
 async function main(): Promise<void> {
   const mode = (process.env.PACK_MODE || 'pack').trim() as PackMode;
-  const channel = (process.env.PACK_CHANNEL || 'auto').trim() as PackChannelInput;
   const result = await runPackWorkspace({
     mode,
-    channel,
     version: process.env.PACK_VERSION || '',
-    versionOverride: process.env.PACK_VERSION_OVERRIDE || '',
     tarballsDir: process.env.PACK_TARBALLS_DIR || '.release/tarballs',
     workingDirectory: process.env.PACK_WORKING_DIRECTORY || '.',
     checkRepository: (process.env.PACK_CHECK_REPOSITORY || 'true').trim().toLowerCase() !== 'false',

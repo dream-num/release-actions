@@ -7,8 +7,7 @@ import { describe, it } from 'node:test';
 import {
   collectExportTargets,
   deriveSnapshotVersion,
-  resolveChannelAndTargetVersion,
-  resolveTargetVersion,
+  resolveChannelAndVersion,
   runPackWorkspace,
   type PackageManifest,
 } from './pack.ts';
@@ -86,15 +85,50 @@ describe('pack-npm-workspace', () => {
     );
   });
 
-  it('rejects version-override in candidate channel', () => {
+  it('derives channel from single version input and fails closed on candidate mismatch', () => {
+    const fixedNow = new Date('2026-12-16T09:00:00Z');
+    assert.deepEqual(resolveChannelAndVersion({ currentVersion: '0.1.0', version: '' }), {
+      channel: 'candidate',
+      version: '0.1.0',
+    });
+    assert.deepEqual(resolveChannelAndVersion({ currentVersion: '0.1.0', version: 'v0.1.0' }), {
+      channel: 'candidate',
+      version: '0.1.0',
+    });
+    assert.deepEqual(
+      resolveChannelAndVersion({
+        currentVersion: '0.1.0',
+        version: 'insiders',
+        refName: 'main',
+        sha: 'abcdef1234567',
+        now: fixedNow,
+      }),
+      { channel: 'insiders', version: '0.1.0-insiders.20261216-abcdef1' },
+    );
+    assert.deepEqual(
+      resolveChannelAndVersion({
+        currentVersion: '0.1.0',
+        version: 'dev',
+        refName: 'feat/x',
+        sha: 'abcdef1234567',
+        now: fixedNow,
+      }),
+      { channel: 'dev', version: '0.1.0-dev.feat-x-abcdef1' },
+    );
+    assert.deepEqual(
+      resolveChannelAndVersion({
+        currentVersion: '0.1.0',
+        version: '1.7.0-insiders.20261222-3941b06',
+      }),
+      { channel: 'insiders', version: '1.7.0-insiders.20261222-3941b06' },
+    );
     assert.throws(
-      () =>
-        resolveTargetVersion({
-          currentVersion: '0.1.0',
-          channel: 'candidate',
-          versionOverride: '0.2.0',
-        }),
-      /version-override is not allowed/u,
+      () => resolveChannelAndVersion({ currentVersion: '0.1.0', version: '0.2.0' }),
+      /Candidate version mismatch/u,
+    );
+    assert.throws(
+      () => resolveChannelAndVersion({ currentVersion: '0.1.0', version: '0.1.0-nightly.1' }),
+      /Invalid release version/u,
     );
   });
 
@@ -113,11 +147,11 @@ describe('pack-npm-workspace', () => {
     try {
       const res = await runPackWorkspace({
         mode: 'check',
-        channel: 'candidate',
         workingDirectory: root,
         githubRepository: 'dream-num/demo',
         execPack: (_dir, absDir, outDir) => makeTarball(absDir, outDir),
       });
+      assert.equal(res.channel, 'candidate');
       assert.equal(res.version, '0.1.0');
       assert.equal(res.tarballsDir, '');
       assert.deepEqual(res.packages, ['my-cli', '@scope/core']);
@@ -132,7 +166,7 @@ describe('pack-npm-workspace', () => {
       const originalCore = readFileSync(join(root, 'packages/core/package.json'), 'utf8');
       const res = await runPackWorkspace({
         mode: 'pack',
-        channel: 'insiders',
+        version: 'insiders',
         workingDirectory: root,
         githubRepository: 'dream-num/demo',
         ref: 'refs/heads/main',
@@ -141,10 +175,10 @@ describe('pack-npm-workspace', () => {
         now: new Date('2026-12-16T00:00:00Z'),
         execPack: (_dir, absDir, outDir) => makeTarball(absDir, outDir),
       });
+      assert.equal(res.channel, 'insiders');
       assert.equal(res.version, '0.1.0-insiders.20261216-1234567');
       assert.equal(res.tarballsDir, '.release/tarballs');
       assert.equal(readdirSync(join(root, '.release/tarballs')).length, 2);
-      // Original package.json is restored verbatim.
       assert.equal(readFileSync(join(root, 'packages/core/package.json'), 'utf8'), originalCore);
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -158,7 +192,6 @@ describe('pack-npm-workspace', () => {
         () =>
           runPackWorkspace({
             mode: 'check',
-            channel: 'candidate',
             workingDirectory: root,
             githubRepository: 'dream-num/other-repo',
             execPack: (_dir, absDir, outDir) => makeTarball(absDir, outDir),
@@ -177,7 +210,6 @@ describe('pack-npm-workspace', () => {
         () =>
           runPackWorkspace({
             mode: 'check',
-            channel: 'candidate',
             workingDirectory: root,
             githubRepository: 'dream-num/demo',
             execPack: (_dir, absDir, outDir) => {
@@ -193,56 +225,6 @@ describe('pack-npm-workspace', () => {
     }
   });
 
-  it('derives channel automatically in single-version mode and rejects mismatched candidate versions', () => {
-    assert.deepEqual(
-      resolveChannelAndTargetVersion({ currentVersion: '1.7.0-alpha.2', version: '' }),
-      { channel: 'candidate', version: '1.7.0-alpha.2' },
-    );
-    assert.deepEqual(
-      resolveChannelAndTargetVersion({ currentVersion: '1.7.0-alpha.2', version: 'v1.7.0-alpha.2' }),
-      { channel: 'candidate', version: '1.7.0-alpha.2' },
-    );
-    assert.deepEqual(
-      resolveChannelAndTargetVersion({
-        currentVersion: '1.7.0-alpha.2',
-        version: '1.7.0-insiders.20261222-3941b06',
-      }),
-      { channel: 'insiders', version: '1.7.0-insiders.20261222-3941b06' },
-    );
-    assert.deepEqual(
-      resolveChannelAndTargetVersion({
-        currentVersion: '1.7.0-alpha.2',
-        version: '1.7.0-dev.20261222-abc1234',
-      }),
-      { channel: 'dev', version: '1.7.0-dev.20261222-abc1234' },
-    );
-    assert.throws(
-      () =>
-        resolveChannelAndTargetVersion({
-          currentVersion: '1.7.0-alpha.2',
-          version: '1.7.0-alpha.3',
-        }),
-      /Candidate version mismatch/u,
-    );
-    assert.throws(
-      () =>
-        resolveChannelAndTargetVersion({
-          currentVersion: '1.7.0-alpha.2',
-          version: '1.7.0-nightly.1',
-        }),
-      /Invalid release version/u,
-    );
-    assert.throws(
-      () =>
-        resolveChannelAndTargetVersion({
-          currentVersion: '1.7.0-alpha.2',
-          version: '1.7.0-dev.1',
-          versionOverride: '1.7.0-dev.2',
-        }),
-      /not both/u,
-    );
-  });
-
   it('fails fast in pack mode when channel and branch ref violate release policy', async () => {
     const root = createFixtureWorkspace();
     try {
@@ -250,7 +232,7 @@ describe('pack-npm-workspace', () => {
         () =>
           runPackWorkspace({
             mode: 'pack',
-            channel: 'dev',
+            version: 'dev',
             workingDirectory: root,
             githubRepository: 'dream-num/demo',
             ref: 'refs/heads/main',
@@ -264,7 +246,7 @@ describe('pack-npm-workspace', () => {
         () =>
           runPackWorkspace({
             mode: 'pack',
-            channel: 'insiders',
+            version: 'insiders',
             workingDirectory: root,
             githubRepository: 'dream-num/demo',
             ref: 'refs/heads/feat/x',
@@ -278,7 +260,7 @@ describe('pack-npm-workspace', () => {
         () =>
           runPackWorkspace({
             mode: 'pack',
-            channel: 'candidate',
+            version: '',
             workingDirectory: root,
             githubRepository: 'dream-num/demo',
             ref: 'refs/tags/v0.1.0',
