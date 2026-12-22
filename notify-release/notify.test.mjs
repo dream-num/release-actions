@@ -14,7 +14,7 @@ test('formatWeComMarkdown renders structured promotion summary with release repo
     reportBaseUrl: 'https://insider-npm-registry.univer.work',
     runUrl: 'https://github.com/dream-num/univer-rs/actions/runs/123',
   });
-  assert.match(md, /Public NPM Promotion/);
+  assert.match(md, /Public Promotion/);
   assert.match(md, /total 27, published 27/);
   assert.match(md, /https:\/\/insider-npm-registry\.univer\.work\/\?version=1\.7\.0-alpha\.1/);
 });
