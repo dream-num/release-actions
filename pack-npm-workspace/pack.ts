@@ -199,17 +199,17 @@ function verifyTarball(pkg: DiscoveredPackage, tarballPath: string): string[] {
     .filter(Boolean);
   const entrySet = new Set(entries);
 
-  for (const target of collectExportTargets(pkg.manifest.exports)) {
+  const packedPkgRaw = execFileSync('tar', ['-xOf', tarballPath, 'package/package.json'], {
+    encoding: 'utf8',
+  });
+  const packedPkg = JSON.parse(packedPkgRaw) as PackageManifest;
+
+  for (const target of collectExportTargets(packedPkg.exports)) {
     const normalized = `package/${target.replace(/^\.\//u, '')}`;
     if (!entrySet.has(normalized)) {
       errors.push(`${pkg.dir}: packed tarball is missing exported file "${normalized}".`);
     }
   }
-
-  const packedPkgRaw = execFileSync('tar', ['-xOf', tarballPath, 'package/package.json'], {
-    encoding: 'utf8',
-  });
-  const packedPkg = JSON.parse(packedPkgRaw) as PackageManifest;
   for (const depField of ['dependencies', 'optionalDependencies', 'peerDependencies'] as const) {
     const deps = packedPkg[depField] ?? {};
     for (const [depName, spec] of Object.entries(deps)) {

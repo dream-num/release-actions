@@ -181,6 +181,36 @@ describe('pack-npm-workspace', () => {
     }
   });
 
+  it('validates exports from packed package.json (supporting publishConfig.exports)', async () => {
+    const root = createFixtureWorkspace();
+    try {
+      const corePkgPath = join(root, 'packages/core/package.json');
+      const coreManifest = JSON.parse(readFileSync(corePkgPath, 'utf8'));
+      coreManifest.exports = { '.': './src/index.ts' };
+      coreManifest.publishConfig = {
+        access: 'public',
+        exports: { '.': './dist/index.js' },
+      };
+      writeFileSync(corePkgPath, `${JSON.stringify(coreManifest, null, 2)}\n`, 'utf8');
+
+      const res = await runPackWorkspace({
+        mode: 'check',
+        workingDirectory: root,
+        githubRepository: 'dream-num/demo',
+        execPack: (_dir, absDir, outDir) => {
+          const manifest = JSON.parse(readFileSync(join(absDir, 'package.json'), 'utf8'));
+          if (manifest.publishConfig?.exports) {
+            manifest.exports = manifest.publishConfig.exports;
+          }
+          makeTarball(absDir, outDir, manifest);
+        },
+      });
+      assert.equal(res.version, '0.1.0');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('fails closed when packed tarball retains unresolved workspace:* dependency', async () => {
     const root = createFixtureWorkspace();
     try {
