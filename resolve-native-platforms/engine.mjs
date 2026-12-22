@@ -57,11 +57,20 @@ export function parsePlatformList(raw, { profiles = {}, aliases = {} } = {}) {
  * @returns {string}
  */
 export function platformsFromGroups(unitSpec, groupsInput) {
-    if (!groupsInput || typeof groupsInput !== 'object') return '';
+    if (groupsInput === undefined || groupsInput === null) return '';
+    if (typeof groupsInput !== 'object' || Array.isArray(groupsInput)) {
+        throw new Error('groups must be a JSON object mapping group names to booleans');
+    }
     const entries = Object.entries(groupsInput).filter(([, v]) => v !== undefined && v !== '');
     if (entries.length === 0) return '';
     const declared = unitSpec.groups ?? {};
-    const isOn = (v) => v === true || String(v).toLowerCase() === 'true';
+    const parseBool = (key, v) => {
+        if (typeof v === 'boolean') return v;
+        const lower = String(v).trim().toLowerCase();
+        if (lower === 'true') return true;
+        if (lower === 'false') return false;
+        throw new Error(`Invalid boolean value for platform group "${key}": ${JSON.stringify(v)}`);
+    };
 
     let allOn = true;
     const selected = [];
@@ -70,7 +79,7 @@ export function platformsFromGroups(unitSpec, groupsInput) {
         if (!Object.hasOwn(declared, groupKey)) {
             throw new Error(`Unknown platform group "${groupKey}". Valid: ${Object.keys(declared).join(', ')}`);
         }
-        if (isOn(rawVal)) {
+        if (parseBool(groupKey, rawVal)) {
             for (const id of declared[groupKey]) {
                 if (!seen.has(id)) {
                     seen.add(id);
@@ -93,12 +102,15 @@ export function platformsFromGroups(unitSpec, groupsInput) {
  * @param {{ bindingVersion?: string, sourceSha?: string, npmTag?: string }} params
  */
 export function assertInsidersVersionMatchesCommit({ bindingVersion = '', sourceSha = '', npmTag = '' }) {
-    if (npmTag !== 'insiders') return;
+    if (String(npmTag ?? '').trim() !== 'insiders') return;
     const version = String(bindingVersion ?? '').trim();
-    const sha = String(sourceSha ?? '').trim().toLowerCase();
-    if (!version || !sha) return;
+    if (!version) return;
     const match = /-([0-9a-f]{7,40})$/i.exec(version);
     if (!match) return;
+    const sha = String(sourceSha ?? '').trim().toLowerCase();
+    if (!sha) {
+        throw new Error(`Insiders binding version "${version}" requires a non-empty sourceSha for commit verification.`);
+    }
     const expectedPrefix = match[1].toLowerCase();
     if (!sha.startsWith(expectedPrefix)) {
         throw new Error(
@@ -141,12 +153,24 @@ export function resolveNativePlatforms({
         throw new Error(`Unit "${unit}" must define a non-empty targets array`);
     }
 
-    assertInsidersVersionMatchesCommit({ bindingVersion, sourceSha, npmTag });
+    const normalizedTag = String(npmTag ?? '').trim();
+    assertInsidersVersionMatchesCommit({ bindingVersion, sourceSha, npmTag: normalizedTag });
 
-    if (skipLoaderPackage && !NON_FORMAL_TAGS.has(npmTag)) {
+    if (skipLoaderPackage && !NON_FORMAL_TAGS.has(normalizedTag)) {
         throw new Error(
-            `skip-loader-package=true is only allowed for dev/insiders channels, got npmTag="${npmTag}". Formal releases must include the loader package and all platforms.`,
+            `skip-loader-package=true is only allowed for dev/insiders channels, got npmTag="${normalizedTag}". Formal releases must include the loader package and all platforms.`,
         );
+    }
+
+    const validIds = new Set();
+    for (const t of unitSpec.targets) {
+        if (typeof t?.id !== 'string' || !t.id.trim()) {
+            throw new Error(`Unit "${unit}" contains a target with a missing or non-string id`);
+        }
+        if (validIds.has(t.id)) {
+            throw new Error(`Unit "${unit}" defines duplicate target id "${t.id}"`);
+        }
+        validIds.add(t.id);
     }
 
     const effectiveRaw = String(platforms ?? '').trim() || platformsFromGroups(unitSpec, groups);
@@ -155,13 +179,12 @@ export function resolveNativePlatforms({
         aliases: unitSpec.aliases ?? {},
     });
 
-    if (requested.length > 0 && !NON_FORMAL_TAGS.has(npmTag)) {
+    if (requested.length > 0 && !NON_FORMAL_TAGS.has(normalizedTag)) {
         throw new Error(
-            `Restricting platforms (${requested.join(', ')}) is only allowed for dev/insiders channels, got npmTag="${npmTag}". Formal releases must build all platforms.`,
+            `Restricting platforms (${requested.join(', ')}) is only allowed for dev/insiders channels, got npmTag="${normalizedTag}". Formal releases must build all platforms.`,
         );
     }
 
-    const validIds = new Set(unitSpec.targets.map((t) => t.id));
     const unknown = requested.filter((id) => !validIds.has(id));
     if (unknown.length > 0) {
         throw new Error(`Unknown ${unit} platform(s): ${unknown.join(', ')}. Valid: ${[...validIds].join(', ')}`);
@@ -176,6 +199,12 @@ export function resolveNativePlatforms({
         if (reuseNonMusl) return isLinux(t) && t.id.endsWith('-musl');
         return true;
     });
+
+    if (selected.length === 0) {
+        throw new Error(
+            `No targets matched for unit "${unit}" (platforms="${effectiveRaw}", reuseNonMusl=${reuseNonMusl}).`,
+        );
+    }
 
     const nonLinux = selected.filter((t) => !isLinux(t));
     const linux = selected.filter((t) => isLinux(t));

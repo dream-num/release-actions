@@ -6,7 +6,14 @@ function main() {
     const env = process.env;
     const config = loadPlatformConfig(env.INPUT_CONFIG || '');
     const groupsRaw = String(env.INPUT_GROUPS ?? '').trim();
-    const groups = groupsRaw ? JSON.parse(groupsRaw) : null;
+    let groups = null;
+    if (groupsRaw) {
+        const parsed = JSON.parse(groupsRaw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw new Error('INPUT_GROUPS must be a JSON object mapping group names to booleans');
+        }
+        groups = parsed;
+    }
 
     const result = resolveNativePlatforms({
         config,
