@@ -44,7 +44,7 @@ jobs:
           package-manager-cache: false
       - name: Repo hygiene guard (zero binaries, zero node_modules, size caps)
         run: node scripts/check-repo-hygiene.ts
-      - run: node --test _shared/*.test.mjs create-github-app-token/*.test.mjs promote-npm/*.test.mjs finalize-public-promotion/*.test.mjs publish-npm-insider/*.test.mjs bump-npm-versions/*.test.mjs pack-npm-workspace/*.test.ts tag-release/*.test.mjs sync-public-sdk/*.test.mjs sync-insiders-sdk/*.test.mjs notify-release/*.test.mjs detect-changed-targets/*.test.mjs lint-release-workflows/*.test.mjs scripts/*.test.ts
+      - run: node --test _shared/*.test.mjs create-github-app-token/*.test.mjs promote-npm/*.test.mjs finalize-public-promotion/*.test.mjs publish-npm-insider/*.test.mjs bump-npm-versions/*.test.mjs pack-npm-workspace/*.test.ts tag-release/*.test.mjs sync-public-sdk/*.test.mjs sync-insiders-sdk/*.test.mjs notify-release/*.test.mjs detect-changed-targets/*.test.mjs resolve-native-platforms/*.test.mjs lint-release-workflows/*.test.mjs scripts/*.test.ts
       - id: validate
         continue-on-error: true
         uses: ./promote-npm

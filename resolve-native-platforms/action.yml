@@ -1,0 +1,79 @@
+name: Resolve Native Binding Platforms
+description: Deterministically resolve native build platform matrices from a declarative Schema 1 manifest with formal-channel fail-closed guards and insiders SHA verification.
+
+inputs:
+  config:
+    description: Path to a Schema 1 JSON native platform manifest.
+    required: true
+  unit:
+    description: Unit key defined under config.units.
+    required: true
+  platforms:
+    description: Optional comma/whitespace-separated list of platform IDs, aliases, or profile names ("all" or empty builds the full matrix).
+    required: false
+    default: ''
+  groups:
+    description: Optional JSON object of boolean group toggles (used only when platforms is empty).
+    required: false
+    default: ''
+  npm-tag:
+    description: Target npm dist-tag (only "dev" and "insiders" permit platform subsetting or skip-loader-package).
+    required: false
+    default: ''
+  binding-version:
+    description: Optional binding version to verify commit SHA suffix against source-sha on insiders.
+    required: false
+    default: ''
+  source-sha:
+    description: Source commit SHA used to verify insiders binding-version suffix.
+    required: false
+    default: ${{ github.sha }}
+  reuse-non-musl:
+    description: Set "true" to select only -musl Linux targets when reusing non-musl artifacts.
+    required: false
+    default: 'false'
+  skip-loader-package:
+    description: Set "true" for backfill runs that skip publishing the loader package (dev/insiders only).
+    required: false
+    default: 'false'
+
+outputs:
+  matrix:
+    description: JSON matrix object ({ include: [...] }) of all selected target entries.
+    value: ${{ steps.resolve.outputs.matrix }}
+  non-linux-matrix:
+    description: JSON matrix object ({ include: [...] }) of selected non-Linux target entries.
+    value: ${{ steps.resolve.outputs.non_linux_matrix }}
+  linux-targets:
+    description: JSON array of selected Linux target triples/IDs.
+    value: ${{ steps.resolve.outputs.linux_targets }}
+  selected-platforms:
+    description: JSON array of selected platform IDs.
+    value: ${{ steps.resolve.outputs.selected_platforms }}
+  has-linux:
+    description: "'true' if at least one Linux target is selected, otherwise 'false'."
+    value: ${{ steps.resolve.outputs.has_linux }}
+  has-non-linux:
+    description: "'true' if at least one non-Linux target is selected, otherwise 'false'."
+    value: ${{ steps.resolve.outputs.has_non_linux }}
+  has-macos:
+    description: "'true' if at least one macOS (darwin) target is selected, otherwise 'false'."
+    value: ${{ steps.resolve.outputs.has_macos }}
+
+runs:
+  using: composite
+  steps:
+    - id: resolve
+      name: Resolve native platforms
+      shell: bash
+      env:
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_UNIT: ${{ inputs.unit }}
+        INPUT_PLATFORMS: ${{ inputs.platforms }}
+        INPUT_GROUPS: ${{ inputs.groups }}
+        INPUT_NPM_TAG: ${{ inputs.npm-tag }}
+        INPUT_BINDING_VERSION: ${{ inputs.binding-version }}
+        INPUT_SOURCE_SHA: ${{ inputs.source-sha }}
+        INPUT_REUSE_NON_MUSL: ${{ inputs.reuse-non-musl }}
+        INPUT_SKIP_LOADER_PACKAGE: ${{ inputs.skip-loader-package }}
+      run: node "${{ github.action_path }}/cli.mjs"
