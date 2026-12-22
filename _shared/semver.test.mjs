@@ -34,7 +34,14 @@ test('compareSemVer follows SemVer precedence for stable and prerelease versions
 
 test('normalizePromotableVersion and deriveCandidateDistTag handle main, release/*, and prereleases', () => {
   assert.equal(normalizePromotableVersion('v1.7.0-rc.1'), '1.7.0-rc.1');
+  assert.equal(normalizePromotableVersion('1.7.0-alpha.0'), '1.7.0-alpha.0');
+  assert.equal(normalizePromotableVersion('1.7.0-rc.20261222'), '1.7.0-rc.20261222');
   assert.throws(() => normalizePromotableVersion('1.7.0-insiders.1'), /Promotable version/);
+  assert.throws(() => normalizePromotableVersion('1.7.0-alpha.1-insiders.1'), /Promotable version/);
+  assert.throws(() => normalizePromotableVersion('1.7.0-alpha.1-dev.1'), /Promotable version/);
+  assert.throws(() => normalizePromotableVersion('1.7.0-alpha.01'), /exact SemVer/);
+  assert.throws(() => normalizePromotableVersion('1.6.3-fix-1'), /Promotable version/);
+  assert.throws(() => normalizePromotableVersion('1.7.0-alpha.2-fix.1'), /Promotable version/);
   assert.equal(normalizeReleaseBranchDistTag('refs/heads/release/core/0.15'), 'release-core-0.15');
   assert.equal(deriveCandidateDistTag({ version: '1.7.0', ref: 'refs/heads/main' }), 'latest');
   assert.equal(deriveCandidateDistTag({ version: '1.7.0', ref: 'refs/heads/release/0.15' }), 'release-0.15');
