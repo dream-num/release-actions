@@ -6,7 +6,7 @@ inputs:
     required: false
     default: pack
   version:
-    description: "Release version (mode=pack): leave empty or match package.json for candidate; 'insiders' or X.Y.Z-insiders.<id> on main; 'dev' or X.Y.Z-dev.<id> on feature branch"
+    description: "Release SemVer (mode=pack): leave empty or match package.json for candidate; X.Y.Z-insiders.<id> on main; X.Y.Z-dev.<id> on feature branch"
     required: false
     default: ""
   tarballs-dir:
@@ -47,6 +47,4 @@ runs:
         PACK_CHECK_REPOSITORY: ${{ inputs.check-repository }}
         PACK_GITHUB_REPOSITORY: ${{ github.repository }}
         PACK_GITHUB_REF: ${{ github.ref }}
-        PACK_GITHUB_REF_NAME: ${{ github.ref_name }}
-        PACK_GITHUB_SHA: ${{ github.sha }}
       run: node "${{ github.action_path }}/pack.ts"

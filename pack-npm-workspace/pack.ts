@@ -61,9 +61,6 @@ export interface RunPackWorkspaceOptions {
   checkRepository?: boolean;
   githubRepository?: string;
   ref?: string;
-  refName?: string;
-  sha?: string;
-  now?: Date;
   execPack?: (dir: string, absDir: string, outDir: string) => void;
 }
 
@@ -78,44 +75,11 @@ function fail(message: string): never {
   throw new Error(message);
 }
 
-function sanitizeSegment(raw: string): string {
-  const cleaned = raw
-    .toLowerCase()
-    .replace(/[^0-9a-z-]+/gu, '-')
-    .replace(/^-+|-+$/gu, '')
-    .slice(0, 24);
-  return cleaned || 'branch';
-}
-
-export function deriveSnapshotVersion(
-  baseVersion: string,
-  channel: 'insiders' | 'dev',
-  refName: string,
-  sha: string,
-  now: Date = new Date(),
-): string {
-  const core = baseVersion.replace(/-.+$/u, '');
-  const shortSha = (sha || '0000000').slice(0, 7);
-  if (channel === 'insiders') {
-    const ymd = [
-      now.getUTCFullYear(),
-      String(now.getUTCMonth() + 1).padStart(2, '0'),
-      String(now.getUTCDate()).padStart(2, '0'),
-    ].join('');
-    return `${core}-insiders.${ymd}-${shortSha}`;
-  }
-  const branchSlug = sanitizeSegment(refName);
-  return `${core}-dev.${branchSlug}-${shortSha}`;
-}
-
 export function resolveChannelAndVersion(params: {
   currentVersion: string;
   version?: string;
-  refName?: string;
-  sha?: string;
-  now?: Date;
 }): { channel: ReleaseChannel; version: string } {
-  const { currentVersion, refName = '', sha = '', now } = params;
+  const { currentVersion } = params;
   const trimmed = (params.version ?? '').trim().replace(/^v(?=\d)/u, '');
 
   if (!trimmed) {
@@ -127,18 +91,6 @@ export function resolveChannelAndVersion(params: {
     return { channel: 'candidate', version: currentVersion };
   }
 
-  if (trimmed === 'insiders') {
-    return {
-      channel: 'insiders',
-      version: deriveSnapshotVersion(currentVersion, 'insiders', refName, sha, now),
-    };
-  }
-  if (trimmed === 'dev') {
-    return {
-      channel: 'dev',
-      version: deriveSnapshotVersion(currentVersion, 'dev', refName, sha, now),
-    };
-  }
   if (INSIDERS_SEMVER_RE.test(trimmed)) {
     return { channel: 'insiders', version: trimmed };
   }
@@ -155,7 +107,7 @@ export function resolveChannelAndVersion(params: {
   }
 
   fail(
-    `Invalid release version "${params.version ?? ''}" (expected empty, package.json version, 'insiders', X.Y.Z-insiders.<id>, 'dev', or X.Y.Z-dev.<id>).`,
+    `Invalid release version "${params.version ?? ''}" (expected empty, package.json version, X.Y.Z-insiders.<id>, or X.Y.Z-dev.<id>).`,
   );
 }
 
@@ -297,9 +249,6 @@ export async function runPackWorkspace(
     checkRepository = true,
     githubRepository = '',
     ref = '',
-    refName = '',
-    sha = '',
-    now,
     execPack = defaultExecPack,
   } = options;
 
@@ -338,7 +287,7 @@ export async function runPackWorkspace(
   const resolved =
     mode === 'check'
       ? { channel: 'candidate' as ReleaseChannel, version: currentVersion }
-      : resolveChannelAndVersion({ currentVersion, version, refName, sha, now });
+      : resolveChannelAndVersion({ currentVersion, version });
   const resolvedChannel = resolved.channel;
   const targetVersion = resolved.version;
 
@@ -416,8 +365,6 @@ async function main(): Promise<void> {
     checkRepository: (process.env.PACK_CHECK_REPOSITORY || 'true').trim().toLowerCase() !== 'false',
     githubRepository: process.env.PACK_GITHUB_REPOSITORY || '',
     ref: process.env.PACK_GITHUB_REF || '',
-    refName: process.env.PACK_GITHUB_REF_NAME || '',
-    sha: process.env.PACK_GITHUB_SHA || '',
   });
 
   console.log(
