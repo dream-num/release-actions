@@ -16,6 +16,7 @@ import {
   DEV_SEMVER_RE,
   INSIDERS_SEMVER_RE,
   PROMOTABLE_PRERELEASE_RE,
+  resolveChannelAndDistTag,
   STABLE_SEMVER_RE,
 } from '../_shared/semver.mjs';
 import { discoverWorkspacePackageDirs } from '../bump-npm-versions/units.mjs';
@@ -60,6 +61,7 @@ export interface RunPackWorkspaceOptions {
   workingDirectory?: string;
   checkRepository?: boolean;
   githubRepository?: string;
+  ref?: string;
   refName?: string;
   sha?: string;
   now?: Date;
@@ -288,6 +290,7 @@ export async function runPackWorkspace(
     workingDirectory = '.',
     checkRepository = true,
     githubRepository = '',
+    ref = '',
     refName = '',
     sha = '',
     now,
@@ -337,6 +340,10 @@ export async function runPackWorkspace(
           sha,
           now,
         });
+
+  if (mode === 'pack') {
+    resolveChannelAndDistTag({ channel, version: targetVersion, ref });
+  }
 
   const absOutDir =
     mode === 'check'
@@ -408,6 +415,7 @@ async function main(): Promise<void> {
     workingDirectory: process.env.PACK_WORKING_DIRECTORY || '.',
     checkRepository: (process.env.PACK_CHECK_REPOSITORY || 'true').trim().toLowerCase() !== 'false',
     githubRepository: process.env.PACK_GITHUB_REPOSITORY || '',
+    ref: process.env.PACK_GITHUB_REF || '',
     refName: process.env.PACK_GITHUB_REF_NAME || '',
     sha: process.env.PACK_GITHUB_SHA || '',
   });

@@ -134,6 +134,7 @@ describe('pack-npm-workspace', () => {
         channel: 'insiders',
         workingDirectory: root,
         githubRepository: 'dream-num/demo',
+        ref: 'refs/heads/main',
         refName: 'main',
         sha: '1234567890abcdef',
         now: new Date('2026-12-16T00:00:00Z'),
@@ -185,6 +186,55 @@ describe('pack-npm-workspace', () => {
             },
           }),
         /unresolved "workspace:\*"/u,
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('fails fast in pack mode when channel and branch ref violate release policy', async () => {
+    const root = createFixtureWorkspace();
+    try {
+      await assert.rejects(
+        () =>
+          runPackWorkspace({
+            mode: 'pack',
+            channel: 'dev',
+            workingDirectory: root,
+            githubRepository: 'dream-num/demo',
+            ref: 'refs/heads/main',
+            refName: 'main',
+            sha: '1234567890abcdef',
+            execPack: (_dir, absDir, outDir) => makeTarball(absDir, outDir),
+          }),
+        /feature branch, not refs\/heads\/main/u,
+      );
+      await assert.rejects(
+        () =>
+          runPackWorkspace({
+            mode: 'pack',
+            channel: 'insiders',
+            workingDirectory: root,
+            githubRepository: 'dream-num/demo',
+            ref: 'refs/heads/feat/x',
+            refName: 'feat/x',
+            sha: '1234567890abcdef',
+            execPack: (_dir, absDir, outDir) => makeTarball(absDir, outDir),
+          }),
+        /insiders snapshots must run from refs\/heads\/main/u,
+      );
+      await assert.rejects(
+        () =>
+          runPackWorkspace({
+            mode: 'pack',
+            channel: 'candidate',
+            workingDirectory: root,
+            githubRepository: 'dream-num/demo',
+            ref: 'refs/tags/v0.1.0',
+            refName: 'v0.1.0',
+            execPack: (_dir, absDir, outDir) => makeTarball(absDir, outDir),
+          }),
+        /Git branch ref/u,
       );
     } finally {
       rmSync(root, { recursive: true, force: true });

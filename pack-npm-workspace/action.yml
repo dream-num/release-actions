@@ -48,6 +48,7 @@ runs:
         PACK_WORKING_DIRECTORY: ${{ inputs.working-directory }}
         PACK_CHECK_REPOSITORY: ${{ inputs.check-repository }}
         PACK_GITHUB_REPOSITORY: ${{ github.repository }}
+        PACK_GITHUB_REF: ${{ github.ref }}
         PACK_GITHUB_REF_NAME: ${{ github.ref_name }}
         PACK_GITHUB_SHA: ${{ github.sha }}
       run: node "${{ github.action_path }}/pack.ts"

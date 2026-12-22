@@ -5,14 +5,11 @@ import {basename, dirname, join, relative, resolve, sep} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {INSIDER_REGISTRY as INSIDER, mintGithubOidcToken} from '../_shared/oidc.mjs';
 import {
-  DEV_SEMVER_RE,
-  INSIDERS_SEMVER_RE,
-  normalizeReleaseBranchDistTag,
-  PROMOTABLE_PRERELEASE_RE,
+  resolveChannelAndDistTag,
   SEMVER_RE,
-  STABLE_SEMVER_RE,
   validateVersion,
 } from '../_shared/semver.mjs';
+export {resolveChannelAndDistTag};
 import {validatePackageName} from '../promote-npm/engine.mjs';
 import {buildFootprintObservationDocument, formatBytes, inspectTarballFootprint} from './footprint.mjs';
 
@@ -58,37 +55,6 @@ export function formatErrorWithCause(error) {
   if (!cause || typeof cause !== 'object') return base;
   const parts = [cause.code, cause.message].filter((v) => typeof v === 'string' && v.length > 0);
   return parts.length > 0 ? `${base} (${parts.join(': ')})` : base;
-}
-
-export function resolveChannelAndDistTag({channel, version, ref}) {
-  validateVersion(version);
-  require(typeof ref === 'string' && /^refs\/heads\/[A-Za-z0-9_./-]+$/u.test(ref),
-    `Release must run from a Git branch ref; got ${ref ?? '<empty>'}`);
-  if (channel === 'candidate') {
-    const maintenanceTag = normalizeReleaseBranchDistTag(ref);
-    require(ref === 'refs/heads/main' || Boolean(maintenanceTag),
-      `candidate releases must run from refs/heads/main or refs/heads/release/*; got ${ref}`);
-    if (STABLE_SEMVER_RE.test(version)) {
-      return {distTag: maintenanceTag ?? 'latest'};
-    }
-    const pre = PROMOTABLE_PRERELEASE_RE.exec(version);
-    require(pre, `Invalid candidate version "${version}": expected X.Y.Z or X.Y.Z-(rc|beta|alpha).<suffix>`);
-    return {distTag: pre[4]};
-  }
-  if (channel === 'insiders') {
-    require(ref === 'refs/heads/main',
-      `insiders snapshots must run from refs/heads/main; got ${ref}`);
-    require(INSIDERS_SEMVER_RE.test(version),
-      `insiders channel requires a -insiders.<suffix> SemVer; got ${version}`);
-    return {distTag: 'insiders'};
-  }
-  if (channel === 'dev') {
-    require(ref !== 'refs/heads/main', 'dev snapshots must run from a feature branch, not refs/heads/main');
-    require(DEV_SEMVER_RE.test(version),
-      `dev channel requires a -dev.<suffix> SemVer; got ${version}`);
-    return {distTag: 'dev'};
-  }
-  throw Error(`Unsupported channel "${channel}": expected candidate, insiders, or dev`);
 }
 
 export async function verifyPublicDependenciesForCandidate(entries, fetcher = fetch) {
