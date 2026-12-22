@@ -2,15 +2,11 @@ name: Pack and verify pnpm NPM workspace
 description: Auto-discover non-private packages from pnpm-workspace.yaml, verify release readiness (version alignment, provenance repository metadata, files whitelist, exports targets, and resolved workspace:* dependencies), and pack tarballs for Insider NPM publishing.
 inputs:
   mode:
-    description: "Execution mode: 'check' (PR release-readiness verification in temp dir) or 'pack' (verify, resolve/override version, and emit tarballs)"
+    description: "Execution mode: 'check' (PR release-readiness verification in temp dir) or 'pack' (verify, resolve channel & version, and emit tarballs)"
     required: false
     default: pack
-  channel:
-    description: "Release channel for mode=pack: candidate | insiders | dev"
-    required: false
-    default: candidate
-  version-override:
-    description: "Optional SemVer override for insiders/dev channels (leave empty to auto-derive; rejected in candidate)"
+  version:
+    description: "Release SemVer (mode=pack): leave empty or match package.json for candidate; X.Y.Z-insiders.<id> on main; X.Y.Z-dev.<id> on feature branch"
     required: false
     default: ""
   tarballs-dir:
@@ -26,6 +22,9 @@ inputs:
     required: false
     default: "true"
 outputs:
+  channel:
+    description: "Resolved release channel (candidate, insiders, or dev)"
+    value: ${{ steps.run.outputs.channel }}
   version:
     description: "Resolved SemVer across all public workspace packages"
     value: ${{ steps.run.outputs.version }}
@@ -42,13 +41,10 @@ runs:
       shell: bash
       env:
         PACK_MODE: ${{ inputs.mode }}
-        PACK_CHANNEL: ${{ inputs.channel }}
-        PACK_VERSION_OVERRIDE: ${{ inputs.version-override }}
+        PACK_VERSION: ${{ inputs.version }}
         PACK_TARBALLS_DIR: ${{ inputs.tarballs-dir }}
         PACK_WORKING_DIRECTORY: ${{ inputs.working-directory }}
         PACK_CHECK_REPOSITORY: ${{ inputs.check-repository }}
         PACK_GITHUB_REPOSITORY: ${{ github.repository }}
         PACK_GITHUB_REF: ${{ github.ref }}
-        PACK_GITHUB_REF_NAME: ${{ github.ref_name }}
-        PACK_GITHUB_SHA: ${{ github.sha }}
       run: node "${{ github.action_path }}/pack.ts"

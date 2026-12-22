@@ -55,20 +55,17 @@ export interface DiscoveredPackage {
 
 export interface RunPackWorkspaceOptions {
   mode: PackMode;
-  channel: ReleaseChannel;
-  versionOverride?: string;
+  version?: string;
   tarballsDir?: string;
   workingDirectory?: string;
   checkRepository?: boolean;
   githubRepository?: string;
   ref?: string;
-  refName?: string;
-  sha?: string;
-  now?: Date;
   execPack?: (dir: string, absDir: string, outDir: string) => void;
 }
 
 export interface RunPackWorkspaceResult {
+  channel: ReleaseChannel;
   version: string;
   tarballsDir: string;
   packages: string[];
@@ -78,78 +75,40 @@ function fail(message: string): never {
   throw new Error(message);
 }
 
-function sanitizeSegment(raw: string): string {
-  const cleaned = raw
-    .toLowerCase()
-    .replace(/[^0-9a-z-]+/gu, '-')
-    .replace(/^-+|-+$/gu, '')
-    .slice(0, 24);
-  return cleaned || 'branch';
-}
-
-export function deriveSnapshotVersion(
-  baseVersion: string,
-  channel: 'insiders' | 'dev',
-  refName: string,
-  sha: string,
-  now: Date = new Date(),
-): string {
-  const core = baseVersion.replace(/-.+$/u, '');
-  const shortSha = (sha || '0000000').slice(0, 7);
-  if (channel === 'insiders') {
-    const ymd = [
-      now.getUTCFullYear(),
-      String(now.getUTCMonth() + 1).padStart(2, '0'),
-      String(now.getUTCDate()).padStart(2, '0'),
-    ].join('');
-    return `${core}-insiders.${ymd}-${shortSha}`;
-  }
-  const branchSlug = sanitizeSegment(refName);
-  return `${core}-dev.${branchSlug}-${shortSha}`;
-}
-
-export function resolveTargetVersion(params: {
+export function resolveChannelAndVersion(params: {
   currentVersion: string;
-  channel: ReleaseChannel;
-  versionOverride?: string;
-  refName?: string;
-  sha?: string;
-  now?: Date;
-}): string {
-  const { currentVersion, channel, refName = '', sha = '', now } = params;
-  const trimmedOverride = (params.versionOverride ?? '').trim();
+  version?: string;
+}): { channel: ReleaseChannel; version: string } {
+  const { currentVersion } = params;
+  const trimmed = (params.version ?? '').trim().replace(/^v(?=\d)/u, '');
 
-  if (channel === 'candidate') {
-    if (trimmedOverride) {
-      fail('version-override is not allowed when channel=candidate.');
-    }
+  if (!trimmed) {
     if (!STABLE_SEMVER_RE.test(currentVersion) && !PROMOTABLE_PRERELEASE_RE.test(currentVersion)) {
       fail(
         `Workspace version "${currentVersion}" is not a promotable candidate SemVer (expected X.Y.Z or X.Y.Z-(alpha|beta|rc).<suffix>).`,
       );
     }
-    return currentVersion;
+    return { channel: 'candidate', version: currentVersion };
   }
 
-  if (channel === 'insiders') {
-    const target =
-      trimmedOverride || deriveSnapshotVersion(currentVersion, 'insiders', refName, sha, now);
-    if (!INSIDERS_SEMVER_RE.test(target)) {
-      fail(`Insiders version must match X.Y.Z-insiders.<suffix>, got "${target}".`);
+  if (INSIDERS_SEMVER_RE.test(trimmed)) {
+    return { channel: 'insiders', version: trimmed };
+  }
+  if (DEV_SEMVER_RE.test(trimmed)) {
+    return { channel: 'dev', version: trimmed };
+  }
+  if (STABLE_SEMVER_RE.test(trimmed) || PROMOTABLE_PRERELEASE_RE.test(trimmed)) {
+    if (trimmed !== currentVersion) {
+      fail(
+        `Candidate version mismatch: input "${trimmed}" does not match package.json "${currentVersion}".`,
+      );
     }
-    return target;
+    return { channel: 'candidate', version: currentVersion };
   }
 
-  if (channel === 'dev') {
-    const target =
-      trimmedOverride || deriveSnapshotVersion(currentVersion, 'dev', refName, sha, now);
-    if (!DEV_SEMVER_RE.test(target)) {
-      fail(`Dev version must match X.Y.Z-dev.<suffix>, got "${target}".`);
-    }
-    return target;
-  }
-
-  fail(`Unsupported channel "${String(channel)}" (expected candidate, insiders, or dev).`);
+  fail(
+    `Invalid release version "${params.version ?? ''}" (expected empty, package.json version, X.Y.Z-insiders.<id>, or X.Y.Z-dev.<id>).`,
+  );
 }
 
 export function collectExportTargets(exportsField: unknown): string[] {
@@ -240,17 +199,17 @@ function verifyTarball(pkg: DiscoveredPackage, tarballPath: string): string[] {
     .filter(Boolean);
   const entrySet = new Set(entries);
 
-  for (const target of collectExportTargets(pkg.manifest.exports)) {
+  const packedPkgRaw = execFileSync('tar', ['-xOf', tarballPath, 'package/package.json'], {
+    encoding: 'utf8',
+  });
+  const packedPkg = JSON.parse(packedPkgRaw) as PackageManifest;
+
+  for (const target of collectExportTargets(packedPkg.exports)) {
     const normalized = `package/${target.replace(/^\.\//u, '')}`;
     if (!entrySet.has(normalized)) {
       errors.push(`${pkg.dir}: packed tarball is missing exported file "${normalized}".`);
     }
   }
-
-  const packedPkgRaw = execFileSync('tar', ['-xOf', tarballPath, 'package/package.json'], {
-    encoding: 'utf8',
-  });
-  const packedPkg = JSON.parse(packedPkgRaw) as PackageManifest;
   for (const depField of ['dependencies', 'optionalDependencies', 'peerDependencies'] as const) {
     const deps = packedPkg[depField] ?? {};
     for (const [depName, spec] of Object.entries(deps)) {
@@ -284,16 +243,12 @@ export async function runPackWorkspace(
 ): Promise<RunPackWorkspaceResult> {
   const {
     mode,
-    channel,
-    versionOverride = '',
+    version = '',
     tarballsDir = '.release/tarballs',
     workingDirectory = '.',
     checkRepository = true,
     githubRepository = '',
     ref = '',
-    refName = '',
-    sha = '',
-    now,
     execPack = defaultExecPack,
   } = options;
 
@@ -329,20 +284,15 @@ export async function runPackWorkspace(
   }
 
   const currentVersion = uniqueVersions[0];
-  const targetVersion =
+  const resolved =
     mode === 'check'
-      ? currentVersion
-      : resolveTargetVersion({
-          currentVersion,
-          channel,
-          versionOverride,
-          refName,
-          sha,
-          now,
-        });
+      ? { channel: 'candidate' as ReleaseChannel, version: currentVersion }
+      : resolveChannelAndVersion({ currentVersion, version });
+  const resolvedChannel = resolved.channel;
+  const targetVersion = resolved.version;
 
   if (mode === 'pack') {
-    resolveChannelAndDistTag({ channel, version: targetVersion, ref });
+    resolveChannelAndDistTag({ channel: resolvedChannel, version: targetVersion, ref });
   }
 
   const absOutDir =
@@ -355,7 +305,7 @@ export async function runPackWorkspace(
     mkdirSync(absOutDir, { recursive: true });
   }
 
-  const shouldRewriteVersion = mode === 'pack' && channel !== 'candidate';
+  const shouldRewriteVersion = mode === 'pack' && resolvedChannel !== 'candidate';
   const tarballErrors: string[] = [];
 
   try {
@@ -398,6 +348,7 @@ export async function runPackWorkspace(
   }
 
   return {
+    channel: resolvedChannel,
     version: targetVersion,
     tarballsDir: mode === 'pack' ? tarballsDir : '',
     packages: publicPkgs.map((pkg) => pkg.manifest.name as string),
@@ -406,27 +357,24 @@ export async function runPackWorkspace(
 
 async function main(): Promise<void> {
   const mode = (process.env.PACK_MODE || 'pack').trim() as PackMode;
-  const channel = (process.env.PACK_CHANNEL || 'candidate').trim() as ReleaseChannel;
   const result = await runPackWorkspace({
     mode,
-    channel,
-    versionOverride: process.env.PACK_VERSION_OVERRIDE || '',
+    version: process.env.PACK_VERSION || '',
     tarballsDir: process.env.PACK_TARBALLS_DIR || '.release/tarballs',
     workingDirectory: process.env.PACK_WORKING_DIRECTORY || '.',
     checkRepository: (process.env.PACK_CHECK_REPOSITORY || 'true').trim().toLowerCase() !== 'false',
     githubRepository: process.env.PACK_GITHUB_REPOSITORY || '',
     ref: process.env.PACK_GITHUB_REF || '',
-    refName: process.env.PACK_GITHUB_REF_NAME || '',
-    sha: process.env.PACK_GITHUB_SHA || '',
   });
 
   console.log(
-    `pack-npm-workspace (${mode}): verified ${result.packages.length} package(s) at ${result.version}.`,
+    `pack-npm-workspace (${mode}/${result.channel}): verified ${result.packages.length} package(s) at ${result.version}.`,
   );
 
   const outputFile = process.env.GITHUB_OUTPUT;
   if (outputFile) {
     const lines = [
+      `channel=${result.channel}`,
       `version=${result.version}`,
       `tarballs_dir=${result.tarballsDir}`,
       `packages=${JSON.stringify(result.packages)}`,

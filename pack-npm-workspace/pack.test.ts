@@ -6,8 +6,7 @@ import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import {
   collectExportTargets,
-  deriveSnapshotVersion,
-  resolveTargetVersion,
+  resolveChannelAndVersion,
   runPackWorkspace,
   type PackageManifest,
 } from './pack.ts';
@@ -73,27 +72,44 @@ function createFixtureWorkspace(): string {
 }
 
 describe('pack-npm-workspace', () => {
-  it('derives insiders and dev snapshot versions deterministically', () => {
-    const fixedNow = new Date('2026-12-16T09:00:00Z');
-    assert.equal(
-      deriveSnapshotVersion('0.1.0-rc.1', 'insiders', 'main', 'abcdef1234567', fixedNow),
-      '0.1.0-insiders.20261216-abcdef1',
+  it('derives channel from SemVer input and fails closed on mismatch or non-SemVer', () => {
+    assert.deepEqual(resolveChannelAndVersion({ currentVersion: '0.1.0', version: '' }), {
+      channel: 'candidate',
+      version: '0.1.0',
+    });
+    assert.deepEqual(resolveChannelAndVersion({ currentVersion: '0.1.0', version: 'v0.1.0' }), {
+      channel: 'candidate',
+      version: '0.1.0',
+    });
+    assert.deepEqual(
+      resolveChannelAndVersion({
+        currentVersion: '0.1.0',
+        version: '1.7.0-insiders.20261222-3941b06',
+      }),
+      { channel: 'insiders', version: '1.7.0-insiders.20261222-3941b06' },
     );
-    assert.equal(
-      deriveSnapshotVersion('0.1.0', 'dev', 'feat/My_Branch', 'abcdef1234567', fixedNow),
-      '0.1.0-dev.feat-my-branch-abcdef1',
+    assert.deepEqual(
+      resolveChannelAndVersion({
+        currentVersion: '0.1.0',
+        version: '0.1.0-dev.feat-x-abcdef1',
+      }),
+      { channel: 'dev', version: '0.1.0-dev.feat-x-abcdef1' },
     );
-  });
-
-  it('rejects version-override in candidate channel', () => {
     assert.throws(
-      () =>
-        resolveTargetVersion({
-          currentVersion: '0.1.0',
-          channel: 'candidate',
-          versionOverride: '0.2.0',
-        }),
-      /version-override is not allowed/u,
+      () => resolveChannelAndVersion({ currentVersion: '0.1.0', version: '0.2.0' }),
+      /Candidate version mismatch/u,
+    );
+    assert.throws(
+      () => resolveChannelAndVersion({ currentVersion: '0.1.0', version: 'insiders' }),
+      /Invalid release version/u,
+    );
+    assert.throws(
+      () => resolveChannelAndVersion({ currentVersion: '0.1.0', version: 'dev' }),
+      /Invalid release version/u,
+    );
+    assert.throws(
+      () => resolveChannelAndVersion({ currentVersion: '0.1.0', version: '0.1.0-nightly.1' }),
+      /Invalid release version/u,
     );
   });
 
@@ -112,11 +128,11 @@ describe('pack-npm-workspace', () => {
     try {
       const res = await runPackWorkspace({
         mode: 'check',
-        channel: 'candidate',
         workingDirectory: root,
         githubRepository: 'dream-num/demo',
         execPack: (_dir, absDir, outDir) => makeTarball(absDir, outDir),
       });
+      assert.equal(res.channel, 'candidate');
       assert.equal(res.version, '0.1.0');
       assert.equal(res.tarballsDir, '');
       assert.deepEqual(res.packages, ['my-cli', '@scope/core']);
@@ -131,19 +147,16 @@ describe('pack-npm-workspace', () => {
       const originalCore = readFileSync(join(root, 'packages/core/package.json'), 'utf8');
       const res = await runPackWorkspace({
         mode: 'pack',
-        channel: 'insiders',
+        version: '0.1.0-insiders.20261216-1234567',
         workingDirectory: root,
         githubRepository: 'dream-num/demo',
         ref: 'refs/heads/main',
-        refName: 'main',
-        sha: '1234567890abcdef',
-        now: new Date('2026-12-16T00:00:00Z'),
         execPack: (_dir, absDir, outDir) => makeTarball(absDir, outDir),
       });
+      assert.equal(res.channel, 'insiders');
       assert.equal(res.version, '0.1.0-insiders.20261216-1234567');
       assert.equal(res.tarballsDir, '.release/tarballs');
       assert.equal(readdirSync(join(root, '.release/tarballs')).length, 2);
-      // Original package.json is restored verbatim.
       assert.equal(readFileSync(join(root, 'packages/core/package.json'), 'utf8'), originalCore);
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -157,13 +170,42 @@ describe('pack-npm-workspace', () => {
         () =>
           runPackWorkspace({
             mode: 'check',
-            channel: 'candidate',
             workingDirectory: root,
             githubRepository: 'dream-num/other-repo',
             execPack: (_dir, absDir, outDir) => makeTarball(absDir, outDir),
           }),
         /repository\.url/u,
       );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('validates exports from packed package.json (supporting publishConfig.exports)', async () => {
+    const root = createFixtureWorkspace();
+    try {
+      const corePkgPath = join(root, 'packages/core/package.json');
+      const coreManifest = JSON.parse(readFileSync(corePkgPath, 'utf8'));
+      coreManifest.exports = { '.': './src/index.ts' };
+      coreManifest.publishConfig = {
+        access: 'public',
+        exports: { '.': './dist/index.js' },
+      };
+      writeFileSync(corePkgPath, `${JSON.stringify(coreManifest, null, 2)}\n`, 'utf8');
+
+      const res = await runPackWorkspace({
+        mode: 'check',
+        workingDirectory: root,
+        githubRepository: 'dream-num/demo',
+        execPack: (_dir, absDir, outDir) => {
+          const manifest = JSON.parse(readFileSync(join(absDir, 'package.json'), 'utf8'));
+          if (manifest.publishConfig?.exports) {
+            manifest.exports = manifest.publishConfig.exports;
+          }
+          makeTarball(absDir, outDir, manifest);
+        },
+      });
+      assert.equal(res.version, '0.1.0');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -176,7 +218,6 @@ describe('pack-npm-workspace', () => {
         () =>
           runPackWorkspace({
             mode: 'check',
-            channel: 'candidate',
             workingDirectory: root,
             githubRepository: 'dream-num/demo',
             execPack: (_dir, absDir, outDir) => {
@@ -199,12 +240,10 @@ describe('pack-npm-workspace', () => {
         () =>
           runPackWorkspace({
             mode: 'pack',
-            channel: 'dev',
+            version: '0.1.0-dev.feat-x-1234567',
             workingDirectory: root,
             githubRepository: 'dream-num/demo',
             ref: 'refs/heads/main',
-            refName: 'main',
-            sha: '1234567890abcdef',
             execPack: (_dir, absDir, outDir) => makeTarball(absDir, outDir),
           }),
         /feature branch, not refs\/heads\/main/u,
@@ -213,12 +252,10 @@ describe('pack-npm-workspace', () => {
         () =>
           runPackWorkspace({
             mode: 'pack',
-            channel: 'insiders',
+            version: '0.1.0-insiders.20261216-1234567',
             workingDirectory: root,
             githubRepository: 'dream-num/demo',
             ref: 'refs/heads/feat/x',
-            refName: 'feat/x',
-            sha: '1234567890abcdef',
             execPack: (_dir, absDir, outDir) => makeTarball(absDir, outDir),
           }),
         /insiders snapshots must run from refs\/heads\/main/u,
@@ -227,11 +264,10 @@ describe('pack-npm-workspace', () => {
         () =>
           runPackWorkspace({
             mode: 'pack',
-            channel: 'candidate',
+            version: '',
             workingDirectory: root,
             githubRepository: 'dream-num/demo',
             ref: 'refs/tags/v0.1.0',
-            refName: 'v0.1.0',
             execPack: (_dir, absDir, outDir) => makeTarball(absDir, outDir),
           }),
         /Git branch ref/u,
