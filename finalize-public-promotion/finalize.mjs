@@ -115,6 +115,8 @@ export async function checkPackageVisibleOnPublicNpm(pkg, fetcher = fetch) {
       method: 'GET',
       headers: {
         accept: 'application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8',
+        'cache-control': 'no-cache',
+        'x-gateway-cache': 'refresh',
       },
       signal: AbortSignal.timeout(30_000),
     });
