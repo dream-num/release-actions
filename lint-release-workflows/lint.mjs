@@ -97,7 +97,32 @@ export function lintNpmrcContent(relPath, content, { defaultBranch = '' } = {}) 
   return findings;
 }
 
-async function collectNpmrcFiles(rootDir, currentDir = rootDir, results = []) {
+export function lintDockerfileContent(relPath, content) {
+  const findings = [];
+  const lines = content.split(/\r?\n/u);
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const match = INTERNAL_NPM_REGISTRY_RE.exec(trimmed);
+    if (match) {
+      findings.push({
+        file: relPath,
+        line: i + 1,
+        rule: 'no-private-npm-registry-in-public-dockerfile',
+        severity: 'error',
+        message: `Public repository Dockerfile must not hardcode private/internal NPM registry "${match[1]}" in "${relPath}"; use https://registry.npmjs.org/ by default and override via --build-arg when needed`,
+      });
+    }
+  }
+  return findings;
+}
+
+function isDockerfileName(name) {
+  const lower = name.toLowerCase();
+  return lower === 'dockerfile' || lower.startsWith('dockerfile.') || lower.endsWith('.dockerfile');
+}
+
+async function collectFilesMatching(rootDir, predicate, currentDir = rootDir, results = []) {
   let entries;
   try {
     entries = await readdir(currentDir, { withFileTypes: true });
@@ -108,15 +133,23 @@ async function collectNpmrcFiles(rootDir, currentDir = rootDir, results = []) {
   for (const entry of entries) {
     if (entry.isDirectory()) {
       if (NPMRC_IGNORED_DIRS.has(entry.name)) continue;
-      await collectNpmrcFiles(rootDir, join(currentDir, entry.name), results);
-    } else if (entry.isFile()) {
-      const lower = entry.name.toLowerCase();
-      if (lower === '.npmrc' || lower.endsWith('.npmrc')) {
-        results.push(join(currentDir, entry.name));
-      }
+      await collectFilesMatching(rootDir, predicate, join(currentDir, entry.name), results);
+    } else if (entry.isFile() && predicate(entry.name)) {
+      results.push(join(currentDir, entry.name));
     }
   }
   return results;
+}
+
+async function collectNpmrcFiles(rootDir) {
+  return collectFilesMatching(rootDir, (name) => {
+    const lower = name.toLowerCase();
+    return lower === '.npmrc' || lower.endsWith('.npmrc');
+  });
+}
+
+async function collectDockerfiles(rootDir) {
+  return collectFilesMatching(rootDir, isDockerfileName);
 }
 
 function parseInlineRunsOnLabels(rawValue) {
@@ -933,15 +966,21 @@ export async function lintWorkflowsDirectory({
     );
   }
 
-  if (
-    repoPrivate === false &&
-    isDefaultBranchTarget({ eventName, baseRef, refName, defaultBranch })
-  ) {
-    const npmrcFiles = await collectNpmrcFiles(root);
-    for (const absPath of npmrcFiles) {
+  if (repoPrivate === false) {
+    const dockerfiles = await collectDockerfiles(root);
+    for (const absPath of dockerfiles) {
       const relPath = relative(root, absPath).split('\\').join('/');
       const content = await readFile(absPath, 'utf8');
-      findings.push(...lintNpmrcContent(relPath, content, { defaultBranch }));
+      findings.push(...lintDockerfileContent(relPath, content));
+    }
+
+    if (isDefaultBranchTarget({ eventName, baseRef, refName, defaultBranch })) {
+      const npmrcFiles = await collectNpmrcFiles(root);
+      for (const absPath of npmrcFiles) {
+        const relPath = relative(root, absPath).split('\\').join('/');
+        const content = await readFile(absPath, 'utf8');
+        findings.push(...lintNpmrcContent(relPath, content, { defaultBranch }));
+      }
     }
   }
 

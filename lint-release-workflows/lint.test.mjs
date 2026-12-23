@@ -1109,6 +1109,74 @@ test('lint-release-workflows blocks private NPM registries in .npmrc on public r
   }
 });
 
+test('lint-release-workflows blocks private NPM registries in Dockerfiles on all public repo branches', async () => {
+  const tmpDir = await mkdtemp(join(tmpdir(), 'lint-wf-dockerfile-'));
+  try {
+    await mkdir(join(tmpDir, '.github', 'workflows'), { recursive: true });
+    await mkdir(join(tmpDir, 'apps', 'agent'), { recursive: true });
+    await mkdir(join(tmpDir, 'apps', 'web'), { recursive: true });
+    await writeFile(
+      join(tmpDir, '.github', 'workflows', 'ci.yml'),
+      'name: CI\non: push\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n',
+    );
+    await writeFile(
+      join(tmpDir, 'apps', 'agent', 'Dockerfile'),
+      '# comment https://insider-npm-registry.univer.work/\nFROM node:24\nARG NPM_REGISTRY=https://insider-npm-registry.univer.work/\n',
+    );
+    await writeFile(
+      join(tmpDir, 'apps', 'web', 'Dockerfile.prod'),
+      'FROM node:24\nARG NPM_REGISTRY=https://registry.npmjs.org/\n',
+    );
+    await writeFile(
+      join(tmpDir, 'apps', 'web', 'custom.dockerfile'),
+      'FROM node:24\nRUN pnpm config set registry https://verdaccio.univer.work/\n',
+    );
+
+    const prToMain = await lintWorkflowsDirectory({
+      workingDirectory: tmpDir,
+      actionsRoot,
+      repoPrivate: false,
+      eventName: 'pull_request',
+      baseRef: 'main',
+      defaultBranch: 'main',
+    });
+    const mainErrors = prToMain.findings.filter(
+      (f) => f.rule === 'no-private-npm-registry-in-public-dockerfile' && f.severity === 'error',
+    );
+    assert.deepEqual(
+      mainErrors.map((f) => `${f.file}:${f.line}`),
+      ['apps/agent/Dockerfile:3', 'apps/web/custom.dockerfile:2'],
+    );
+
+    // Also blocked on feature branches in public repos
+    const prToFeature = await lintWorkflowsDirectory({
+      workingDirectory: tmpDir,
+      actionsRoot,
+      repoPrivate: false,
+      eventName: 'pull_request',
+      baseRef: 'feat/test',
+      defaultBranch: 'main',
+    });
+    assert.equal(
+      prToFeature.findings.filter((f) => f.rule === 'no-private-npm-registry-in-public-dockerfile').length,
+      2,
+    );
+
+    // Private repo -> allowed
+    const privateRepo = await lintWorkflowsDirectory({
+      workingDirectory: tmpDir,
+      actionsRoot,
+      repoPrivate: true,
+      eventName: 'pull_request',
+      baseRef: 'main',
+      defaultBranch: 'main',
+    });
+    assert.equal(privateRepo.findings.length, 0);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('release-actions-no-continue-on-error flags critical release actions and allows notify-release and opt-out', async () => {
   const schemas = await loadActionSchemas(actionsRoot);
   const yaml = `
