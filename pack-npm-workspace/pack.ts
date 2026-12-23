@@ -13,8 +13,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  DEV_SEMVER_RE,
-  INSIDERS_SEMVER_RE,
+  inferReleaseChannel,
   PROMOTABLE_PRERELEASE_RE,
   resolveChannelAndDistTag,
   STABLE_SEMVER_RE,
@@ -91,13 +90,15 @@ export function resolveChannelAndVersion(params: {
     return { channel: 'candidate', version: currentVersion };
   }
 
-  if (INSIDERS_SEMVER_RE.test(trimmed)) {
-    return { channel: 'insiders', version: trimmed };
+  let inferred: ReleaseChannel;
+  try {
+    inferred = inferReleaseChannel(trimmed);
+  } catch {
+    fail(
+      `Invalid release version "${params.version ?? ''}" (expected empty, package.json version, X.Y.Z-insiders.<id>, or X.Y.Z-dev.<id>).`,
+    );
   }
-  if (DEV_SEMVER_RE.test(trimmed)) {
-    return { channel: 'dev', version: trimmed };
-  }
-  if (STABLE_SEMVER_RE.test(trimmed) || PROMOTABLE_PRERELEASE_RE.test(trimmed)) {
+  if (inferred === 'candidate') {
     if (trimmed !== currentVersion) {
       fail(
         `Candidate version mismatch: input "${trimmed}" does not match package.json "${currentVersion}".`,
@@ -105,10 +106,7 @@ export function resolveChannelAndVersion(params: {
     }
     return { channel: 'candidate', version: currentVersion };
   }
-
-  fail(
-    `Invalid release version "${params.version ?? ''}" (expected empty, package.json version, X.Y.Z-insiders.<id>, or X.Y.Z-dev.<id>).`,
-  );
+  return { channel: inferred, version: trimmed };
 }
 
 export function collectExportTargets(exportsField: unknown): string[] {

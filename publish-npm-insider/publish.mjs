@@ -409,7 +409,7 @@ export async function publishPrepackedTarballs({
     `tarballs-dir escapes workspace: ${trimmedDir}`);
 
   const normalizedUnit = normalizeReleaseUnit(unit);
-  const {distTag} = resolveChannelAndDistTag({channel, version, ref});
+  const {channel: resolvedChannel, distTag} = resolveChannelAndDistTag({channel, version, ref});
   const receiptArtifactName = formatReceiptArtifactName(version, normalizedUnit);
   require(typeof token === 'string' && token.trim().length > 0, 'Insider OIDC token is required');
   require(typeof repo === 'string' && repoPattern.test(repo), 'Invalid GITHUB_REPOSITORY');
@@ -445,7 +445,7 @@ export async function publishPrepackedTarballs({
   }
 
   const ordered = topologicalSortTarballs(inspected);
-  if (channel === 'candidate' && checkPublicDeps) {
+  if (resolvedChannel === 'candidate' && checkPublicDeps) {
     await verifyPublicDependenciesForCandidate(ordered, fetcher);
   }
 
@@ -539,7 +539,7 @@ export async function publishPrepackedTarballs({
             attempt: numericAttempt,
             ref,
             commit,
-            channel,
+            channel: resolvedChannel,
             distTag,
             unit: normalizedUnit,
             receiptDir,
@@ -573,7 +573,7 @@ export async function publishPrepackedTarballs({
         footprints: ordered,
         distTag,
         version,
-        channel,
+        channel: resolvedChannel,
         transport: 'artifact-pull-fallback',
         reusedCount,
         fallbackNeeded: true,
@@ -595,7 +595,7 @@ export async function publishPrepackedTarballs({
     attempt: numericAttempt,
     ref,
     commit,
-    channel,
+    channel: resolvedChannel,
     distTag,
     transport,
     packages: ordered,
@@ -611,7 +611,7 @@ export async function publishPrepackedTarballs({
     footprints: ordered,
     distTag,
     version,
-    channel,
+    channel: resolvedChannel,
     transport,
     reusedCount,
     fallbackNeeded: false,
@@ -671,6 +671,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         `receipt_path=${result.receiptPath}\n` +
         `receipt_dir=${receiptDir}\n` +
         `receipt_artifact_name=${result.receiptArtifactName}\n` +
+        `channel=${result.channel}\n` +
         `dist_tag=${result.distTag}\n` +
         `version=${result.version}\n` +
         `fallback_needed=${result.fallbackNeeded ? 'true' : 'false'}\n` +
