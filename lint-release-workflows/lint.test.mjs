@@ -646,14 +646,14 @@ jobs:
 test('lint-release-workflows requires repository on tag-release in cross-repo promote jobs', async () => {
   const schemas = await loadActionSchemas(actionsRoot);
   const makeCrossRepoPromote = (tagRepoLine = '') => `
-name: Promote Office SDK Public NPM
+name: Promote SDK Public NPM
 on:
   workflow_dispatch:
 permissions:
   contents: read
   id-token: write
 jobs:
-  promote-collab:
+  promote-sdk:
     runs-on: [spot, io]
     steps:
       - uses: dream-num/release-actions/promote-npm@v1
@@ -662,7 +662,7 @@ jobs:
           mode: submit
           provenance: "false"
           skip-retire: "true"
-          source-repo: dream-num/univer-collaboration-sdk
+          source-repo: dream-num/example-sdk
           token: \${{ steps.gh_token.outputs.token }}
       - uses: dream-num/release-actions/tag-release@v1
         with:
@@ -673,9 +673,17 @@ ${tagRepoLine}          tag: v1.7.0
         with:
           event: public-promote
           status: \${{ job.status }}
-          product: collab
+          product: example-sdk
+  tag-local:
+    runs-on: [spot, io]
+    steps:
+      - uses: dream-num/release-actions/tag-release@v1
+        with:
+          tag: v1.7.0
+          commit: 0123456789abcdef0123456789abcdef01234567
+          github-token: \${{ github.token }}
   finalize:
-    needs: promote-collab
+    needs: promote-sdk
     runs-on: [spot, io]
     steps:
       - uses: dream-num/release-actions/finalize-public-promotion@v1
@@ -685,7 +693,7 @@ ${tagRepoLine}          tag: v1.7.0
 `;
 
   const missingRepoFindings = lintWorkflowContent(
-    '.github/workflows/promote-office-sdk-public.yml',
+    '.github/workflows/promote-sdk-public.yml',
     makeCrossRepoPromote(''),
     schemas,
     { repoPrivate: true },
@@ -698,8 +706,8 @@ ${tagRepoLine}          tag: v1.7.0
   );
 
   const validFindings = lintWorkflowContent(
-    '.github/workflows/promote-office-sdk-public.yml',
-    makeCrossRepoPromote('          repository: dream-num/univer-collaboration-sdk\n'),
+    '.github/workflows/promote-sdk-public.yml',
+    makeCrossRepoPromote('          repository: dream-num/example-sdk\n'),
     schemas,
     { repoPrivate: true },
   );
