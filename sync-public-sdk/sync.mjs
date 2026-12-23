@@ -202,7 +202,7 @@ export async function runSync(env = process.env) {
     ? `chore(release): verify insider candidate ${version}`
     : `chore(release): sync public npm ${version}`;
   const prBody = isInsiderMode
-    ? `Automated Insider candidate verification for \`${version}\` (\`${plan.baseBranch}\` -> \`${plan.targetBranch}\`, reason: \`${plan.reason}\`).\n\n- Uses temporary scoped Insider \`.npmrc\` (\`${INSIDER_NPM_REGISTRY}\`)\n- Refreshes lockfile(s) against Insider candidate packages for pre-promotion CI verification\n- **Do not merge before public promotion** (auto-merge is disabled; superseded by \`chore/public-npm-${version}\` after promotion).`
+    ? `Automated Insider candidate verification for \`${version}\` (\`${plan.baseBranch}\` -> \`${plan.targetBranch}\`, reason: \`${plan.reason}\`).\n\n- Uses temporary scoped Insider \`.npmrc\` (\`${INSIDER_NPM_REGISTRY}\`)\n- Refreshes lockfile(s) against Insider candidate packages for pre-promotion CI verification\n- **Do not merge before public promotion** (auto-merge is disabled; for stable versions targeting \`main\`, a red \`merge-gate\` is expected protection against premature merge; superseded and auto-closed by \`chore/public-npm-${version}\` after promotion).`
     : `Automated public npm sync for \`${version}\` (\`${plan.baseBranch}\` -> \`${plan.targetBranch}\`, reason: \`${plan.reason}\`).\n\n- Removes any temporary Insider \`.npmrc\`\n- Refreshes lockfile(s) cleanly from \`https://registry.npmjs.org/\`\n- Auto-merge enabled once all CI & merge-gate checks pass.`;
 
   commitAndPushBranch({
@@ -225,6 +225,7 @@ export async function runSync(env = process.env) {
       deleteBranch: true,
       bestEffort: true,
     });
+    closeSupersededInsiderPr(version, prUrl);
   }
 
   writeOutputs({
@@ -233,6 +234,32 @@ export async function runSync(env = process.env) {
     pr_url: prUrl,
     target_branch: plan.targetBranch,
   });
+}
+
+export function closeSupersededInsiderPr(version, supersededByUrl, exec = execFileSync) {
+  const insiderBranch = `chore/verify-insider-${version}`;
+  try {
+    const raw = exec(
+      'gh',
+      ['pr', 'list', '--head', insiderBranch, '--state', 'open', '--json', 'url', '--jq', '.[].url'],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+    ).trim();
+    const urls = raw ? raw.split(/\r?\n/u).filter(Boolean) : [];
+    for (const url of urls) {
+      exec(
+        'gh',
+        ['pr', 'close', url, '--comment', `Superseded by ${supersededByUrl}`, '--delete-branch'],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] },
+      );
+      console.log(`Closed superseded insider verification PR: ${url}`);
+    }
+    return urls;
+  } catch (error) {
+    console.warn(
+      `::warning::Failed to close superseded insider PR on ${insiderBranch}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return [];
+  }
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
