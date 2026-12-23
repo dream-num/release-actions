@@ -619,6 +619,93 @@ jobs:
   );
 });
 
+test('lint-release-workflows rejects reusable release workflow calls from non-sync-insiders workflows', async () => {
+  const schemas = await loadActionSchemas(actionsRoot);
+  const ciCallingRelease = `
+name: CI
+on:
+  push:
+    branches: [main]
+jobs:
+  release-candidate:
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/release.yml
+    with:
+      ref: \${{ github.sha }}
+`;
+
+  const findings = lintWorkflowContent('.github/workflows/ci.yml', ciCallingRelease, schemas);
+  assert.ok(
+    findings.some((f) => f.rule === 'no-reusable-release-workflow-call' && f.severity === 'error'),
+    `Expected no-reusable-release-workflow-call error, got: ${JSON.stringify(findings)}`,
+  );
+});
+
+test('lint-release-workflows requires repository on tag-release in cross-repo promote jobs', async () => {
+  const schemas = await loadActionSchemas(actionsRoot);
+  const makeCrossRepoPromote = (tagRepoLine = '') => `
+name: Promote Office SDK Public NPM
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  promote-collab:
+    runs-on: [spot, io]
+    steps:
+      - uses: dream-num/release-actions/promote-npm@v1
+        with:
+          version: 1.7.0
+          mode: submit
+          provenance: "false"
+          skip-retire: "true"
+          source-repo: dream-num/univer-collaboration-sdk
+          token: \${{ steps.gh_token.outputs.token }}
+      - uses: dream-num/release-actions/tag-release@v1
+        with:
+${tagRepoLine}          tag: v1.7.0
+          commit: 0123456789abcdef0123456789abcdef01234567
+          github-token: \${{ steps.gh_token.outputs.token }}
+      - uses: dream-num/release-actions/notify-release@v1
+        with:
+          event: public-promote
+          status: \${{ job.status }}
+          product: collab
+  finalize:
+    needs: promote-collab
+    runs-on: [spot, io]
+    steps:
+      - uses: dream-num/release-actions/finalize-public-promotion@v1
+        with:
+          batch-result-paths: .promotion/evidence
+          retire-insider: "true"
+`;
+
+  const missingRepoFindings = lintWorkflowContent(
+    '.github/workflows/promote-office-sdk-public.yml',
+    makeCrossRepoPromote(''),
+    schemas,
+    { repoPrivate: true },
+  );
+  assert.ok(
+    missingRepoFindings.some(
+      (f) => f.rule === 'cross-repo-tag-release-repository' && f.severity === 'error',
+    ),
+    `Expected cross-repo-tag-release-repository error, got: ${JSON.stringify(missingRepoFindings)}`,
+  );
+
+  const validFindings = lintWorkflowContent(
+    '.github/workflows/promote-office-sdk-public.yml',
+    makeCrossRepoPromote('          repository: dream-num/univer-collaboration-sdk\n'),
+    schemas,
+    { repoPrivate: true },
+  );
+  assert.deepEqual(validFindings, []);
+});
+
 test('lint-release-workflows enforces public-promote-provenance without breaking omitted provenance or multi-job workflows', async () => {
   const schemas = await loadActionSchemas(actionsRoot);
 

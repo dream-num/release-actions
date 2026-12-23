@@ -303,6 +303,8 @@ export function lintWorkflowContent(
   let currentJobContinueOnErrorLine = 0;
   let currentJobAllowContinueOnError = false;
   let currentJobCriticalActionCalls = [];
+  let currentJobPromoteSourceRepo = '';
+  let currentJobTagReleaseWithoutRepoLines = [];
 
   const flushJobChecks = () => {
     if (currentJobOidcCalls.length > 0) {
@@ -338,6 +340,19 @@ export function lintWorkflowContent(
       }
     }
     currentJobCriticalActionCalls = [];
+    if (currentJobPromoteSourceRepo && currentJobTagReleaseWithoutRepoLines.length > 0) {
+      for (const line of currentJobTagReleaseWithoutRepoLines) {
+        findings.push({
+          file: relPath,
+          line,
+          rule: 'cross-repo-tag-release-repository',
+          severity: 'error',
+          message: `Workflow "${relPath}" promotes cross-repo source "${currentJobPromoteSourceRepo}" and calls dream-num/release-actions/tag-release without "repository"; pass "repository: ${currentJobPromoteSourceRepo}" so the tag is created on the source repository instead of github.repository`,
+        });
+      }
+    }
+    currentJobPromoteSourceRepo = '';
+    currentJobTagReleaseWithoutRepoLines = [];
   };
 
   const resetJobState = () => {
@@ -727,6 +742,11 @@ export function lintWorkflowContent(
           message: `Workflow "${relPath}" calls dream-num/release-actions/tag-release without "github-token"; pass "github-token: \${{ github.token }}" (or a minted App token) to use zero-checkout GitHub REST API mode and avoid git push rejections when the tagged commit touches .github/workflows/*`,
         });
       }
+      const repoInput = providedInputs.get('repository');
+      const normalizedRepo = repoInput?.value.replace(/^['"]|['"]$/gu, '').trim() ?? '';
+      if (!repoInput || !normalizedRepo) {
+        currentJobTagReleaseWithoutRepoLines.push(usesLine);
+      }
     }
 
     if (actionName === 'notify-release') {
@@ -748,6 +768,12 @@ export function lintWorkflowContent(
 
     // Validate promote-npm submit workflow filename matches assertPublishContext (promote-*.yml)
     if (actionName === 'promote-npm') {
+      const sourceRepoInput = providedInputs.get('source-repo');
+      const normalizedSourceRepo =
+        sourceRepoInput?.value.replace(/^['"]|['"]$/gu, '').trim() ?? '';
+      if (normalizedSourceRepo) {
+        currentJobPromoteSourceRepo = normalizedSourceRepo;
+      }
       const rawMode = providedInputs.get('mode')?.value ?? '';
       const normalizedMode = rawMode.replace(/^['"]|['"]$/gu, '').trim();
       if (normalizedMode !== 'validate' && !PROMOTE_WORKFLOW_FILENAME_RE.test(basename(relPath))) {
@@ -865,6 +891,18 @@ export function lintWorkflowContent(
       severity: 'error',
       message: `Workflow "${relPath}" calls dream-num/release-actions/sync-insiders-sdk and invokes a reusable release workflow ${reusableReleaseCallLines.length} times; App-token PR merges already emit pull_request: closed, so converge to a single post-merge publish job to prevent duplicate publishes`,
     });
+  }
+
+  if (usesSyncInsidersLine === 0 && reusableReleaseCallLines.length > 0) {
+    for (const line of reusableReleaseCallLines) {
+      findings.push({
+        file: relPath,
+        line,
+        rule: 'no-reusable-release-workflow-call',
+        severity: 'error',
+        message: `Workflow "${relPath}" calls a reusable release workflow directly; candidate publishes must run as an independent workflow_dispatch of release.yml (e.g. via "gh workflow run release.yml --ref ...") so promote-npm receipt verification sees release.yml + workflow_dispatch`,
+      });
+    }
   }
 
   if (promoteSubmitSkipRetireLine > 0 && !usesFinalizePublicPromotion) {
