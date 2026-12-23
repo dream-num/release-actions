@@ -11,6 +11,14 @@ const OIDC_ACTIONS = new Set([
   'sync-insiders-sdk',
   'create-github-app-token',
 ]);
+const CRITICAL_FAIL_FAST_ACTIONS = new Set([
+  'publish-npm-insider',
+  'promote-npm',
+  'finalize-public-promotion',
+  'tag-release',
+]);
+const ALLOW_CONTINUE_ON_ERROR_RE = /lint-release-workflows\s*:\s*allow-continue-on-error\b/iu;
+const CONTINUE_ON_ERROR_TRUE_RE = /^(?:-\s*)?continue-on-error\s*:\s*['"]?true['"]?\s*$/iu;
 const REMOVED_ACTIONS = new Map([
   [
     'resolve-npm-source-run',
@@ -249,6 +257,9 @@ export function lintWorkflowContent(
   let jobPermissionsIndent = -1;
   let currentJobIdTokenWrite = false;
   let currentJobOidcCalls = [];
+  let currentJobContinueOnError = false;
+  let currentJobContinueOnErrorLine = 0;
+  let currentJobAllowContinueOnError = false;
 
   const flushJobOidcChecks = () => {
     if (currentJobOidcCalls.length === 0) return;
@@ -276,6 +287,9 @@ export function lintWorkflowContent(
     inJobPermissions = false;
     jobPermissionsIndent = -1;
     currentJobIdTokenWrite = false;
+    currentJobContinueOnError = false;
+    currentJobContinueOnErrorLine = 0;
+    currentJobAllowContinueOnError = false;
   };
 
   for (let i = 0; i < lines.length; i += 1) {
@@ -362,6 +376,14 @@ export function lintWorkflowContent(
           } else if (rhs === '') {
             inJobPermissions = true;
             jobPermissionsIndent = indent;
+          }
+        }
+        if (indent === jobKeyIndent + 2 && CONTINUE_ON_ERROR_TRUE_RE.test(trimmed)) {
+          currentJobContinueOnError = true;
+          currentJobContinueOnErrorLine = i + 1;
+          const prevRaw = i > 0 ? lines[i - 1] : '';
+          if (ALLOW_CONTINUE_ON_ERROR_RE.test(raw) || ALLOW_CONTINUE_ON_ERROR_RE.test(prevRaw)) {
+            currentJobAllowContinueOnError = true;
           }
         }
       }
@@ -468,12 +490,44 @@ export function lintWorkflowContent(
       continue;
     }
 
-    // Scan sibling step properties (same step block) for `with:` inputs.
+    // Scan sibling step properties (same step block) for `with:` inputs and `continue-on-error: true`.
     const providedInputs = new Map();
     let inWith = false;
     let withIndent = -1;
     let withKeyIndent = -1;
     let activeMultilineKey = null;
+    let stepContinueOnError = false;
+    let stepContinueOnErrorLine = 0;
+    let stepAllowContinueOnError = false;
+
+    const recordStepContinueOnError = (lineIdx, text) => {
+      if (!CONTINUE_ON_ERROR_TRUE_RE.test(text)) return;
+      stepContinueOnError = true;
+      stepContinueOnErrorLine = lineIdx + 1;
+      const lineRaw = lines[lineIdx];
+      const prevRaw = lineIdx > 0 ? lines[lineIdx - 1] : '';
+      if (ALLOW_CONTINUE_ON_ERROR_RE.test(lineRaw) || ALLOW_CONTINUE_ON_ERROR_RE.test(prevRaw)) {
+        stepAllowContinueOnError = true;
+      }
+    };
+
+    if (!isStepDash) {
+      // Look backward to the step start (`- ` at stepBaseIndent) for `continue-on-error: true` before `uses:`.
+      for (let k = i - 1; k >= 0; k -= 1) {
+        const prevCode = stripTrailingComment(lines[k]);
+        const prevTrimmed = prevCode.trim();
+        if (!prevTrimmed) continue;
+        const prevIndent = indentOf(prevCode);
+        if (prevIndent < stepBaseIndent) break;
+        if (prevIndent === stepBaseIndent && prevTrimmed.startsWith('-')) {
+          recordStepContinueOnError(k, prevTrimmed);
+          break;
+        }
+        if (prevIndent === stepBaseIndent + 2) {
+          recordStepContinueOnError(k, prevTrimmed);
+        }
+      }
+    }
 
     // Look forward until the next step (`- `) at <= stepBaseIndent or lower indent.
     for (let j = i + 1; j < lines.length; j += 1) {
@@ -485,17 +539,19 @@ export function lintWorkflowContent(
       if (nextIndent < stepBaseIndent) break;
       if (nextIndent === stepBaseIndent && nextTrimmed.startsWith('-')) break;
 
+      if (inWith && nextIndent <= withIndent) {
+        inWith = false;
+      }
+
       if (!inWith) {
+        if (nextIndent === stepBaseIndent + 2) {
+          recordStepContinueOnError(j, nextTrimmed);
+        }
         if (/^with\s*:\s*$/u.test(nextTrimmed)) {
           inWith = true;
           withIndent = nextIndent;
         }
         continue;
-      }
-
-      if (nextIndent <= withIndent) {
-        inWith = false;
-        break;
       }
 
       if (withKeyIndent === -1) {
@@ -518,6 +574,26 @@ export function lintWorkflowContent(
         if (entry) {
           entry.value = entry.value ? `${entry.value} ${nextTrimmed}` : nextTrimmed;
         }
+      }
+    }
+
+    if (CRITICAL_FAIL_FAST_ACTIONS.has(actionName)) {
+      if (stepContinueOnError && !stepAllowContinueOnError) {
+        findings.push({
+          file: relPath,
+          line: stepContinueOnErrorLine || usesLine,
+          rule: 'release-actions-no-continue-on-error',
+          severity: 'error',
+          message: `Workflow "${relPath}" sets "continue-on-error: true" on critical release action dream-num/release-actions/${actionName}; remove it to fail fast (or add "# lint-release-workflows: allow-continue-on-error")`,
+        });
+      } else if (currentJobContinueOnError && !currentJobAllowContinueOnError && !stepAllowContinueOnError) {
+        findings.push({
+          file: relPath,
+          line: currentJobContinueOnErrorLine || usesLine,
+          rule: 'release-actions-no-continue-on-error',
+          severity: 'warn',
+          message: `Workflow "${relPath}" sets job-level "continue-on-error: true" around critical release action dream-num/release-actions/${actionName}; remove it to fail fast (or add "# lint-release-workflows: allow-continue-on-error")`,
+        });
       }
     }
 
