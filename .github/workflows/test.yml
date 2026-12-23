@@ -1,5 +1,7 @@
 name: Shared release Actions tests
 on:
+  push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 permissions:
@@ -178,3 +180,38 @@ jobs:
           test "$OUT_TOKEN" = 'ghs_synthetic_fixture_token'
           test "$OUT_EXPIRES_AT" = '2099-01-01T00:00:00Z'
           test "$OUT_REPOSITORY" = 'synthetic/fixture-repo'
+
+  update-v1-tag:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [lint-workflows, typecheck, no-publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    concurrency:
+      group: release-actions-update-v1-tag
+      cancel-in-progress: false
+    steps:
+      - name: Move floating v1 tag to verified main commit
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          MAIN_SHA=$(curl -fsSL \
+            -H "Authorization: Bearer $GITHUB_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "${GITHUB_API_URL}/repos/${REPO}/git/ref/heads/main" | node -e 'const d = JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(d.object?.sha || "");')
+          if [ "$MAIN_SHA" != "$TARGET_SHA" ]; then
+            echo "Skipping v1 update: main has advanced to ${MAIN_SHA} (this run is ${TARGET_SHA})."
+            exit 0
+          fi
+          curl -fsSL -X PATCH \
+            -H "Authorization: Bearer $GITHUB_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Content-Type: application/json" \
+            "${GITHUB_API_URL}/repos/${REPO}/git/refs/tags/v1" \
+            -d "{\"sha\":\"${TARGET_SHA}\",\"force\":true}" >/dev/null
+          echo "Updated refs/tags/v1 -> ${TARGET_SHA}"
