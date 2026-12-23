@@ -177,7 +177,9 @@ test('publishPrepackedTarballs does NOT retry on HTTP 403 policy rejection durin
 });
 
 test('verifyPublicDependenciesForCandidate blocks Insider-only deps and allows public or same-batch deps', async () => {
-  const fetcher = async (url) => {
+  const fetcher = async (url, init) => {
+    assert.equal(init?.headers?.['cache-control'], 'no-cache');
+    assert.equal(init?.headers?.['x-gateway-cache'], 'refresh');
     if (url.includes('public-dep')) {
       return new Response(JSON.stringify({ versions: { '1.2.3': {} } }), { status: 200 });
     }

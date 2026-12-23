@@ -66,7 +66,11 @@ export async function verifyPublicDependenciesForCandidate(entries, fetcher = fe
     if (cache.has(pkgName)) return cache.get(pkgName);
     const res = await fetcher(`${PUBLIC_NPM_REGISTRY}${encodeURIComponent(pkgName)}`, {
       method: 'GET',
-      headers: {accept: 'application/vnd.npm.install-v1+json, application/json'},
+      headers: {
+        accept: 'application/vnd.npm.install-v1+json, application/json',
+        'cache-control': 'no-cache',
+        'x-gateway-cache': 'refresh',
+      },
       signal: AbortSignal.timeout(15_000),
     });
     if (res.status === 404) {
