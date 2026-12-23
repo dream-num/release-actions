@@ -481,7 +481,7 @@ export function setLatest(packageName, version, env, tag = "latest") {
 }
 
 async function publicVersion(packageName, version, fetcher) {
-  const headers = { "cache-control": "no-cache" };
+  const headers = { "cache-control": "no-cache", "x-gateway-cache": "refresh" };
   if (version === undefined) {
     headers.accept = "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8";
   }

@@ -104,7 +104,9 @@ test('collectPackagesToVerify skips validate-mode files and non-promoted statuse
 test('waitForPublicVisibility polls until all packages appear with matching integrity', async () => {
   let pollCount = 0;
   let clock = 0;
-  const fetcher = async (url) => {
+  const fetcher = async (url, init) => {
+    assert.equal(init?.headers?.['cache-control'], 'no-cache');
+    assert.equal(init?.headers?.['x-gateway-cache'], 'refresh');
     if (url.includes('%2Fa')) {
       return new Response(
         JSON.stringify({ versions: { '1.7.0-alpha.2': { dist: { integrity: 'sha512-aaa' } } } }),
