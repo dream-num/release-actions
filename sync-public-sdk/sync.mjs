@@ -3,7 +3,12 @@ import { appendFileSync, existsSync, readdirSync, readFileSync, writeFileSync } 
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { commitAndPushBranch, mergePullRequest, upsertPullRequest } from '../_shared/git-pr.mjs';
+import {
+  commitAndPushBranch,
+  configureBotIdentity,
+  mergePullRequest,
+  upsertPullRequest,
+} from '../_shared/git-pr.mjs';
 import { parseSemVer, planSyncRoute } from './plan.mjs';
 
 const PUBLIC_NPM_REGISTRY = 'https://registry.npmjs.org/';
@@ -45,7 +50,73 @@ function readBranchSdkVersion(ref, versionManifestPath, versionPackage) {
   }
 }
 
-function updateManifestDependencies(manifestPath, targetVersion, baseCohortVersion) {
+const PNPM_LOCKFILE_RE = /(^|\/)pnpm-lock\.yaml$/u;
+
+function defaultExec(cmd, args, opts = {}) {
+  return execFileSync(cmd, args, {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    ...opts,
+  }).trim();
+}
+
+export function mergeTargetBranchIntoWorkingTree(
+  targetBranch,
+  { branchName = 'HEAD', cwd, env, exec = defaultExec } = {},
+) {
+  configureBotIdentity({ cwd, env, exec });
+  const targetRef = `origin/${targetBranch}`;
+  try {
+    exec('git', ['merge', '--no-edit', targetRef], { cwd, env });
+    return { merged: true, resolvedLockfiles: [] };
+  } catch (mergeError) {
+    let unmergedRaw = '';
+    try {
+      unmergedRaw = exec('git', ['diff', '--name-only', '--diff-filter=U'], { cwd, env });
+    } catch {
+      throw mergeError;
+    }
+    const unmerged = unmergedRaw
+      .split(/\r?\n/u)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (unmerged.length === 0) {
+      throw mergeError;
+    }
+
+    const lockfiles = unmerged.filter((file) => PNPM_LOCKFILE_RE.test(file));
+    const otherConflicts = unmerged.filter((file) => !PNPM_LOCKFILE_RE.test(file));
+    if (otherConflicts.length > 0) {
+      try {
+        exec('git', ['merge', '--abort'], { cwd, env });
+      } catch {
+        // Best-effort cleanup before failing fast.
+      }
+      throw new Error(
+        `Cannot merge ${targetRef} into ${branchName} without manual conflict resolution; conflicting non-lockfile path(s): ${otherConflicts.join(', ')}`,
+      );
+    }
+
+    for (const file of lockfiles) {
+      exec('git', ['checkout', '--ours', '--', file], { cwd, env });
+      exec('git', ['add', '--', file], { cwd, env });
+    }
+    exec('git', ['commit', '--no-edit'], { cwd, env });
+    console.log(
+      `Merged ${targetRef} into ${branchName} (deferred ${lockfiles.length} conflicted lockfile(s) to regeneration: ${lockfiles.join(', ')})`,
+    );
+    return { merged: true, resolvedLockfiles: lockfiles };
+  }
+}
+
+export function updateManifestDependencies(manifestPath, targetVersion, baseCohortVersions) {
+  const cohortSet = new Set(
+    typeof baseCohortVersions === 'string'
+      ? [baseCohortVersions].filter(Boolean)
+      : Array.isArray(baseCohortVersions) || baseCohortVersions instanceof Set
+        ? [...baseCohortVersions].filter(Boolean)
+        : [],
+  );
   const raw = readFileSync(manifestPath, 'utf8');
   const pkg = JSON.parse(raw);
   let changed = false;
@@ -58,7 +129,7 @@ function updateManifestDependencies(manifestPath, targetVersion, baseCohortVersi
       if (typeof current !== 'string' || current.startsWith('workspace:')) continue;
       const prefix = current.startsWith('^') ? '^' : current.startsWith('~') ? '~' : '';
       const bareCurrent = current.slice(prefix.length);
-      if (baseCohortVersion && bareCurrent !== baseCohortVersion) continue;
+      if (cohortSet.size > 0 && !cohortSet.has(bareCurrent)) continue;
       const nextVal = `${prefix}${targetVersion}`;
       if (current !== nextVal) {
         deps[name] = nextVal;
@@ -135,6 +206,10 @@ export async function runSync(env = process.env) {
   const branchName = isInsiderMode ? `chore/verify-insider-${version}` : `chore/public-npm-${version}`;
   execGit(['checkout', '-B', branchName, `origin/${plan.baseBranch}`]);
 
+  if (plan.baseBranch !== plan.targetBranch) {
+    mergeTargetBranchIntoWorkingTree(plan.targetBranch, { branchName });
+  }
+
   if (isInsiderMode) {
     writeFileSync('.npmrc', INSIDER_NPMRC_CONTENT);
   } else {
@@ -149,12 +224,15 @@ export async function runSync(env = process.env) {
   }
 
   if (bumpDeps) {
-    const baseCohortVersion = plan.baseBranch === nextBranch ? nextVersion : mainVersion;
+    const baseCohortVersions =
+      plan.baseBranch !== plan.targetBranch
+        ? [nextVersion, mainVersion].filter(Boolean)
+        : [plan.baseBranch === nextBranch ? nextVersion : mainVersion].filter(Boolean);
     const manifests = execGit(['ls-files', '--', 'package.json', '*/package.json', '*/*/package.json'], true)
       .split('\n')
       .filter(Boolean);
     for (const manifest of manifests) {
-      updateManifestDependencies(manifest, version, baseCohortVersion);
+      updateManifestDependencies(manifest, version, baseCohortVersions);
     }
   }
 

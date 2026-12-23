@@ -1,7 +1,75 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 
-import { closeSupersededInsiderPr } from './sync.mjs';
+import {
+  closeSupersededInsiderPr,
+  mergeTargetBranchIntoWorkingTree,
+  updateManifestDependencies,
+} from './sync.mjs';
+
+function git(cwd, args) {
+  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+}
+
+function createDivergedRepo({ mainFiles, nextFiles }) {
+  const root = mkdtempSync(join(tmpdir(), 'sync-public-sdk-test-'));
+  const remoteDir = join(root, 'remote.git');
+  const workDir = join(root, 'work');
+  git(root, ['init', '--bare', remoteDir]);
+  git(root, ['clone', remoteDir, workDir]);
+  git(workDir, ['config', 'user.name', 'Test User']);
+  git(workDir, ['config', 'user.email', 'test@example.com']);
+  git(workDir, ['checkout', '-b', 'main']);
+
+  mkdirSync(join(workDir, 'examples/slide-gen-cli'), { recursive: true });
+  writeFileSync(
+    join(workDir, 'examples/slide-gen-cli/package.json'),
+    JSON.stringify(
+      {
+        name: 'slide-gen-cli',
+        dependencies: { '@univerjs/core': '1.6.3' },
+        devDependencies: { fflate: '0.8.3' },
+      },
+      null,
+      2,
+    ) + '\n',
+  );
+  writeFileSync(join(workDir, 'examples/slide-gen-cli/pnpm-lock.yaml'), 'lockfileVersion: 9.0\nbase: 1.6.3\n');
+  git(workDir, ['add', '-A']);
+  git(workDir, ['commit', '-m', 'base commit']);
+  git(workDir, ['push', '-u', 'origin', 'main']);
+
+  // Create next branch from base
+  git(workDir, ['checkout', '-b', 'next']);
+  for (const [relPath, content] of Object.entries(nextFiles)) {
+    const abs = join(workDir, relPath);
+    mkdirSync(join(abs, '..'), { recursive: true });
+    writeFileSync(abs, content);
+  }
+  git(workDir, ['add', '-A']);
+  git(workDir, ['commit', '-m', 'next commit']);
+  git(workDir, ['push', '-u', 'origin', 'next']);
+
+  // Advance main branch
+  git(workDir, ['checkout', 'main']);
+  for (const [relPath, content] of Object.entries(mainFiles)) {
+    const abs = join(workDir, relPath);
+    mkdirSync(join(abs, '..'), { recursive: true });
+    writeFileSync(abs, content);
+  }
+  git(workDir, ['add', '-A']);
+  git(workDir, ['commit', '-m', 'main commit']);
+  git(workDir, ['push', 'origin', 'main']);
+
+  // Checkout graduation working branch from origin/next (as sync.mjs does)
+  git(workDir, ['fetch', 'origin', 'main', 'next']);
+  git(workDir, ['checkout', '-B', 'chore/verify-insider-1.7.0', 'origin/next']);
+  return { root, workDir };
+}
 
 test('closeSupersededInsiderPr closes matching open insider verification PRs and deletes branch', () => {
   const calls = [];
@@ -46,4 +114,129 @@ test('closeSupersededInsiderPr is a no-op when no open insider verification PR e
   const closed = closeSupersededInsiderPr('1.7.0', 'https://github.com/dream-num/example/pull/11', fakeExec);
   assert.deepEqual(closed, []);
   assert.equal(calls.length, 1);
+});
+
+test('mergeTargetBranchIntoWorkingTree resolves pnpm-lock.yaml-only conflicts and preserves main changes', () => {
+  const { root, workDir } = createDivergedRepo({
+    mainFiles: {
+      'examples/slide-gen-cli/package.json':
+        JSON.stringify(
+          {
+            name: 'slide-gen-cli',
+            dependencies: { '@univerjs/core': '1.6.3' },
+            devDependencies: { 'ooxml-inspector': '0.3.0' },
+          },
+          null,
+          2,
+        ) + '\n',
+      'examples/slide-gen-cli/pnpm-lock.yaml': 'lockfileVersion: 9.0\nbase: 1.6.3-ooxml\n',
+      'main-only.txt': 'from-main\n',
+    },
+    nextFiles: {
+      'examples/slide-gen-cli/package.json':
+        JSON.stringify(
+          {
+            name: 'slide-gen-cli',
+            dependencies: { '@univerjs/core': '1.7.0-alpha.2' },
+            devDependencies: { fflate: '0.8.3' },
+          },
+          null,
+          2,
+        ) + '\n',
+      'examples/slide-gen-cli/pnpm-lock.yaml': 'lockfileVersion: 9.0\nbase: 1.7.0-alpha.2\n',
+    },
+  });
+
+  try {
+    const result = mergeTargetBranchIntoWorkingTree('main', {
+      branchName: 'chore/verify-insider-1.7.0',
+      cwd: workDir,
+    });
+    assert.equal(result.merged, true);
+    assert.deepEqual(result.resolvedLockfiles, ['examples/slide-gen-cli/pnpm-lock.yaml']);
+    assert.equal(git(workDir, ['status', '--porcelain']), '');
+    assert.equal(readFileSync(join(workDir, 'main-only.txt'), 'utf8'), 'from-main\n');
+    const pkg = JSON.parse(readFileSync(join(workDir, 'examples/slide-gen-cli/package.json'), 'utf8'));
+    assert.equal(pkg.dependencies['@univerjs/core'], '1.7.0-alpha.2');
+    assert.equal(pkg.devDependencies['ooxml-inspector'], '0.3.0');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('mergeTargetBranchIntoWorkingTree aborts and fails fast on non-lockfile conflicts', () => {
+  const { root, workDir } = createDivergedRepo({
+    mainFiles: {
+      'examples/slide-gen-cli/package.json':
+        JSON.stringify(
+          {
+            name: 'slide-gen-cli',
+            dependencies: { '@univerjs/core': '1.6.4' },
+            devDependencies: { fflate: '0.8.3' },
+          },
+          null,
+          2,
+        ) + '\n',
+    },
+    nextFiles: {
+      'examples/slide-gen-cli/package.json':
+        JSON.stringify(
+          {
+            name: 'slide-gen-cli',
+            dependencies: { '@univerjs/core': '1.7.0-alpha.2' },
+            devDependencies: { fflate: '0.8.3' },
+          },
+          null,
+          2,
+        ) + '\n',
+    },
+  });
+
+  try {
+    assert.throws(
+      () =>
+        mergeTargetBranchIntoWorkingTree('main', {
+          branchName: 'chore/verify-insider-1.7.0',
+          cwd: workDir,
+        }),
+      /conflicting non-lockfile path\(s\): examples\/slide-gen-cli\/package\.json/,
+    );
+    // Merge must be cleanly aborted (no dirty/unmerged working tree left behind).
+    assert.equal(git(workDir, ['status', '--porcelain']), '');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('updateManifestDependencies bumps multiple cohort versions during graduation without touching unrelated deps', () => {
+  const root = mkdtempSync(join(tmpdir(), 'sync-public-sdk-manifest-'));
+  try {
+    const manifestPath = join(root, 'package.json');
+    writeFileSync(
+      manifestPath,
+      JSON.stringify(
+        {
+          dependencies: {
+            '@univerjs/core': '1.7.0-alpha.2',
+            '@univerjs/docs': '1.6.3',
+            '@univerjs-pro/cli-assets': '0.1.0',
+            '@univerjs-pro/exchange-node-binding': '1.3.1',
+          },
+        },
+        null,
+        2,
+      ) + '\n',
+    );
+    const changed = updateManifestDependencies(manifestPath, '1.7.0', ['1.7.0-alpha.2', '1.6.3']);
+    assert.equal(changed, true);
+    const updated = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    assert.deepEqual(updated.dependencies, {
+      '@univerjs/core': '1.7.0',
+      '@univerjs/docs': '1.7.0',
+      '@univerjs-pro/cli-assets': '0.1.0',
+      '@univerjs-pro/exchange-node-binding': '1.3.1',
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
