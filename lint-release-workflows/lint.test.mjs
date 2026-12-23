@@ -1108,3 +1108,138 @@ test('lint-release-workflows blocks private NPM registries in .npmrc on public r
     await rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('release-actions-no-continue-on-error flags critical release actions and allows notify-release and opt-out', async () => {
+  const schemas = await loadActionSchemas(actionsRoot);
+  const yaml = `
+name: Promote
+on: workflow_dispatch
+permissions:
+  contents: write
+  id-token: write
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish insider after uses
+        uses: dream-num/release-actions/publish-npm-insider@v1
+        continue-on-error: true
+        with:
+          tarballs-dir: .tarballs
+          channel: candidate
+          version: 1.0.0
+      - name: Promote before uses
+        continue-on-error: "true"
+        uses: dream-num/release-actions/promote-npm@v1
+        with:
+          version: 1.0.0
+          mode: submit
+          skip-retire: 'true'
+      - continue-on-error: true
+        uses: dream-num/release-actions/finalize-public-promotion@v1
+        with:
+          version: 1.0.0
+          source-repo: dream-num/example
+      - uses: dream-num/release-actions/tag-release@v1
+        with:
+          tag: v1.0.0
+          commit: abcdef1
+          github-token: \${{ github.token }}
+        continue-on-error: true
+      - name: Suppressed tag-release
+        continue-on-error: true # lint-release-workflows: allow-continue-on-error
+        uses: dream-num/release-actions/tag-release@v1
+        with:
+          tag: v1.0.1
+          commit: abcdef1
+          github-token: \${{ github.token }}
+      - name: False and dynamic allowed
+        continue-on-error: false
+        uses: dream-num/release-actions/tag-release@v1
+        with:
+          tag: v1.0.2
+          commit: abcdef1
+          github-token: \${{ github.token }}
+      - name: Notify release allowed
+        if: always()
+        continue-on-error: true
+        uses: dream-num/release-actions/notify-release@v1
+        with:
+          event: public-promote
+          status: \${{ job.status }}
+          product: example
+  job-level-masked:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: dream-num/release-actions/tag-release@v1
+        with:
+          tag: v1.0.3
+          commit: abcdef1
+          github-token: \${{ github.token }}
+  job-level-suppressed:
+    runs-on: ubuntu-latest
+    continue-on-error: true # lint-release-workflows: allow-continue-on-error
+    steps:
+      - uses: dream-num/release-actions/tag-release@v1
+        with:
+          tag: v1.0.4
+          commit: abcdef1
+          github-token: \${{ github.token }}
+`;
+
+  const findings = lintWorkflowContent('.github/workflows/promote-public.yml', yaml, schemas, {
+    repoPrivate: false,
+  });
+  const coe = findings.filter((f) => f.rule === 'release-actions-no-continue-on-error');
+  const errors = coe.filter((f) => f.severity === 'error');
+  const warns = coe.filter((f) => f.severity === 'warn');
+  assert.equal(errors.length, 4);
+  assert.equal(warns.length, 1);
+  assert.match(warns[0].message, /job-level "continue-on-error: true"/);
+});
+
+test('lint-release-workflows handles 4-space indentation for job permissions and continue-on-error after steps', async () => {
+  const schemas = await loadActionSchemas(actionsRoot);
+  const yaml = `
+name: Release 4-Space
+on: workflow_dispatch
+jobs:
+    release-insiders:
+        runs-on: ubuntu-latest
+        permissions:
+            contents: read
+            id-token: write
+        steps:
+            - name: Notify release
+              if: always()
+              continue-on-error: true
+              uses: dream-num/release-actions/notify-release@v1
+              with:
+                  event: insider-publish
+                  status: \${{ job.status }}
+                  product: example
+    promote-after-steps:
+        runs-on: ubuntu-latest
+        permissions:
+            contents: write
+            id-token: write
+        steps:
+            - uses: dream-num/release-actions/tag-release@v1
+              with:
+                  tag: v1.0.0
+                  commit: abcdef1
+                  github-token: \${{ github.token }}
+        continue-on-error: true
+`;
+
+  const findings = lintWorkflowContent('.github/workflows/release-insiders.yml', yaml, schemas, {
+    repoPrivate: true,
+  });
+  const oidcFindings = findings.filter((f) => f.rule === 'release-actions-oidc-permission');
+  assert.equal(oidcFindings.length, 0);
+  const coeFindings = findings.filter((f) => f.rule === 'release-actions-no-continue-on-error');
+  assert.equal(coeFindings.length, 1);
+  assert.equal(coeFindings[0].severity, 'warn');
+  assert.match(coeFindings[0].message, /job-level "continue-on-error: true"/);
+});
