@@ -41,9 +41,11 @@ const YAML_BLOCK_SCALAR_RE = /^[|>](?:[+-]?\d*|\d*[+-]?)$/u;
 const GITHUB_HOSTED_RUNNER_RE = /^(?:ubuntu|macos|windows)(?:-[A-Za-z0-9._-]+)?$/iu;
 const SELF_HOSTED_RUNNER_RE = /^(?:self-hosted|spot)$/iu;
 const HANDWRITTEN_PNPM_PACK_RE = /\bpnpm\b[^\n]*\bpack\b/u;
-// Keep in sync with dream-num/private-actions/lint-workflows/rules/public-npmrc-rules.ts.
+// Single source of truth for public-repo private NPM registry checks (reused by dream-num/private-actions).
 const INTERNAL_NPM_REGISTRY_RE =
   /(?:https?:)?\/\/((?:[a-z0-9-]+\.)+univer\.work|[a-z0-9-]+-(?:vpc|internal)\.[a-z0-9.-]+\.aliyuncs\.com)(?::\d+)?(?:\/|$|[\s"'`,;)])/iu;
+const IGNORED_PATH_SEGMENT_RE =
+  /(?:^|\/)(?:\.git|node_modules|\.pnpm-store|dist|build|\.next|coverage|target|\.turbo|\.cache)\//iu;
 const NPMRC_IGNORED_DIRS = new Set([
   '.git',
   'node_modules',
@@ -117,9 +119,18 @@ export function lintDockerfileContent(relPath, content) {
   return findings;
 }
 
-function isDockerfileName(name) {
-  const lower = name.toLowerCase();
-  return lower === 'dockerfile' || lower.startsWith('dockerfile.') || lower.endsWith('.dockerfile');
+export function isNpmrcFilePath(filePath) {
+  const normalized = String(filePath || '').replace(/\\/gu, '/');
+  if (IGNORED_PATH_SEGMENT_RE.test(normalized)) return false;
+  const base = normalized.slice(normalized.lastIndexOf('/') + 1).toLowerCase();
+  return base === '.npmrc' || base.endsWith('.npmrc');
+}
+
+export function isDockerfilePath(filePath) {
+  const normalized = String(filePath || '').replace(/\\/gu, '/');
+  if (IGNORED_PATH_SEGMENT_RE.test(normalized)) return false;
+  const base = normalized.slice(normalized.lastIndexOf('/') + 1).toLowerCase();
+  return base === 'dockerfile' || base.startsWith('dockerfile.') || base.endsWith('.dockerfile');
 }
 
 async function collectFilesMatching(rootDir, predicate, currentDir = rootDir, results = []) {
@@ -142,14 +153,11 @@ async function collectFilesMatching(rootDir, predicate, currentDir = rootDir, re
 }
 
 async function collectNpmrcFiles(rootDir) {
-  return collectFilesMatching(rootDir, (name) => {
-    const lower = name.toLowerCase();
-    return lower === '.npmrc' || lower.endsWith('.npmrc');
-  });
+  return collectFilesMatching(rootDir, isNpmrcFilePath);
 }
 
 async function collectDockerfiles(rootDir) {
-  return collectFilesMatching(rootDir, isDockerfileName);
+  return collectFilesMatching(rootDir, isDockerfilePath);
 }
 
 function parseInlineRunsOnLabels(rawValue) {

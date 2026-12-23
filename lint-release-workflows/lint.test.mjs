@@ -5,7 +5,15 @@ import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { lintWorkflowContent, lintWorkflowsDirectory, loadActionSchemas } from './lint.mjs';
+import {
+  isDockerfilePath,
+  isNpmrcFilePath,
+  lintDockerfileContent,
+  lintNpmrcContent,
+  lintWorkflowContent,
+  lintWorkflowsDirectory,
+  loadActionSchemas,
+} from './lint.mjs';
 
 const actionsRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -1172,6 +1180,24 @@ test('lint-release-workflows blocks private NPM registries in Dockerfiles on all
       defaultBranch: 'main',
     });
     assert.equal(privateRepo.findings.length, 0);
+
+    // Path predicates normalize Windows separators, skip ignored dirs, and ignore non-URL emails
+    assert.equal(isNpmrcFilePath('.npmrc'), true);
+    assert.equal(isNpmrcFilePath('apps/sub/.npmrc'), true);
+    assert.equal(isNpmrcFilePath('config/registry.npmrc'), true);
+    assert.equal(isNpmrcFilePath('.npmrc.example'), false);
+    assert.equal(isNpmrcFilePath('node_modules\\pkg\\.npmrc'), false);
+    assert.equal(isNpmrcFilePath('target/debug/.npmrc'), false);
+    assert.deepEqual(lintNpmrcContent('.npmrc', 'init-author-email=dev@team.univer.work\n'), []);
+    assert.equal(isDockerfilePath('Dockerfile'), true);
+    assert.equal(isDockerfilePath('apps/agent/Dockerfile'), true);
+    assert.equal(isDockerfilePath('apps/web/Dockerfile.prod'), true);
+    assert.equal(isDockerfilePath('apps/web/app.dockerfile'), true);
+    assert.equal(isDockerfilePath('node_modules\\pkg\\Dockerfile'), false);
+    assert.deepEqual(
+      lintDockerfileContent('Dockerfile', 'FROM node:24\nARG NPM_REGISTRY=https://registry.npmjs.org/\n'),
+      [],
+    );
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }
