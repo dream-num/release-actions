@@ -18,23 +18,23 @@ const COMMIT = 'a'.repeat(40);
 test('resolveChannelAndDistTag enforces branch and SemVer rules per channel', () => {
   assert.deepEqual(
     resolveChannelAndDistTag({channel: 'candidate', version: '1.2.3', ref: 'refs/heads/main'}),
-    {distTag: 'latest'},
+    {channel: 'candidate', distTag: 'latest'},
   );
   assert.deepEqual(
     resolveChannelAndDistTag({channel: 'candidate', version: '0.15.2', ref: 'refs/heads/release/0.15'}),
-    {distTag: 'release-0.15'},
+    {channel: 'candidate', distTag: 'release-0.15'},
   );
   assert.deepEqual(
     resolveChannelAndDistTag({channel: 'candidate', version: '0.15.2', ref: 'refs/heads/release/core/0.15'}),
-    {distTag: 'release-core-0.15'},
+    {channel: 'candidate', distTag: 'release-core-0.15'},
   );
   assert.deepEqual(
     resolveChannelAndDistTag({channel: 'candidate', version: '1.2.3-rc.1', ref: 'refs/heads/release/1.2.3'}),
-    {distTag: 'rc'},
+    {channel: 'candidate', distTag: 'rc'},
   );
   assert.deepEqual(
     resolveChannelAndDistTag({channel: 'candidate', version: '1.2.3-alpha.1', ref: 'refs/heads/main'}),
-    {distTag: 'alpha'},
+    {channel: 'candidate', distTag: 'alpha'},
   );
   assert.throws(
     () => resolveChannelAndDistTag({channel: 'candidate', version: '1.2.3-insiders.1', ref: 'refs/heads/main'}),
@@ -46,7 +46,7 @@ test('resolveChannelAndDistTag enforces branch and SemVer rules per channel', ()
   );
   assert.deepEqual(
     resolveChannelAndDistTag({channel: 'insiders', version: '1.2.3-insiders.20261201', ref: 'refs/heads/main'}),
-    {distTag: 'insiders'},
+    {channel: 'insiders', distTag: 'insiders'},
   );
   assert.throws(
     () => resolveChannelAndDistTag({channel: 'insiders', version: '1.2.3-insiders.1', ref: 'refs/heads/next'}),
@@ -58,11 +58,42 @@ test('resolveChannelAndDistTag enforces branch and SemVer rules per channel', ()
   );
   assert.deepEqual(
     resolveChannelAndDistTag({channel: 'dev', version: '1.2.3-dev.feat', ref: 'refs/heads/feat/x'}),
-    {distTag: 'dev'},
+    {channel: 'dev', distTag: 'dev'},
   );
   assert.throws(
     () => resolveChannelAndDistTag({channel: 'dev', version: '1.2.3-dev.feat', ref: 'refs/heads/main'}),
     /must run from a feature branch/,
+  );
+});
+
+test('resolveChannelAndDistTag infers channel from version when channel is omitted and rejects invalid explicit channel', () => {
+  assert.deepEqual(
+    resolveChannelAndDistTag({channel: '', version: '0.1.0', ref: 'refs/heads/main'}),
+    {channel: 'candidate', distTag: 'latest'},
+  );
+  assert.deepEqual(
+    resolveChannelAndDistTag({version: '0.1.0-rc.1', ref: 'refs/heads/release/0.1'}),
+    {channel: 'candidate', distTag: 'rc'},
+  );
+  assert.deepEqual(
+    resolveChannelAndDistTag({channel: '  ', version: '0.1.0-insiders.20261223', ref: 'refs/heads/main'}),
+    {channel: 'insiders', distTag: 'insiders'},
+  );
+  assert.deepEqual(
+    resolveChannelAndDistTag({channel: '', version: '0.1.0-dev.feat', ref: 'refs/heads/feat/cli'}),
+    {channel: 'dev', distTag: 'dev'},
+  );
+  assert.throws(
+    () => resolveChannelAndDistTag({channel: '', version: '0.1.0-dev.feat', ref: 'refs/heads/main'}),
+    /must run from a feature branch/,
+  );
+  assert.throws(
+    () => resolveChannelAndDistTag({channel: '', version: '0.1.0-canary.1', ref: 'refs/heads/main'}),
+    /Cannot infer release channel/,
+  );
+  assert.throws(
+    () => resolveChannelAndDistTag({channel: 'latest', version: '0.1.0', ref: 'refs/heads/main'}),
+    /Unsupported channel "latest"/,
   );
 });
 

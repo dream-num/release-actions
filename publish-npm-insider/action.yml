@@ -5,8 +5,9 @@ inputs:
     description: Relative directory containing pre-packed and pre-gated .tgz files to publish without repacking
     required: true
   channel:
-    description: Release channel (candidate, insiders, or dev)
-    required: true
+    description: Optional release channel (candidate, insiders, or dev); auto-inferred from version when omitted
+    required: false
+    default: ''
   version:
     description: Exact SemVer expected across all tarballs in tarballs-dir
     required: true
@@ -42,6 +43,9 @@ outputs:
   receipt-path:
     description: Path to generated insider-receipt.json
     value: ${{ steps.publish.outputs.receipt_path }}
+  channel:
+    description: Resolved release channel (candidate, insiders, or dev)
+    value: ${{ steps.publish.outputs.channel }}
   dist-tag:
     description: Resolved npm dist-tag used for Insider publication
     value: ${{ steps.publish.outputs.dist_tag }}

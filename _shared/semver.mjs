@@ -107,29 +107,47 @@ function assertCondition(ok, message) {
   if (!ok) throw new Error(message);
 }
 
+export function inferReleaseChannel(version) {
+  validateVersion(version);
+  if (STABLE_SEMVER_RE.test(version) || PROMOTABLE_PRERELEASE_RE.test(version)) {
+    return 'candidate';
+  }
+  if (INSIDERS_SEMVER_RE.test(version)) {
+    return 'insiders';
+  }
+  if (DEV_SEMVER_RE.test(version)) {
+    return 'dev';
+  }
+  throw new Error(
+    `Cannot infer release channel from "${version}": expected X.Y.Z, X.Y.Z-(alpha|beta|rc).<n>, X.Y.Z-insiders.<suffix>, or X.Y.Z-dev.<suffix>`,
+  );
+}
+
 export function resolveChannelAndDistTag({ channel, version, ref }) {
   validateVersion(version);
   assertCondition(
     typeof ref === 'string' && /^refs\/heads\/[A-Za-z0-9_./-]+$/u.test(ref),
     `Release must run from a Git branch ref; got ${ref ?? '<empty>'}`,
   );
-  if (channel === 'candidate') {
+  const rawChannel = channel === undefined || channel === null ? '' : String(channel).trim();
+  const resolvedChannel = rawChannel === '' ? inferReleaseChannel(version) : rawChannel;
+  if (resolvedChannel === 'candidate') {
     const maintenanceTag = normalizeReleaseBranchDistTag(ref);
     assertCondition(
       ref === 'refs/heads/main' || Boolean(maintenanceTag),
       `candidate releases must run from refs/heads/main or refs/heads/release/*; got ${ref}`,
     );
     if (STABLE_SEMVER_RE.test(version)) {
-      return { distTag: maintenanceTag ?? 'latest' };
+      return { channel: 'candidate', distTag: maintenanceTag ?? 'latest' };
     }
     const pre = PROMOTABLE_PRERELEASE_RE.exec(version);
     assertCondition(
       pre,
       `Invalid candidate version "${version}": expected X.Y.Z or X.Y.Z-(rc|beta|alpha).<suffix>`,
     );
-    return { distTag: pre[4] };
+    return { channel: 'candidate', distTag: pre[4] };
   }
-  if (channel === 'insiders') {
+  if (resolvedChannel === 'insiders') {
     assertCondition(
       ref === 'refs/heads/main',
       `insiders snapshots must run from refs/heads/main; got ${ref}`,
@@ -138,9 +156,9 @@ export function resolveChannelAndDistTag({ channel, version, ref }) {
       INSIDERS_SEMVER_RE.test(version),
       `insiders channel requires a -insiders.<suffix> SemVer; got ${version}`,
     );
-    return { distTag: 'insiders' };
+    return { channel: 'insiders', distTag: 'insiders' };
   }
-  if (channel === 'dev') {
+  if (resolvedChannel === 'dev') {
     assertCondition(
       ref !== 'refs/heads/main',
       'dev snapshots must run from a feature branch, not refs/heads/main',
@@ -149,7 +167,7 @@ export function resolveChannelAndDistTag({ channel, version, ref }) {
       DEV_SEMVER_RE.test(version),
       `dev channel requires a -dev.<suffix> SemVer; got ${version}`,
     );
-    return { distTag: 'dev' };
+    return { channel: 'dev', distTag: 'dev' };
   }
-  throw new Error(`Unsupported channel "${channel}": expected candidate, insiders, or dev`);
+  throw new Error(`Unsupported channel "${resolvedChannel}": expected candidate, insiders, or dev`);
 }
