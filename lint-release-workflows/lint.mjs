@@ -245,10 +245,11 @@ export function lintWorkflowContent(
   let usesFinalizePublicPromotion = false;
   const reusableReleaseCallLines = [];
 
-  // Job-level runs-on & permissions tracking for accurate per-job provenance and OIDC validation.
+  // Job-level runs-on, permissions & continue-on-error tracking for accurate per-job validation.
   let inJobs = false;
   let jobsIndent = -1;
   let jobKeyIndent = -1;
+  let currentJobPropIndent = -1;
   let currentJobRunsOn = [];
   let inRunsOnList = false;
   let runsOnIndent = -1;
@@ -260,28 +261,47 @@ export function lintWorkflowContent(
   let currentJobContinueOnError = false;
   let currentJobContinueOnErrorLine = 0;
   let currentJobAllowContinueOnError = false;
+  let currentJobCriticalActionCalls = [];
 
-  const flushJobOidcChecks = () => {
-    if (currentJobOidcCalls.length === 0) return;
-    const effectiveIdTokenWrite = currentJobHasPermissions
-      ? currentJobIdTokenWrite
-      : workflowIdTokenWrite;
-    if (!effectiveIdTokenWrite) {
-      for (const { line, actionName } of currentJobOidcCalls) {
+  const flushJobChecks = () => {
+    if (currentJobOidcCalls.length > 0) {
+      const effectiveIdTokenWrite = currentJobHasPermissions
+        ? currentJobIdTokenWrite
+        : workflowIdTokenWrite;
+      if (!effectiveIdTokenWrite) {
+        for (const { line, actionName } of currentJobOidcCalls) {
+          findings.push({
+            file: relPath,
+            line,
+            rule: 'release-actions-oidc-permission',
+            severity: 'error',
+            message: `Workflow "${relPath}" calls dream-num/release-actions/${actionName} without effective "id-token: write" permission on that job`,
+          });
+        }
+      }
+      currentJobOidcCalls = [];
+    }
+    if (
+      currentJobCriticalActionCalls.length > 0 &&
+      currentJobContinueOnError &&
+      !currentJobAllowContinueOnError
+    ) {
+      for (const { line, actionName } of currentJobCriticalActionCalls) {
         findings.push({
           file: relPath,
-          line,
-          rule: 'release-actions-oidc-permission',
-          severity: 'error',
-          message: `Workflow "${relPath}" calls dream-num/release-actions/${actionName} without effective "id-token: write" permission on that job`,
+          line: currentJobContinueOnErrorLine || line,
+          rule: 'release-actions-no-continue-on-error',
+          severity: 'warn',
+          message: `Workflow "${relPath}" sets job-level "continue-on-error: true" around critical release action dream-num/release-actions/${actionName}; remove it to fail fast (or add "# lint-release-workflows: allow-continue-on-error")`,
         });
       }
     }
-    currentJobOidcCalls = [];
+    currentJobCriticalActionCalls = [];
   };
 
   const resetJobState = () => {
-    flushJobOidcChecks();
+    flushJobChecks();
+    currentJobPropIndent = -1;
     currentJobRunsOn = [];
     currentJobHasPermissions = false;
     inJobPermissions = false;
@@ -356,34 +376,39 @@ export function lintWorkflowContent(
       } else if (indent === jobKeyIndent && /^[A-Za-z0-9_.-]+\s*:\s*$/u.test(trimmed)) {
         resetJobState();
       } else if (jobKeyIndent !== -1 && indent > jobKeyIndent) {
-        const runsOnMatch = /^runs-on\s*:\s*(.*)$/u.exec(trimmed);
-        if (runsOnMatch) {
-          const rhs = runsOnMatch[1].trim();
-          if (rhs) {
-            currentJobRunsOn = parseInlineRunsOnLabels(rhs);
-          } else {
-            currentJobRunsOn = [];
-            inRunsOnList = true;
-            runsOnIndent = indent;
-          }
+        if (currentJobPropIndent === -1) {
+          currentJobPropIndent = indent;
         }
-        if (indent === jobKeyIndent + 2 && /^permissions\s*:/u.test(trimmed)) {
-          currentJobHasPermissions = true;
-          currentJobIdTokenWrite = false;
-          const rhs = trimmed.replace(/^permissions\s*:\s*/u, '').trim();
-          if (rhs === 'write-all' || /\bid-token\s*:\s*write\b/u.test(rhs)) {
-            currentJobIdTokenWrite = true;
-          } else if (rhs === '') {
-            inJobPermissions = true;
-            jobPermissionsIndent = indent;
+        if (indent === currentJobPropIndent && !trimmed.startsWith('-')) {
+          const runsOnMatch = /^runs-on\s*:\s*(.*)$/u.exec(trimmed);
+          if (runsOnMatch) {
+            const rhs = runsOnMatch[1].trim();
+            if (rhs) {
+              currentJobRunsOn = parseInlineRunsOnLabels(rhs);
+            } else {
+              currentJobRunsOn = [];
+              inRunsOnList = true;
+              runsOnIndent = indent;
+            }
           }
-        }
-        if (indent === jobKeyIndent + 2 && CONTINUE_ON_ERROR_TRUE_RE.test(trimmed)) {
-          currentJobContinueOnError = true;
-          currentJobContinueOnErrorLine = i + 1;
-          const prevRaw = i > 0 ? lines[i - 1] : '';
-          if (ALLOW_CONTINUE_ON_ERROR_RE.test(raw) || ALLOW_CONTINUE_ON_ERROR_RE.test(prevRaw)) {
-            currentJobAllowContinueOnError = true;
+          if (/^permissions\s*:/u.test(trimmed)) {
+            currentJobHasPermissions = true;
+            currentJobIdTokenWrite = false;
+            const rhs = trimmed.replace(/^permissions\s*:\s*/u, '').trim();
+            if (rhs === 'write-all' || /\bid-token\s*:\s*write\b/u.test(rhs)) {
+              currentJobIdTokenWrite = true;
+            } else if (rhs === '') {
+              inJobPermissions = true;
+              jobPermissionsIndent = indent;
+            }
+          }
+          if (CONTINUE_ON_ERROR_TRUE_RE.test(trimmed)) {
+            currentJobContinueOnError = true;
+            currentJobContinueOnErrorLine = i + 1;
+            const prevRaw = i > 0 ? lines[i - 1] : '';
+            if (ALLOW_CONTINUE_ON_ERROR_RE.test(raw) || ALLOW_CONTINUE_ON_ERROR_RE.test(prevRaw)) {
+              currentJobAllowContinueOnError = true;
+            }
           }
         }
       }
@@ -457,7 +482,22 @@ export function lintWorkflowContent(
     const actionName = usesMatch[1];
     const usesLine = i + 1;
     const isStepDash = /^\s*-\s+/u.test(code);
-    const stepBaseIndent = isStepDash ? indentOf(code) : Math.max(0, indentOf(code) - 2);
+    const stepPropIndent = isStepDash ? code.indexOf('uses') : indentOf(code);
+    let stepBaseIndent = isStepDash ? indentOf(code) : Math.max(0, stepPropIndent - 2);
+    if (!isStepDash) {
+      for (let k = i - 1; k >= 0; k -= 1) {
+        const prevCode = stripTrailingComment(lines[k]);
+        const prevTrimmed = prevCode.trim();
+        if (!prevTrimmed) continue;
+        const prevIndent = indentOf(prevCode);
+        if (prevIndent < stepPropIndent) {
+          if (prevTrimmed.startsWith('-')) {
+            stepBaseIndent = prevIndent;
+          }
+          break;
+        }
+      }
+    }
 
     if (OIDC_ACTIONS.has(actionName)) {
       currentJobOidcCalls.push({ line: usesLine, actionName });
@@ -523,7 +563,7 @@ export function lintWorkflowContent(
           recordStepContinueOnError(k, prevTrimmed);
           break;
         }
-        if (prevIndent === stepBaseIndent + 2) {
+        if (prevIndent === stepPropIndent) {
           recordStepContinueOnError(k, prevTrimmed);
         }
       }
@@ -544,7 +584,7 @@ export function lintWorkflowContent(
       }
 
       if (!inWith) {
-        if (nextIndent === stepBaseIndent + 2) {
+        if (nextIndent === stepPropIndent) {
           recordStepContinueOnError(j, nextTrimmed);
         }
         if (/^with\s*:\s*$/u.test(nextTrimmed)) {
@@ -586,14 +626,8 @@ export function lintWorkflowContent(
           severity: 'error',
           message: `Workflow "${relPath}" sets "continue-on-error: true" on critical release action dream-num/release-actions/${actionName}; remove it to fail fast (or add "# lint-release-workflows: allow-continue-on-error")`,
         });
-      } else if (currentJobContinueOnError && !currentJobAllowContinueOnError && !stepAllowContinueOnError) {
-        findings.push({
-          file: relPath,
-          line: currentJobContinueOnErrorLine || usesLine,
-          rule: 'release-actions-no-continue-on-error',
-          severity: 'warn',
-          message: `Workflow "${relPath}" sets job-level "continue-on-error: true" around critical release action dream-num/release-actions/${actionName}; remove it to fail fast (or add "# lint-release-workflows: allow-continue-on-error")`,
-        });
+      } else if (!stepAllowContinueOnError) {
+        currentJobCriticalActionCalls.push({ line: usesLine, actionName });
       }
     }
 
@@ -770,7 +804,7 @@ export function lintWorkflowContent(
     }
   }
 
-  flushJobOidcChecks();
+  flushJobChecks();
 
   if (firstReleasePublishLine > 0 && !usesNotifyRelease && !allowNoNotify) {
     findings.push({

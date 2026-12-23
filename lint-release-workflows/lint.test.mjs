@@ -1198,3 +1198,48 @@ jobs:
   assert.equal(warns.length, 1);
   assert.match(warns[0].message, /job-level "continue-on-error: true"/);
 });
+
+test('lint-release-workflows handles 4-space indentation for job permissions and continue-on-error after steps', async () => {
+  const schemas = await loadActionSchemas(actionsRoot);
+  const yaml = `
+name: Release 4-Space
+on: workflow_dispatch
+jobs:
+    release-insiders:
+        runs-on: ubuntu-latest
+        permissions:
+            contents: read
+            id-token: write
+        steps:
+            - name: Notify release
+              if: always()
+              continue-on-error: true
+              uses: dream-num/release-actions/notify-release@v1
+              with:
+                  event: insider-publish
+                  status: \${{ job.status }}
+                  product: example
+    promote-after-steps:
+        runs-on: ubuntu-latest
+        permissions:
+            contents: write
+            id-token: write
+        steps:
+            - uses: dream-num/release-actions/tag-release@v1
+              with:
+                  tag: v1.0.0
+                  commit: abcdef1
+                  github-token: \${{ github.token }}
+        continue-on-error: true
+`;
+
+  const findings = lintWorkflowContent('.github/workflows/release-insiders.yml', yaml, schemas, {
+    repoPrivate: true,
+  });
+  const oidcFindings = findings.filter((f) => f.rule === 'release-actions-oidc-permission');
+  assert.equal(oidcFindings.length, 0);
+  const coeFindings = findings.filter((f) => f.rule === 'release-actions-no-continue-on-error');
+  assert.equal(coeFindings.length, 1);
+  assert.equal(coeFindings[0].severity, 'warn');
+  assert.match(coeFindings[0].message, /job-level "continue-on-error: true"/);
+});
