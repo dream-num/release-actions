@@ -293,7 +293,9 @@ export async function resolveTrustedReceipt(
     );
   }
 
-  async function listWorkflowRunsForCommit(headSha, headBranch) {
+  const ALLOWED_EVENTS = new Set(['workflow_dispatch', 'push']);
+
+  async function listWorkflowRunsForCommit(headSha, headBranch, expectedEvent = 'workflow_dispatch') {
     const found = new Map();
     for (let page = 1; page <= MAX_RUN_PAGES; page += 1) {
       const runsPath =
@@ -302,7 +304,7 @@ export async function resolveTrustedReceipt(
         source.workflowId +
         '/runs?' +
         new URLSearchParams({
-          event: 'workflow_dispatch',
+          event: expectedEvent,
           head_sha: headSha,
           per_page: String(PAGE_SIZE),
           page: String(page),
@@ -320,7 +322,7 @@ export async function resolveTrustedReceipt(
             run.head_sha === headSha &&
             shaPattern.test(run.head_sha) &&
             run.workflow_id === source.workflowId &&
-            run.event === 'workflow_dispatch' &&
+            ALLOWED_EVENTS.has(run.event) &&
             run.repository?.id === source.repositoryId &&
             run.repository.full_name === sourceRepo &&
             run.head_repository?.id === source.repositoryId &&
@@ -405,7 +407,7 @@ export async function resolveTrustedReceipt(
     if (
       run?.workflow_id !== source.workflowId ||
       run?.path !== workflowPath ||
-      run?.event !== 'workflow_dispatch' ||
+      !ALLOWED_EVENTS.has(run?.event) ||
       run?.repository?.id !== source.repositoryId ||
       run?.repository?.full_name !== sourceRepo ||
       run?.head_repository?.id !== source.repositoryId ||
@@ -457,7 +459,7 @@ export async function resolveTrustedReceipt(
         run.head_repository.full_name === sourceRepo &&
         run.path === workflowPath &&
         run.workflow_id === source.workflowId &&
-        run.event === 'workflow_dispatch' &&
+        ALLOWED_EVENTS.has(run.event) &&
         run.head_branch === chosen.run.head_branch &&
         typeof run.head_sha === 'string' &&
         shaPattern.test(run.head_sha),
@@ -569,7 +571,7 @@ export async function resolveTrustedReceipt(
     return result.artifacts.some((a) => a?.name === artifactName);
   }
 
-  const commitRuns = await listWorkflowRunsForCommit(exact.head_sha, exact.head_branch);
+  const commitRuns = await listWorkflowRunsForCommit(exact.head_sha, exact.head_branch, exact.event);
   const runIdx = commitRuns.findIndex((r) => r.id === runId);
   require(runIdx !== -1, 'Selected branch run disappeared during verification');
   for (const newerRun of commitRuns.slice(0, runIdx)) {
