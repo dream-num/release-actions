@@ -6,10 +6,13 @@ import { join } from 'node:path';
 import test from 'node:test';
 
 import {
+  assertPublicHygiene,
   closeSupersededInsiderPr,
   mergeTargetBranchIntoWorkingTree,
+  runUpdateCommand,
   updateManifestDependencies,
 } from './sync.mjs';
+import { buildGitAuthEnv } from '../_shared/git-pr.mjs';
 
 function git(cwd, args) {
   return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -238,5 +241,60 @@ test('updateManifestDependencies bumps multiple cohort versions during graduatio
     });
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('runUpdateCommand exports TARGET_VERSION and runs under bash -euo pipefail', () => {
+  const root = mkdtempSync(join(tmpdir(), 'sync-public-sdk-cmd-'));
+  try {
+    runUpdateCommand('test "$TARGET_VERSION" = "1.7.0-alpha.3" && echo "$TARGET_VERSION" > out.txt', {
+      version: '1.7.0-alpha.3',
+      cwd: root,
+    });
+    assert.equal(readFileSync(join(root, 'out.txt'), 'utf8').trim(), '1.7.0-alpha.3');
+
+    assert.throws(
+      () => runUpdateCommand('false | true', { version: '1.7.0-alpha.3', cwd: root }),
+      /update-command failed with exit code 1/,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('assertPublicHygiene rejects insider registry, -dev, and -insiders entries across workspace and lockfiles', () => {
+  const root = mkdtempSync(join(tmpdir(), 'sync-public-sdk-hygiene-'));
+  try {
+    const clean = join(root, 'pnpm-lock.yaml');
+    writeFileSync(clean, 'lockfileVersion: 9.0\n"@univerjs/core@1.7.0-alpha.3": {}\n');
+    assert.doesNotThrow(() => assertPublicHygiene([clean]));
+
+    const insiderWs = join(root, 'pnpm-workspace.yaml');
+    writeFileSync(insiderWs, 'registries:\n  "@univerjs": "https://insider-npm-registry.univer.work/"\n');
+    assert.throws(() => assertPublicHygiene([clean, insiderWs]), /Public hygiene check failed/);
+
+    const insidersLock = join(root, 'insiders-lock.yaml');
+    writeFileSync(insidersLock, '"@univerjs/core@1.7.0-insiders.20261224-abc": {}\n');
+    assert.throws(() => assertPublicHygiene([insidersLock]), /Public hygiene check failed/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('buildGitAuthEnv defaults env to process.env so persist-credentials:false still authenticates pushes', () => {
+  const prev = process.env.GH_TOKEN;
+  process.env.GH_TOKEN = 'ghs_test_default_env_token';
+  try {
+    const authEnv = buildGitAuthEnv({
+      exec: () => 'https://github.com/dream-num/openworkspace.git',
+    });
+    assert.equal(authEnv.GIT_CONFIG_COUNT, '2');
+    assert.equal(authEnv.GIT_CONFIG_KEY_0, 'http.https://github.com/.extraheader');
+    assert.equal(authEnv.GIT_CONFIG_VALUE_0, '');
+    assert.equal(authEnv.GIT_CONFIG_KEY_1, 'http.https://github.com/.extraheader');
+    assert.match(authEnv.GIT_CONFIG_VALUE_1, /^AUTHORIZATION: basic /);
+  } finally {
+    if (prev === undefined) delete process.env.GH_TOKEN;
+    else process.env.GH_TOKEN = prev;
   }
 });

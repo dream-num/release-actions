@@ -69,3 +69,54 @@ test('planSyncRoute skips older hotfixes below main', () => {
     { action: 'skip', reason: 'older-than-main-hotfix' },
   );
 });
+
+test('planSyncRoute supports single-trunk repos with nextBranch === mainBranch', () => {
+  assert.deepEqual(
+    planSyncRoute({
+      version: '1.7.0-alpha.3',
+      mainBranch: 'main',
+      nextBranch: 'main',
+      mainVersion: '1.7.0-alpha.2',
+      nextVersion: '1.7.0-alpha.2',
+      nextBranchExists: true,
+    }),
+    { action: 'sync', baseBranch: 'main', targetBranch: 'main', reason: 'prerelease-to-next' },
+  );
+
+  assert.deepEqual(
+    planSyncRoute({
+      version: '1.7.0-alpha.3',
+      mainBranch: 'main',
+      nextBranch: 'main',
+      mainVersion: '1.7.0-alpha.2',
+      nextVersion: '1.7.0-alpha.2',
+      nextBranchExists: true,
+      explicitTargetBranch: 'main',
+    }),
+    { action: 'sync', baseBranch: 'main', targetBranch: 'main', reason: 'explicit-target-branch' },
+  );
+
+  assert.deepEqual(
+    planSyncRoute({
+      version: '1.7.0-alpha.1',
+      mainBranch: 'main',
+      nextBranch: 'main',
+      mainVersion: '1.7.0-alpha.2',
+      nextVersion: '1.7.0-alpha.2',
+      nextBranchExists: true,
+    }),
+    { action: 'skip', reason: 'older-than-next' },
+  );
+
+  assert.deepEqual(
+    planSyncRoute({
+      version: '1.7.0',
+      mainBranch: 'main',
+      nextBranch: 'main',
+      mainVersion: '1.7.0-alpha.2',
+      nextVersion: '1.7.0-alpha.2',
+      nextBranchExists: true,
+    }),
+    { action: 'sync', baseBranch: 'main', targetBranch: 'main', reason: 'stable-patch-on-main' },
+  );
+});

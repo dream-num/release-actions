@@ -16,7 +16,7 @@ export function planSyncRoute(input) {
   const explicit = input.explicitTargetBranch?.trim() || undefined;
 
   if (explicit) {
-    if (isPrerelease && explicit === mainBranch) {
+    if (isPrerelease && explicit === mainBranch && nextBranch !== mainBranch) {
       throw new Error(
         `Prerelease version "${version.raw}" cannot target "${mainBranch}"; use "${nextBranch}" instead.`,
       );
