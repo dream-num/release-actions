@@ -1,32 +1,81 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  buildGitAuthEnv,
   commitAndPushBranch,
   configureBotIdentity,
+  detectProtectedHumanSyncPr,
   mergePullRequest,
   upsertPullRequest,
 } from '../_shared/git-pr.mjs';
-import { parseSemVer, planSyncRoute } from './plan.mjs';
+import { compareSemVer, parseSemVer, planSyncRoute } from './plan.mjs';
 
 const PUBLIC_NPM_REGISTRY = 'https://registry.npmjs.org/';
 const INSIDER_NPM_REGISTRY = 'https://insider-npm-registry.univer.work/';
-const INSIDER_OR_DEV_RE = /insider-npm-registry\.univer\.work|-dev\./;
+const INSIDER_OR_DEV_RE = /insider-npm-registry\.univer\.work|-(?:dev|insiders)\./i;
+const INSIDERS_PRERELEASE_RE = /-insiders(?:\.|$)/i;
 const UNIVER_SCOPES = ['@univerjs/', '@univerjs-pro/', '@univer-cli/'];
 const INSIDER_NPMRC_CONTENT =
   '@univerjs:registry=https://insider-npm-registry.univer.work/\n' +
   '@univerjs-pro:registry=https://insider-npm-registry.univer.work/\n' +
   '@univer-cli:registry=https://insider-npm-registry.univer.work/\n';
 
-function execGit(args, allowFail = false) {
+function execGit(args, allowFail = false, env = process.env) {
+  const authEnv = buildGitAuthEnv({ env });
   try {
-    return execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    return execFileSync('git', args, { encoding: 'utf8', env: authEnv, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   } catch (error) {
     if (allowFail) return '';
     throw error;
   }
+}
+
+export function runUpdateCommand(command, { version, cwd, env = process.env } = {}) {
+  const result = spawnSync('bash', ['-euo', 'pipefail', '-c', command], {
+    cwd,
+    env: { ...env, TARGET_VERSION: version },
+    stdio: 'inherit',
+  });
+  if (result.error) {
+    throw new Error(`update-command failed to start: ${result.error.message}`);
+  }
+  if (result.status !== 0) {
+    throw new Error(`update-command failed with exit code ${result.status ?? 1}`);
+  }
+}
+
+export function assertPublicHygiene(files) {
+  for (const file of files) {
+    if (!existsSync(file)) continue;
+    const content = readFileSync(file, 'utf8');
+    if (INSIDER_OR_DEV_RE.test(content)) {
+      throw new Error(`Public hygiene check failed: "${file}" still contains Insider or -dev/-insiders entries`);
+    }
+  }
+}
+
+function hasTrackedInsiderRegistry(env = process.env) {
+  const candidates = execGit(
+    [
+      'ls-files',
+      '--',
+      '*.npmrc',
+      '.npmrc',
+      'pnpm-workspace.yaml',
+      '*/pnpm-workspace.yaml',
+      '*/*/pnpm-workspace.yaml',
+    ],
+    true,
+    env,
+  )
+    .split('\n')
+    .filter(Boolean);
+  return candidates.some(
+    (file) => existsSync(file) && readFileSync(file, 'utf8').includes('insider-npm-registry.univer.work'),
+  );
 }
 
 function execCmd(cmd, args, cwd) {
@@ -163,16 +212,33 @@ export async function runSync(env = process.env) {
   const versionManifestPath = (env.SYNC_VERSION_MANIFEST ?? 'package.json').trim();
   const versionPackage = (env.SYNC_VERSION_PACKAGE ?? '').trim();
   const bumpDeps = (env.SYNC_BUMP_UNIVER_DEPS ?? 'false').trim() === 'true';
+  const updateCommand = (env.SYNC_UPDATE_COMMAND ?? '').trim();
   const registryMode = (env.SYNC_REGISTRY_MODE ?? 'public').trim() || 'public';
   if (!['public', 'insider'].includes(registryMode)) {
     throw new Error(`Invalid SYNC_REGISTRY_MODE "${registryMode}" (expected "public" or "insider")`);
   }
   const isInsiderMode = registryMode === 'insider';
+  if (!isInsiderMode && INSIDERS_PRERELEASE_RE.test(version)) {
+    throw new Error(`Public sync rejects -insiders prerelease version "${version}"`);
+  }
+  if (updateCommand && bumpDeps) {
+    throw new Error('Cannot combine update-command with bump-univer-deps=true; choose one update strategy');
+  }
 
-  execGit(['fetch', 'origin', mainBranch]);
-  const nextBranchExists = Boolean(execGit(['ls-remote', '--heads', 'origin', nextBranch], true));
-  if (nextBranchExists) {
-    execGit(['fetch', 'origin', nextBranch]);
+  execGit(['fetch', 'origin', mainBranch], false, env);
+  const nextBranchExists =
+    nextBranch === mainBranch
+      ? true
+      : Boolean(execGit(['ls-remote', '--heads', 'origin', nextBranch], true, env));
+  if (nextBranchExists && nextBranch !== mainBranch) {
+    execGit(['fetch', 'origin', nextBranch], false, env);
+  }
+  if (explicitTargetBranch && explicitTargetBranch !== mainBranch && explicitTargetBranch !== nextBranch) {
+    const explicitExists = Boolean(execGit(['ls-remote', '--heads', 'origin', explicitTargetBranch], true, env));
+    if (!explicitExists) {
+      throw new Error(`Explicit target branch "${explicitTargetBranch}" does not exist on origin`);
+    }
+    execGit(['fetch', 'origin', explicitTargetBranch], false, env);
   }
 
   const mainVersion = versionPackage
@@ -180,7 +246,9 @@ export async function runSync(env = process.env) {
     : undefined;
   const nextVersion =
     nextBranchExists && versionPackage
-      ? readBranchSdkVersion(`origin/${nextBranch}`, versionManifestPath, versionPackage)
+      ? nextBranch === mainBranch
+        ? mainVersion
+        : readBranchSdkVersion(`origin/${nextBranch}`, versionManifestPath, versionPackage)
       : undefined;
 
   const plan = planSyncRoute({
@@ -204,76 +272,145 @@ export async function runSync(env = process.env) {
   );
 
   const branchName = isInsiderMode ? `chore/verify-insider-${version}` : `chore/public-npm-${version}`;
-  execGit(['checkout', '-B', branchName, `origin/${plan.baseBranch}`]);
+  const humanProtection = detectProtectedHumanSyncPr({
+    baseBranch: plan.targetBranch,
+    syncBranch: branchName,
+    env,
+  });
+  if (humanProtection.protected) {
+    console.log(
+      `Skipping ${branchName} because open PR ${humanProtection.prUrl} contains human adaptation commit(s).`,
+    );
+    writeOutputs({
+      action: 'noop',
+      reason: 'protected-human-pr',
+      pr_url: humanProtection.prUrl,
+      target_branch: plan.targetBranch,
+    });
+    return;
+  }
+
+  execGit(['checkout', '-B', branchName, `origin/${plan.baseBranch}`], false, env);
 
   if (plan.baseBranch !== plan.targetBranch) {
-    mergeTargetBranchIntoWorkingTree(plan.targetBranch, { branchName });
+    mergeTargetBranchIntoWorkingTree(plan.targetBranch, { branchName, env });
+  }
+
+  if (!isInsiderMode && plan.baseBranch === plan.targetBranch && versionPackage) {
+    const targetVersion = readBranchSdkVersion(`origin/${plan.targetBranch}`, versionManifestPath, versionPackage);
+    if (
+      targetVersion &&
+      compareSemVer(parseSemVer(version), parseSemVer(targetVersion)) === 0 &&
+      !hasTrackedInsiderRegistry(env)
+    ) {
+      console.log(`Target branch ${plan.targetBranch} is already at public SDK version ${version}.`);
+      writeOutputs({
+        action: 'noop',
+        reason: 'already-at-version',
+        pr_url: humanProtection.prUrl,
+        target_branch: plan.targetBranch,
+      });
+      return;
+    }
   }
 
   if (isInsiderMode) {
     writeFileSync('.npmrc', INSIDER_NPMRC_CONTENT);
   } else {
-    const trackedNpmrcs = execGit(['ls-files', '--', '*.npmrc', '.npmrc'], true)
+    const trackedNpmrcs = execGit(['ls-files', '--', '*.npmrc', '.npmrc'], true, env)
       .split('\n')
       .filter(Boolean);
     for (const file of trackedNpmrcs) {
       if (existsSync(file) && readFileSync(file, 'utf8').includes('insider-npm-registry.univer.work')) {
-        execGit(['rm', '-f', file]);
+        execGit(['rm', '-f', file], false, env);
       }
     }
   }
 
-  if (bumpDeps) {
-    const baseCohortVersions =
-      plan.baseBranch !== plan.targetBranch
-        ? [nextVersion, mainVersion].filter(Boolean)
-        : [plan.baseBranch === nextBranch ? nextVersion : mainVersion].filter(Boolean);
-    const manifests = execGit(['ls-files', '--', 'package.json', '*/package.json', '*/*/package.json'], true)
-      .split('\n')
-      .filter(Boolean);
-    for (const manifest of manifests) {
-      updateManifestDependencies(manifest, version, baseCohortVersions);
-    }
-  }
-
-  const installArgs = isInsiderMode
-    ? ['install', '--lockfile-only', '--no-frozen-lockfile']
-    : ['install', '--lockfile-only', '--no-frozen-lockfile', `--registry=${PUBLIC_NPM_REGISTRY}`];
-  const lockfilesToCheck = [];
-  if (layout === 'per-subdir') {
-    const entries = readdirSync(subdirsGlobRoot, { withFileTypes: true }).filter((d) => d.isDirectory());
-    const dirs = entries
-      .map((entry) => join(subdirsGlobRoot, entry.name))
-      .filter((dir) => existsSync(join(dir, 'package.json')));
-    for (const dir of dirs) {
-      execCmd('pnpm', ['--dir', dir, ...installArgs]);
-      lockfilesToCheck.push(join(dir, 'pnpm-lock.yaml'));
-    }
+  const lockfilesToCheck = new Set();
+  if (updateCommand) {
+    runUpdateCommand(updateCommand, { version, env });
   } else {
-    execCmd('pnpm', installArgs);
-    lockfilesToCheck.push('pnpm-lock.yaml');
+    if (bumpDeps) {
+      const baseCohortVersions =
+        plan.baseBranch !== plan.targetBranch
+          ? [nextVersion, mainVersion].filter(Boolean)
+          : [plan.baseBranch === nextBranch ? nextVersion : mainVersion].filter(Boolean);
+      const manifests = execGit(['ls-files', '--', 'package.json', '*/package.json', '*/*/package.json'], true, env)
+        .split('\n')
+        .filter(Boolean);
+      for (const manifest of manifests) {
+        updateManifestDependencies(manifest, version, baseCohortVersions);
+      }
+    }
+
+    const installArgs = isInsiderMode
+      ? ['install', '--lockfile-only', '--no-frozen-lockfile']
+      : ['install', '--lockfile-only', '--no-frozen-lockfile', `--registry=${PUBLIC_NPM_REGISTRY}`];
+    if (layout === 'per-subdir') {
+      const entries = readdirSync(subdirsGlobRoot, { withFileTypes: true }).filter((d) => d.isDirectory());
+      const dirs = entries
+        .map((entry) => join(subdirsGlobRoot, entry.name))
+        .filter((dir) => existsSync(join(dir, 'package.json')));
+      for (const dir of dirs) {
+        execCmd('pnpm', ['--dir', dir, ...installArgs]);
+        lockfilesToCheck.add(join(dir, 'pnpm-lock.yaml'));
+      }
+    } else {
+      execCmd('pnpm', installArgs);
+      lockfilesToCheck.add('pnpm-lock.yaml');
+    }
   }
 
   if (!isInsiderMode) {
-    for (const lf of lockfilesToCheck) {
-      if (!existsSync(lf)) continue;
-      const content = readFileSync(lf, 'utf8');
-      if (INSIDER_OR_DEV_RE.test(content)) {
-        throw new Error(`Regenerated lockfile "${lf}" still contains Insider or -dev prerelease entries`);
-      }
-    }
+    const trackedHygieneFiles = execGit(
+      [
+        'ls-files',
+        '--',
+        'pnpm-lock.yaml',
+        '*/pnpm-lock.yaml',
+        '*/*/pnpm-lock.yaml',
+        'pnpm-workspace.yaml',
+        '*/pnpm-workspace.yaml',
+        '*/*/pnpm-workspace.yaml',
+      ],
+      true,
+      env,
+    )
+      .split('\n')
+      .filter(Boolean);
+    for (const file of trackedHygieneFiles) lockfilesToCheck.add(file);
+    assertPublicHygiene([...lockfilesToCheck]);
   }
 
-  const dirty = execGit(['status', '--porcelain'], true);
+  const dirty = execGit(['status', '--porcelain'], true, env);
   if (!dirty && plan.baseBranch === plan.targetBranch) {
     console.log(`Target branch ${plan.targetBranch} is already clean on ${registryMode} npm for ${version}.`);
     writeOutputs({
       action: 'noop',
       reason: 'already-clean',
-      pr_url: '',
+      pr_url: humanProtection.prUrl,
       target_branch: plan.targetBranch,
     });
     return;
+  }
+
+  if (humanProtection.prUrl && humanProtection.hasRemoteBranch) {
+    const untracked = execGit(['ls-files', '--others', '--exclude-standard'], true, env);
+    const diffAgainstRemote = spawnSync('git', ['diff', '--quiet', `origin/${branchName}`], {
+      env,
+      stdio: 'ignore',
+    }).status;
+    if (!untracked && diffAgainstRemote === 0) {
+      console.log(`Existing bot PR ${humanProtection.prUrl} is already up to date for ${version}; skipping push.`);
+      writeOutputs({
+        action: 'noop',
+        reason: 'existing-pr-up-to-date',
+        pr_url: humanProtection.prUrl,
+        target_branch: plan.targetBranch,
+      });
+      return;
+    }
   }
 
   const prTitle = isInsiderMode
@@ -281,12 +418,13 @@ export async function runSync(env = process.env) {
     : `chore(release): sync public npm ${version}`;
   const prBody = isInsiderMode
     ? `Automated Insider candidate verification for \`${version}\` (\`${plan.baseBranch}\` -> \`${plan.targetBranch}\`, reason: \`${plan.reason}\`).\n\n- Uses temporary scoped Insider \`.npmrc\` (\`${INSIDER_NPM_REGISTRY}\`)\n- Refreshes lockfile(s) against Insider candidate packages for pre-promotion CI verification\n- **Do not merge before public promotion** (auto-merge is disabled; for stable versions targeting \`main\`, a red \`merge-gate\` is expected protection against premature merge; superseded and auto-closed by \`chore/public-npm-${version}\` after promotion).`
-    : `Automated public npm sync for \`${version}\` (\`${plan.baseBranch}\` -> \`${plan.targetBranch}\`, reason: \`${plan.reason}\`).\n\n- Removes any temporary Insider \`.npmrc\`\n- Refreshes lockfile(s) cleanly from \`https://registry.npmjs.org/\`\n- Auto-merge enabled once all CI & merge-gate checks pass.`;
+    : `Automated public npm sync for \`${version}\` (\`${plan.baseBranch}\` -> \`${plan.targetBranch}\`, reason: \`${plan.reason}\`).\n\n- Removes any temporary Insider \`.npmrc\`\n- Refreshes lockfile(s) cleanly from \`https://registry.npmjs.org/\`\n- Enables auto-merge when supported by repository settings; otherwise ready for review once CI passes.`;
 
   commitAndPushBranch({
     branch: branchName,
     message: prTitle,
     commitIfDirty: true,
+    env,
   });
 
   const prUrl = upsertPullRequest({
@@ -294,6 +432,7 @@ export async function runSync(env = process.env) {
     head: branchName,
     title: prTitle,
     body: prBody,
+    env,
   });
 
   if (!isInsiderMode) {
@@ -302,6 +441,7 @@ export async function runSync(env = process.env) {
       mode: 'auto-squash',
       deleteBranch: true,
       bestEffort: true,
+      env,
     });
     closeSupersededInsiderPr(version, prUrl);
   }

@@ -37,6 +37,10 @@ inputs:
     description: "Whether to update @univerjs/*, @univerjs-pro/*, and @univer-cli/* dependencies to version"
     required: false
     default: "false"
+  update-command:
+    description: "Optional custom shell command (bash -euo pipefail) to update SDK dependencies and lockfiles (TARGET_VERSION is exported in env); mutually exclusive with bump-univer-deps=true"
+    required: false
+    default: ""
   registry-mode:
     description: "Registry mode: public (default, strips Insider .npmrc, refreshes from registry.npmjs.org, enables auto-merge) | insider (writes scoped Insider .npmrc, opens verification PR only without auto-merge)"
     required: false
@@ -76,5 +80,6 @@ runs:
         SYNC_VERSION_MANIFEST: ${{ inputs.version-manifest }}
         SYNC_VERSION_PACKAGE: ${{ inputs.version-package }}
         SYNC_BUMP_UNIVER_DEPS: ${{ inputs.bump-univer-deps }}
+        SYNC_UPDATE_COMMAND: ${{ inputs.update-command }}
         SYNC_REGISTRY_MODE: ${{ inputs.registry-mode }}
       run: node "${{ github.action_path }}/sync.mjs"

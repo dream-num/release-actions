@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 
 export const DEFAULT_GIT_BOT_NAME = 'github-actions[bot]';
 export const DEFAULT_GIT_BOT_EMAIL = '41898282+github-actions[bot]@users.noreply.github.com';
@@ -22,7 +22,7 @@ export function configureBotIdentity({
   exec('git', ['config', 'user.email', email], { cwd, env });
 }
 
-export function buildGitAuthEnv({ cwd, env, exec = defaultExec } = {}) {
+export function buildGitAuthEnv({ cwd, env = process.env, exec = defaultExec } = {}) {
   const token = typeof env?.GH_TOKEN === 'string' ? env.GH_TOKEN.trim() : '';
   if (!token) return env;
 
@@ -191,4 +191,74 @@ export function mergePullRequest({
     console.warn('::warning::Could not enable auto-merge; merge manually once CI checks pass.');
     return false;
   }
+}
+
+export function isBotAuthor({ name = '', email = '' } = {}) {
+  const normalizedName = String(name).trim();
+  const normalizedEmail = String(email).trim();
+  return (
+    /\[bot\]$/iu.test(normalizedName) ||
+    /\[bot\]@users\.noreply\.github\.com$/iu.test(normalizedEmail)
+  );
+}
+
+export function findHumanCommits(logOutput) {
+  return String(logOutput ?? '')
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((line) => line !== '')
+    .map((line) => {
+      const [sha = '', name = '', email = ''] = line.split('\t');
+      return { sha, name, email };
+    })
+    .filter((commit) => commit.sha !== '' && !isBotAuthor(commit));
+}
+
+export function findOpenSyncPr({ baseBranch, syncBranch, cwd, env = process.env, exec = defaultExec }) {
+  try {
+    const out = exec(
+      'gh',
+      ['pr', 'list', '--head', syncBranch, '--base', baseBranch, '--state', 'open', '--json', 'url', '--jq', '.[0].url'],
+      { cwd, env },
+    );
+    return out && out !== 'null' ? out : '';
+  } catch {
+    return '';
+  }
+}
+
+export function detectProtectedHumanSyncPr({
+  baseBranch,
+  syncBranch,
+  cwd,
+  env = process.env,
+  exec = defaultExec,
+}) {
+  const openPrUrl = findOpenSyncPr({ baseBranch, syncBranch, cwd, env, exec });
+  if (!openPrUrl) {
+    return { protected: false, prUrl: '', humanCommits: [], hasRemoteBranch: false };
+  }
+  const authEnv = buildGitAuthEnv({ cwd, env, exec });
+  const hasSyncBranch =
+    spawnSync('git', ['ls-remote', '--exit-code', '--heads', 'origin', syncBranch], {
+      cwd,
+      env: authEnv,
+      stdio: 'ignore',
+    }).status === 0;
+  if (!hasSyncBranch) {
+    return { protected: false, prUrl: openPrUrl, humanCommits: [], hasRemoteBranch: false };
+  }
+  exec('git', ['fetch', 'origin', syncBranch], { cwd, env: authEnv });
+  const logOutput = exec(
+    'git',
+    ['log', `origin/${baseBranch}..origin/${syncBranch}`, '--format=%H%x09%an%x09%ae'],
+    { cwd, env },
+  );
+  const humanCommits = findHumanCommits(logOutput);
+  return {
+    protected: humanCommits.length > 0,
+    prUrl: openPrUrl,
+    humanCommits,
+    hasRemoteBranch: true,
+  };
 }

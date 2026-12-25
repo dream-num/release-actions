@@ -3,7 +3,17 @@ import { appendFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { commitAndPushBranch, mergePullRequest, upsertPullRequest } from '../_shared/git-pr.mjs';
+import {
+  commitAndPushBranch,
+  detectProtectedHumanSyncPr,
+  findHumanCommits,
+  findOpenSyncPr,
+  isBotAuthor,
+  mergePullRequest,
+  upsertPullRequest,
+} from '../_shared/git-pr.mjs';
+
+export { detectProtectedHumanSyncPr, findHumanCommits, findOpenSyncPr, isBotAuthor };
 import { INSIDERS_SEMVER_RE } from '../_shared/semver.mjs';
 
 export function validateInsidersVersion(raw) {
@@ -55,73 +65,6 @@ export function configurePrivateScopes(npmrcPath = join(homedir(), '.npmrc'), re
     `@univer-cli:registry=${registry}`,
   ];
   appendFileSync(npmrcPath, `\n${lines.join('\n')}\n`, 'utf8');
-}
-
-export function isBotAuthor({ name = '', email = '' } = {}) {
-  const normalizedName = String(name).trim();
-  const normalizedEmail = String(email).trim();
-  return (
-    /\[bot\]$/iu.test(normalizedName) ||
-    /\[bot\]@users\.noreply\.github\.com$/iu.test(normalizedEmail)
-  );
-}
-
-export function findHumanCommits(logOutput) {
-  return String(logOutput ?? '')
-    .split(/\r?\n/u)
-    .map((line) => line.trim())
-    .filter((line) => line !== '')
-    .map((line) => {
-      const [sha = '', name = '', email = ''] = line.split('\t');
-      return { sha, name, email };
-    })
-    .filter((commit) => commit.sha !== '' && !isBotAuthor(commit));
-}
-
-export function findOpenSyncPr({ baseBranch, syncBranch, env, exec = runCommand }) {
-  try {
-    const out = exec(
-      'gh',
-      ['pr', 'list', '--head', syncBranch, '--base', baseBranch, '--state', 'open', '--json', 'url', '--jq', '.[0].url'],
-      { env },
-    );
-    return out && out !== 'null' ? out : '';
-  } catch {
-    return '';
-  }
-}
-
-export function detectProtectedHumanSyncPr({
-  baseBranch,
-  syncBranch,
-  cwd,
-  env,
-  exec = runCommand,
-}) {
-  const openPrUrl = findOpenSyncPr({ baseBranch, syncBranch, env, exec });
-  if (!openPrUrl) {
-    return { protected: false, prUrl: '', humanCommits: [] };
-  }
-  const hasSyncBranch =
-    spawnSync('git', ['ls-remote', '--exit-code', '--heads', 'origin', syncBranch], {
-      cwd,
-      stdio: 'ignore',
-    }).status === 0;
-  if (!hasSyncBranch) {
-    return { protected: false, prUrl: openPrUrl, humanCommits: [] };
-  }
-  exec('git', ['fetch', 'origin', syncBranch], { cwd });
-  const logOutput = exec(
-    'git',
-    ['log', `origin/${baseBranch}..origin/${syncBranch}`, '--format=%H%x09%an%x09%ae'],
-    { cwd },
-  );
-  const humanCommits = findHumanCommits(logOutput);
-  return {
-    protected: humanCommits.length > 0,
-    prUrl: openPrUrl,
-    humanCommits,
-  };
 }
 
 export function runSync(env = process.env) {
