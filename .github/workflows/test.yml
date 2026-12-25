@@ -46,7 +46,7 @@ jobs:
           package-manager-cache: false
       - name: Repo hygiene guard (zero binaries, zero node_modules, size caps)
         run: node scripts/check-repo-hygiene.ts
-      - run: node --test _shared/*.test.mjs create-github-app-token/*.test.mjs promote-npm/*.test.mjs finalize-public-promotion/*.test.mjs publish-npm-insider/*.test.mjs bump-npm-versions/*.test.mjs pack-npm-workspace/*.test.ts tag-release/*.test.mjs sync-public-sdk/*.test.mjs sync-insiders-sdk/*.test.mjs notify-release/*.test.mjs detect-changed-targets/*.test.mjs lint-release-workflows/*.test.mjs scripts/*.test.ts
+      - run: node --test _shared/*.test.mjs create-github-app-token/*.test.mjs emit-release-event/*.test.ts promote-npm/*.test.mjs finalize-public-promotion/*.test.mjs publish-npm-insider/*.test.mjs bump-npm-versions/*.test.mjs pack-npm-workspace/*.test.ts tag-release/*.test.mjs sync-public-sdk/*.test.mjs sync-insiders-sdk/*.test.mjs notify-release/*.test.mjs detect-changed-targets/*.test.mjs lint-release-workflows/*.test.mjs scripts/*.test.ts
       - id: validate
         continue-on-error: true
         uses: ./promote-npm
@@ -92,6 +92,14 @@ jobs:
         uses: ./create-github-app-token
         with:
           token-endpoint: https://example.invalid/oidc/github-token
+      - id: bad_emit
+        continue-on-error: true
+        uses: ./emit-release-event
+        with:
+          event: public-promote
+          product: example-sdk
+          version: 1.0.0
+          endpoint: https://example.invalid/api/oidc/release-events
       - id: bad_pack
         continue-on-error: true
         uses: ./pack-npm-workspace
@@ -108,6 +116,7 @@ jobs:
           test '${{ steps.bad_publish.outcome }}' = failure
           test '${{ steps.bad_tag.outcome }}' = failure
           test '${{ steps.bad_app_token.outcome }}' = failure
+          test '${{ steps.bad_emit.outcome }}' = failure
           test '${{ steps.bad_pack.outcome }}' = failure
       - id: fixture
         env:
