@@ -97,7 +97,7 @@ jobs:
         uses: ./emit-release-event
         with:
           event: public-promote
-          product: univer-collaboration-sdk
+          product: example-sdk
           version: 1.0.0
           endpoint: https://example.invalid/api/oidc/release-events
       - id: bad_pack

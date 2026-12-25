@@ -3,10 +3,14 @@ import { describe, it } from 'node:test';
 import { emitReleaseEvent, resolveReleaseEventsEndpoint } from './emit.ts';
 
 describe('resolveReleaseEventsEndpoint', () => {
-  it('derives /api/oidc/release-events from token-endpoint origin', () => {
+  it('preserves reverse-proxy prefix when deriving sibling /release-events from /github-token', () => {
     assert.equal(
-      resolveReleaseEventsEndpoint(undefined, 'https://spot-runner.univer.work/api/oidc/github-token'),
-      'https://spot-runner.univer.work/api/oidc/release-events',
+      resolveReleaseEventsEndpoint(undefined, 'https://broker.example.com/_proxy/oidc/github-token'),
+      'https://broker.example.com/_proxy/oidc/release-events',
+    );
+    assert.equal(
+      resolveReleaseEventsEndpoint(undefined, 'https://broker.example.com/api/oidc/github-token'),
+      'https://broker.example.com/api/oidc/release-events',
     );
   });
 
@@ -14,29 +18,44 @@ describe('resolveReleaseEventsEndpoint', () => {
     assert.equal(
       resolveReleaseEventsEndpoint(
         'https://router.example.com/api/oidc/release-events',
-        'https://spot-runner.univer.work/api/oidc/github-token',
+        'https://broker.example.com/_proxy/oidc/github-token',
       ),
       'https://router.example.com/api/oidc/release-events',
     );
   });
 
-  it('rejects non-https endpoints', () => {
-    assert.throws(() => resolveReleaseEventsEndpoint('http://example.com/api/oidc/release-events'), /https:\/\//);
+  it('fails closed on non-https, embedded credentials, or non-/github-token derivation', () => {
+    assert.throws(() => resolveReleaseEventsEndpoint('http://router.example.com/api/oidc/release-events'), /https:\/\//);
+    assert.throws(
+      () => resolveReleaseEventsEndpoint('https://user:pass@router.example.com/api/oidc/release-events'),
+      /embedded credentials/,
+    );
+    assert.throws(
+      () => resolveReleaseEventsEndpoint(undefined, 'https://broker.example.com/custom/path'),
+      /\/github-token/,
+    );
   });
 });
 
 describe('emitReleaseEvent', () => {
-  it('retries 502/503/504 up to maxAttempts and succeeds on recovery', async () => {
+  it('retries 502/503/504 up to maxAttempts, masks OIDC JWT, and omits non-40-hex commit', async () => {
     let calls = 0;
+    let masked = '';
+    let sentBody: Record<string, unknown> | null = null;
     const result = await emitReleaseEvent({
       event: 'public-promote',
-      product: 'univer-collaboration-sdk',
+      product: 'example-sdk',
       version: '1.7.0',
-      tokenEndpoint: 'https://spot-runner.univer.work/api/oidc/github-token',
-      mintOidc: async () => 'jwt-token',
+      commit: 'not-a-sha',
+      tokenEndpoint: 'https://broker.example.com/_proxy/oidc/github-token',
+      mintOidc: async () => 'jwt-secret-token',
+      onMaskSecret: (s) => {
+        masked = s;
+      },
       sleep: async () => {},
-      fetchImpl: (async () => {
+      fetchImpl: (async (_url, init) => {
         calls++;
+        sentBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
         if (calls < 3) {
           return new Response('Bad Gateway', { status: 502 });
         }
@@ -47,30 +66,41 @@ describe('emitReleaseEvent', () => {
             dispatched: 1,
             failed: 0,
             channel: 'candidate',
-            results: [{ targetRepo: 'dream-num/openworkspace', workflow: 'sync-public-release.yml', ref: 'main', status: 'dispatched', runId: 99, runUrl: 'https://github.com/dream-num/openworkspace/actions/runs/99' }],
+            results: [
+              {
+                targetRepo: 'example-org/downstream-app',
+                workflow: 'sync-public-release.yml',
+                ref: 'main',
+                status: 'dispatched',
+                runId: 99,
+                runUrl: 'https://github.com/example-org/downstream-app/actions/runs/99',
+              },
+            ],
           }),
           { status: 200 },
         );
       }) as typeof fetch,
     });
     assert.equal(calls, 3);
+    assert.equal(masked, 'jwt-secret-token');
+    assert.equal('commit' in (sentBody ?? {}), false);
     assert.equal(result.dispatched, 1);
     assert.equal(result.channel, 'candidate');
   });
 
-  it('does NOT retry non-retryable 500 partial failure (prevents duplicate fan-out)', async () => {
-    let calls = 0;
+  it('does NOT retry non-retryable 500 partial failure or post-send TimeoutError', async () => {
+    let calls500 = 0;
     await assert.rejects(
       () =>
         emitReleaseEvent({
           event: 'public-promote',
-          product: 'univer-collaboration-sdk',
+          product: 'example-sdk',
           version: '1.7.0',
-          endpoint: 'https://spot-runner.univer.work/api/oidc/release-events',
+          endpoint: 'https://router.example.com/api/oidc/release-events',
           mintOidc: async () => 'jwt-token',
           sleep: async () => {},
           fetchImpl: (async () => {
-            calls++;
+            calls500++;
             return new Response(
               JSON.stringify({
                 ok: false,
@@ -79,8 +109,8 @@ describe('emitReleaseEvent', () => {
                 dispatched: 1,
                 failed: 1,
                 results: [
-                  { targetRepo: 'dream-num/a', workflow: 'w.yml', ref: 'main', status: 'dispatched' },
-                  { targetRepo: 'dream-num/b', workflow: 'w.yml', ref: 'main', status: 'failed', error: 'HTTP 422' },
+                  { targetRepo: 'example-org/a', workflow: 'w.yml', ref: 'main', status: 'dispatched' },
+                  { targetRepo: 'example-org/b', workflow: 'w.yml', ref: 'main', status: 'failed', error: 'HTTP 422' },
                 ],
               }),
               { status: 500 },
@@ -89,7 +119,28 @@ describe('emitReleaseEvent', () => {
         }),
       /HTTP 500/,
     );
-    assert.equal(calls, 1);
+    assert.equal(calls500, 1);
+
+    let callsTimeout = 0;
+    await assert.rejects(
+      () =>
+        emitReleaseEvent({
+          event: 'public-promote',
+          product: 'example-sdk',
+          version: '1.7.0',
+          endpoint: 'https://router.example.com/api/oidc/release-events',
+          mintOidc: async () => 'jwt-token',
+          sleep: async () => {},
+          fetchImpl: (async () => {
+            callsTimeout++;
+            const err = new Error('The operation was aborted due to timeout');
+            err.name = 'TimeoutError';
+            throw err;
+          }) as typeof fetch,
+        }),
+      /timeout/i,
+    );
+    assert.equal(callsTimeout, 1);
   });
 
   it('does NOT retry 400 or 403', async () => {
@@ -100,7 +151,7 @@ describe('emitReleaseEvent', () => {
           event: 'public-promote',
           product: 'typo-product',
           version: '1.7.0',
-          endpoint: 'https://spot-runner.univer.work/api/oidc/release-events',
+          endpoint: 'https://router.example.com/api/oidc/release-events',
           mintOidc: async () => 'jwt-token',
           sleep: async () => {},
           fetchImpl: (async () => {
@@ -116,7 +167,7 @@ describe('emitReleaseEvent', () => {
   it('short-circuits cleanly when skip=true', async () => {
     const res = await emitReleaseEvent({
       event: 'public-promote',
-      product: 'univer-collaboration-sdk',
+      product: 'example-sdk',
       version: '1.7.0',
       skip: true,
     });

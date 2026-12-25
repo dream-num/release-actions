@@ -3,7 +3,7 @@ import { mintGithubOidcToken } from '../_shared/oidc.mjs';
 export const DEFAULT_AUDIENCE = 'spot-runner-release-events';
 export const DEFAULT_MAX_ATTEMPTS = 3;
 export const DEFAULT_RETRY_DELAYS_MS = [1000, 3000];
-export const RELEASE_EVENTS_PATH = '/api/oidc/release-events';
+export const DEFAULT_TIMEOUT_MS = 60_000;
 
 const VALID_EVENTS = new Set(['insider-publish', 'public-promote']);
 const RETRYABLE_HTTP_STATUSES = new Set([502, 503, 504]);
@@ -23,6 +23,7 @@ export interface EmitReleaseEventOptions {
   env?: NodeJS.ProcessEnv;
   fetchImpl?: typeof fetch;
   mintOidc?: (audience: string, env: NodeJS.ProcessEnv) => Promise<string>;
+  onMaskSecret?: (secret: string) => void;
   sleep?: (ms: number) => Promise<void>;
   maxAttempts?: number;
   retryDelaysMs?: number[];
@@ -68,32 +69,50 @@ function validateHttpsUrl(rawUrl: string, label: string): URL {
   return parsed;
 }
 
+/**
+ * Resolve the release-events HTTPS endpoint.
+ * When deriving from token-endpoint, preserve any reverse-proxy path prefix by replacing
+ * the trailing `/github-token` segment with `/release-events` (e.g.
+ * `/_spot-runner/oidc/github-token` -> `/_spot-runner/oidc/release-events`,
+ * `/api/oidc/github-token` -> `/api/oidc/release-events`).
+ */
 export function resolveReleaseEventsEndpoint(endpoint?: string, tokenEndpoint?: string): string {
   if (endpoint && endpoint.trim()) {
     return validateHttpsUrl(endpoint, 'endpoint').href;
   }
   if (tokenEndpoint && tokenEndpoint.trim()) {
     const parsed = validateHttpsUrl(tokenEndpoint, 'token-endpoint');
-    return `${parsed.origin}${RELEASE_EVENTS_PATH}`;
+    const normalizedPath = parsed.pathname.replace(/\/+$/u, '');
+    if (!normalizedPath.endsWith('/github-token')) {
+      throw new Error(
+        'token-endpoint path must end with "/github-token" to derive sibling "/release-events" path; otherwise pass explicit endpoint',
+      );
+    }
+    const siblingPath = `${normalizedPath.slice(0, -'/github-token'.length)}/release-events`;
+    return `${parsed.origin}${siblingPath}`;
   }
   throw new Error('Either endpoint or token-endpoint must be provided');
 }
 
 const defaultSleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
-function isRetryableTransportError(err: unknown): boolean {
+/**
+ * Only pre-dispatch connection/DNS failures are safe to retry for the whole batch.
+ * Post-send response read timeouts (`TimeoutError` / `ABORT_ERR`) are NOT retried
+ * because the router may have already dispatched downstream workflows.
+ */
+function isRetryablePreDispatchError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const e = err as { name?: string; code?: string; cause?: { code?: string } };
-  if (e.name === 'TimeoutError' || e.code === 'ABORT_ERR') return true;
+  if (e.name === 'TimeoutError' || e.code === 'ABORT_ERR') {
+    return false;
+  }
   const code = e.cause?.code ?? e.code ?? '';
   return [
-    'ECONNRESET',
     'ECONNREFUSED',
-    'ETIMEDOUT',
     'EAI_AGAIN',
     'ENOTFOUND',
     'UND_ERR_CONNECT_TIMEOUT',
-    'UND_ERR_SOCKET',
   ].includes(code);
 }
 
@@ -126,7 +145,7 @@ export async function emitReleaseEvent(opts: EmitReleaseEventOptions): Promise<E
   const sleep = opts.sleep ?? defaultSleep;
   const maxAttempts = opts.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
   const retryDelaysMs = opts.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
-  const timeoutMs = opts.timeoutMs ?? 25_000;
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
   const body: Record<string, string> = { event, product, version };
   if (opts.sourceRunUrl && opts.sourceRunUrl.trim()) {
@@ -143,6 +162,7 @@ export async function emitReleaseEvent(opts: EmitReleaseEventOptions): Promise<E
   if (!oidcJwt) {
     throw new Error('Failed to mint GitHub Actions OIDC JWT (ensure id-token: write is granted)');
   }
+  opts.onMaskSecret?.(oidcJwt);
 
   let lastError: Error | null = null;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -154,7 +174,7 @@ export async function emitReleaseEvent(opts: EmitReleaseEventOptions): Promise<E
           Authorization: `Bearer ${oidcJwt}`,
           'Content-Type': 'application/json',
           Accept: 'application/json',
-          'User-Agent': 'dream-num-release-actions-emit-release-event',
+          'User-Agent': 'release-actions-emit-release-event',
         },
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(timeoutMs),
@@ -200,7 +220,7 @@ export async function emitReleaseEvent(opts: EmitReleaseEventOptions): Promise<E
       if (err === lastError) {
         throw err;
       }
-      if (!isRetryableTransportError(err) || attempt >= maxAttempts) {
+      if (!isRetryablePreDispatchError(err) || attempt >= maxAttempts) {
         throw err instanceof Error ? err : new Error(String(err));
       }
       lastError = err instanceof Error ? err : new Error(String(err));

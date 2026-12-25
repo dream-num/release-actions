@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { appendFile } from 'node:fs/promises';
 import { emitReleaseEvent } from './emit.ts';
 
@@ -9,8 +10,8 @@ function readInput(name: string): string {
 async function setOutput(name: string, value: string): Promise<void> {
   const outputPath = process.env.GITHUB_OUTPUT;
   if (!outputPath) return;
-  const safe = value.replace(/\r?\n/gu, ' ');
-  await appendFile(outputPath, `${name}=${safe}\n`, 'utf8');
+  const delimiter = `ghadelimiter_${randomBytes(12).toString('hex')}`;
+  await appendFile(outputPath, `${name}<<${delimiter}\n${value}\n${delimiter}\n`, 'utf8');
 }
 
 async function main(): Promise<void> {
@@ -25,6 +26,9 @@ async function main(): Promise<void> {
     commit: readInput('commit') || undefined,
     targetBranchOverride: readInput('target-branch-override') || undefined,
     skip: readInput('skip').toLowerCase() === 'true',
+    onMaskSecret: (secret) => {
+      console.log(`::add-mask::${secret}`);
+    },
   });
 
   await setOutput('matched', String(result.matched));

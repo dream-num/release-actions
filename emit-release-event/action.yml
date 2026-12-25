@@ -5,7 +5,7 @@ inputs:
     description: "Release event type: insider-publish | public-promote"
     required: true
   product:
-    description: "Canonical product identifier (e.g. univer-collaboration-sdk, univer-cli-sdk, univer-rs)"
+    description: "Canonical product identifier (e.g. my-sdk, my-service)"
     required: true
   version:
     description: "Exact release version (SemVer or container -fix[.-]N)"
@@ -15,7 +15,7 @@ inputs:
     required: false
     default: ""
   token-endpoint:
-    description: "Optional HTTPS OIDC token endpoint URL (e.g. UNIVER_DEV_WORKER_TOKEN_ENDPOINT) used to derive <origin>/api/oidc/release-events"
+    description: "Optional HTTPS OIDC token endpoint URL ending in /github-token (derives sibling /release-events path)"
     required: false
     default: ""
   audience:
