@@ -73,7 +73,7 @@ function validateHttpsUrl(rawUrl: string, label: string): URL {
  * Resolve the release-events HTTPS endpoint.
  * When deriving from token-endpoint, preserve any reverse-proxy path prefix by replacing
  * the trailing `/github-token` segment with `/release-events` (e.g.
- * `/_spot-runner/oidc/github-token` -> `/_spot-runner/oidc/release-events`,
+ * `/_proxy/oidc/github-token` -> `/_proxy/oidc/release-events`,
  * `/api/oidc/github-token` -> `/api/oidc/release-events`).
  */
 export function resolveReleaseEventsEndpoint(endpoint?: string, tokenEndpoint?: string): string {
