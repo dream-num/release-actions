@@ -1,0 +1,52 @@
+name: Emit Release Event (OIDC)
+description: Emit a standardized cross-repo release fact event (OIDC) to the central release-router control plane (fail-fast).
+inputs:
+  event:
+    description: "Release event type: insider-publish | public-promote"
+    required: true
+  product:
+    description: "Canonical product identifier (e.g. univer-collaboration-sdk, univer-cli-sdk, univer-rs)"
+    required: true
+  version:
+    description: "Exact release version (SemVer or container -fix[.-]N)"
+    required: true
+  endpoint:
+    description: "Optional explicit HTTPS release-events endpoint URL (overrides token-endpoint derivation)"
+    required: false
+    default: ""
+  token-endpoint:
+    description: "Optional HTTPS OIDC token endpoint URL (e.g. UNIVER_DEV_WORKER_TOKEN_ENDPOINT) used to derive <origin>/api/oidc/release-events"
+    required: false
+    default: ""
+  audience:
+    description: "OIDC JWT audience expected by release-router"
+    required: false
+    default: "spot-runner-release-events"
+  source-run-url:
+    description: "Optional source workflow run URL for audit trail"
+    required: false
+    default: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+  commit:
+    description: "Optional 40-char source commit SHA"
+    required: false
+    default: "${{ github.sha }}"
+  target-branch-override:
+    description: "Optional target branch override forwarded to subscribed downstream workflows"
+    required: false
+    default: ""
+  skip:
+    description: "Set to 'true' to skip emitting the event (emergency bypass)"
+    required: false
+    default: "false"
+outputs:
+  matched:
+    description: "Number of downstream targets matched by the router"
+  dispatched:
+    description: "Number of downstream targets successfully dispatched"
+  channel:
+    description: "Release channel derived by the router (candidate | insiders | dev)"
+  results-json:
+    description: "JSON array of per-target dispatch results"
+runs:
+  using: node24
+  main: main.ts
