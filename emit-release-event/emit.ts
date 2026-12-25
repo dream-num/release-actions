@@ -18,7 +18,6 @@ export interface EmitReleaseEventOptions {
   audience?: string;
   sourceRunUrl?: string;
   commit?: string;
-  targetBranchOverride?: string;
   skip?: boolean;
   env?: NodeJS.ProcessEnv;
   fetchImpl?: typeof fetch;
@@ -153,9 +152,6 @@ export async function emitReleaseEvent(opts: EmitReleaseEventOptions): Promise<E
   }
   if (opts.commit && COMMIT_SHA_RE.test(opts.commit.trim())) {
     body.commit = opts.commit.trim();
-  }
-  if (opts.targetBranchOverride && opts.targetBranchOverride.trim()) {
-    body.targetBranchOverride = opts.targetBranchOverride.trim();
   }
 
   const oidcJwt = await mintOidc(audience, env);

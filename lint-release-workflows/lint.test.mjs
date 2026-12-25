@@ -1432,3 +1432,40 @@ jobs:
   assert.equal(coeFindings[0].severity, 'warn');
   assert.match(coeFindings[0].message, /job-level "continue-on-error: true"/);
 });
+
+test('flags forbidden branch/ref override inputs on managed release workflows', async () => {
+  const schemas = await loadActionSchemas(actionsRoot);
+  const yaml = `
+name: Sync Public SDK
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        required: true
+        type: string
+      target_branch:
+        required: false
+        type: string
+      source_ref: # lint-release-workflows: allow-branch-input
+        required: false
+        type: string
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: dream-num/release-actions/sync-public-sdk@v1
+        with:
+          version: \${{ inputs.version }}
+          token: \${{ steps.app-token.outputs.token }}
+`;
+  const findings = lintWorkflowContent('.github/workflows/sync-public-release.yml', yaml, schemas, {
+    repoPrivate: false,
+  });
+  const branchFindings = findings.filter((f) => f.rule === 'release-workflow-no-branch-override-input');
+  assert.equal(branchFindings.length, 1);
+  assert.equal(branchFindings[0].severity, 'error');
+  assert.match(branchFindings[0].message, /target_branch/);
+});

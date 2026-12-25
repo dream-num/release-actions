@@ -24,7 +24,6 @@ async function main(): Promise<void> {
     audience: readInput('audience') || undefined,
     sourceRunUrl: readInput('source-run-url') || undefined,
     commit: readInput('commit') || undefined,
-    targetBranchOverride: readInput('target-branch-override') || undefined,
     skip: readInput('skip').toLowerCase() === 'true',
     onMaskSecret: (secret) => {
       console.log(`::add-mask::${secret}`);

@@ -281,6 +281,7 @@ export function lintWorkflowContent(
   let usesPublishInsiderLine = 0;
   let publishInsiderPassesUnit = false;
   let usesPackNpmWorkspace = false;
+  let usesManagedReleaseInputGuardAction = false;
   let handwrittenPnpmPackLine = 0;
   let promoteSubmitSkipRetireLine = 0;
   let usesFinalizePublicPromotion = false;
@@ -717,6 +718,9 @@ export function lintWorkflowContent(
     if (actionName === 'pack-npm-workspace') {
       usesPackNpmWorkspace = true;
     }
+    if (MANAGED_RELEASE_INPUT_GUARD_ACTIONS.has(actionName)) {
+      usesManagedReleaseInputGuardAction = true;
+    }
     if (actionName === 'publish-npm-insider') {
       if (usesPublishInsiderLine === 0) usesPublishInsiderLine = usesLine;
       if (providedInputs.has('unit')) publishInsiderPassesUnit = true;
@@ -932,7 +936,107 @@ export function lintWorkflowContent(
     });
   }
 
+  if (usesManagedReleaseInputGuardAction) {
+    for (const input of parseWorkflowDispatchInputs(content)) {
+      if (FORBIDDEN_RELEASE_DISPATCH_INPUTS.has(input.name) && !input.allowPragma) {
+        findings.push({
+          file: relPath,
+          line: input.line,
+          rule: 'release-workflow-no-branch-override-input',
+          severity: 'error',
+          message: `Workflow "${relPath}" exposes "${input.name}" in workflow_dispatch.inputs; branch/ref selection belongs to GitHub's top-level ref or internal SemVer derivation (use "version" for release versions, or add "# lint-release-workflows: allow-branch-input")`,
+        });
+      }
+    }
+  }
+
   return findings;
+}
+
+const MANAGED_RELEASE_INPUT_GUARD_ACTIONS = new Set([
+  'sync-public-sdk',
+  'sync-insiders-sdk',
+  'emit-release-event',
+  'promote-npm',
+  'finalize-public-promotion',
+]);
+const FORBIDDEN_RELEASE_DISPATCH_INPUTS = new Set([
+  'target_branch',
+  'target_branch_override',
+  'target_version',
+  'source_ref',
+]);
+
+/**
+ * Extract `on.workflow_dispatch.inputs` keys (1-based line numbers) from a workflow file.
+ */
+export function parseWorkflowDispatchInputs(content) {
+  const lines = content.split(/\r?\n/u);
+  const found = [];
+  let inOn = false;
+  let onIndent = -1;
+  let inDispatch = false;
+  let dispatchIndent = -1;
+  let inInputs = false;
+  let inputsIndent = -1;
+  let keyIndent = -1;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const raw = lines[i];
+    const code = stripTrailingComment(raw);
+    const trimmed = code.trim();
+    if (!trimmed) continue;
+    const indent = indentOf(code);
+
+    if (!inOn) {
+      if (indent === 0 && /^on\s*:\s*$/u.test(trimmed)) {
+        inOn = true;
+        onIndent = indent;
+      }
+      continue;
+    }
+
+    if (indent <= onIndent) {
+      break;
+    }
+
+    if (!inDispatch) {
+      if (/^workflow_dispatch\s*:\s*$/u.test(trimmed)) {
+        inDispatch = true;
+        dispatchIndent = indent;
+      }
+      continue;
+    }
+
+    if (indent <= dispatchIndent) {
+      break;
+    }
+
+    if (!inInputs) {
+      if (/^inputs\s*:\s*$/u.test(trimmed)) {
+        inInputs = true;
+        inputsIndent = indent;
+      }
+      continue;
+    }
+
+    if (indent <= inputsIndent) {
+      break;
+    }
+
+    if (keyIndent === -1 || indent === keyIndent) {
+      const m = /^([A-Za-z0-9_.-]+)\s*:\s*$/u.exec(trimmed);
+      if (m) {
+        keyIndent = indent;
+        found.push({
+          name: m[1],
+          line: i + 1,
+          allowPragma: /#\s*lint-release-workflows\s*:\s*allow-branch-input\b/iu.test(raw),
+        });
+      }
+    }
+  }
+  return found;
 }
 
 export async function lintWorkflowsDirectory({
