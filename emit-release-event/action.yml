@@ -30,10 +30,6 @@ inputs:
     description: "Optional 40-char source commit SHA"
     required: false
     default: "${{ github.sha }}"
-  target-branch-override:
-    description: "Optional target branch override forwarded to subscribed downstream workflows"
-    required: false
-    default: ""
   skip:
     description: "Set to 'true' to skip emitting the event (emergency bypass)"
     required: false
