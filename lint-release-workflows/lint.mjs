@@ -1128,7 +1128,7 @@ export function parseWorkflowDispatchInputs(content) {
     const indent = indentOf(code);
 
     if (!inOn) {
-      if (indent === 0 && /^on\s*:\s*$/u.test(trimmed)) {
+      if (indent === 0 && /^['"]?on['"]?\s*:\s*$/u.test(trimmed)) {
         inOn = true;
         onIndent = indent;
       }
@@ -1140,7 +1140,7 @@ export function parseWorkflowDispatchInputs(content) {
     }
 
     if (!inDispatch) {
-      if (/^workflow_dispatch\s*:\s*$/u.test(trimmed)) {
+      if (/^['"]?workflow_dispatch['"]?\s*:\s*$/u.test(trimmed)) {
         inDispatch = true;
         dispatchIndent = indent;
       }
@@ -1152,7 +1152,7 @@ export function parseWorkflowDispatchInputs(content) {
     }
 
     if (!inInputs) {
-      if (/^inputs\s*:\s*$/u.test(trimmed)) {
+      if (/^['"]?inputs['"]?\s*:\s*$/u.test(trimmed)) {
         inInputs = true;
         inputsIndent = indent;
       }
@@ -1164,15 +1164,24 @@ export function parseWorkflowDispatchInputs(content) {
     }
 
     if (keyIndent === -1 || indent === keyIndent) {
-      const m = /^([A-Za-z0-9_.-]+)\s*:\s*$/u.exec(trimmed);
+      const m = /^['"]?([A-Za-z0-9_.-]+)['"]?\s*:\s*(.*)$/u.exec(trimmed);
       if (m) {
         keyIndent = indent;
         propIndent = -1;
-        found.push({
+        const entry = {
           name: m[1],
           line: i + 1,
           allowPragma: /#\s*lint-release-workflows\s*:\s*allow-branch-input\b/iu.test(raw),
-        });
+        };
+        const inlineRest = m[2].trim();
+        if (inlineRest.startsWith('{') && inlineRest.endsWith('}')) {
+          const inlineDefault = /\bdefault\s*:\s*([^,}]+)/u.exec(inlineRest);
+          if (inlineDefault) {
+            entry.defaultValue = inlineDefault[1].trim().replace(/^['"]|['"]$/gu, '').trim();
+            entry.defaultLine = i + 1;
+          }
+        }
+        found.push(entry);
       }
       continue;
     }
@@ -1241,6 +1250,14 @@ function scriptsOfManifest(file, cache) {
   return scripts;
 }
 
+const WORKSPACE_DEFAULT_EXCLUDES = [
+  '**/node_modules/**',
+  '**/.git/**',
+  '**/dist/**',
+  '**/build/**',
+  '**/target/**',
+];
+
 function loadWorkspacePackages(root) {
   const wsPath = join(root, 'pnpm-workspace.yaml');
   if (!existsSync(wsPath)) return null;
@@ -1250,9 +1267,25 @@ function loadWorkspacePackages(root) {
   } catch {
     return null;
   }
-  const block = yaml.match(/^packages:\r?\n((?:[ \t]+.*\r?\n|[ \t]*#.*\r?\n|[ \t]+.*$)*)/mu)?.[1] ?? '';
-  const globs = [...block.matchAll(/^\s+-\s+["']?([^"'\s#]+)/gmu)].map((m) => m[1]);
-  const exclude = globs.filter((g) => g.startsWith('!')).map((g) => g.slice(1));
+  const globs = [];
+  let inPackages = false;
+  for (const rawLine of yaml.split(/\r?\n/u)) {
+    const trimmed = rawLine.trim();
+    if (!inPackages) {
+      if (/^packages\s*:\s*(?:#.*)?$/u.test(trimmed) && indentOf(rawLine) === 0) {
+        inPackages = true;
+      }
+      continue;
+    }
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (indentOf(rawLine) === 0) break;
+    const m = /^-\s+['"]?([^'"\s#]+)['"]?/u.exec(trimmed);
+    if (m) globs.push(m[1]);
+  }
+  const exclude = [
+    ...WORKSPACE_DEFAULT_EXCLUDES,
+    ...globs.filter((g) => g.startsWith('!')).map((g) => g.slice(1)),
+  ];
   const map = new Map();
   for (const g of globs.filter((item) => !item.startsWith('!'))) {
     for (const dir of globSync(g, { cwd: root, exclude })) {
@@ -1275,19 +1308,55 @@ function nearestManifest(dir, root) {
   }
 }
 
+function cleanShellToken(raw) {
+  if (!raw) return '';
+  return raw
+    .replace(/^['"]+|['"]+$/gu, '')
+    .replace(/[;,)&|]+$/gu, '')
+    .replace(/^['"]+|['"]+$/gu, '');
+}
+
 function extractPnpmScripts(code) {
   const refs = [];
   const words = code.trim().split(/\s+/u);
   for (let i = words.indexOf('pnpm'); i !== -1; i = words.indexOf('pnpm', i + 1)) {
-    let [first, ...rest] = words.slice(i + 1);
+    let idx = i + 1;
     let pkg = null;
-    if (first === '--filter' || first === '-F') {
-      [pkg, first, ...rest] = rest;
+    while (idx < words.length) {
+      const tok = words[idx];
+      if (tok === '--filter' || tok === '-F') {
+        pkg = cleanShellToken(words[idx + 1] ?? '');
+        idx += 2;
+        continue;
+      }
+      if (tok === '-r' || tok === '--recursive' || tok === '-w' || tok === '--workspace-root' || tok === '--silent' || tok === '-s' || tok === '--if-present') {
+        idx += 1;
+        continue;
+      }
+      break;
     }
-    const name = first === 'run' ? rest[0] : first;
-    if (!name || /^-|[<>${}*]/u.test(name) || (!pkg && PNPM_BUILTINS.has(name))) continue;
-    if (pkg && /[<>${}*]/u.test(pkg)) continue;
+    if (words[idx] === 'run') {
+      idx += 1;
+      while (idx < words.length && words[idx].startsWith('-')) idx += 1;
+    }
+    const name = cleanShellToken(words[idx] ?? '');
+    if (!name || /^-|[<>${}*]/u.test(name) || PNPM_BUILTINS.has(name)) continue;
+    if (pkg && /[<>${}*^[\]!]|^\.{1,2}\/|\.\.\./u.test(pkg)) continue;
     refs.push({ pkg, name });
+  }
+  return refs;
+}
+
+function extractNpmRunScripts(code) {
+  const refs = [];
+  const words = code.trim().split(/\s+/u);
+  for (let i = 0; i < words.length - 2; i += 1) {
+    if (words[i] !== 'npm' || words[i + 1] !== 'run') continue;
+    let idx = i + 2;
+    while (idx < words.length && words[idx].startsWith('-')) idx += 1;
+    const name = cleanShellToken(words[idx] ?? '');
+    if (!name || /^-|[<>${}*]/u.test(name)) continue;
+    refs.push(name);
   }
   return refs;
 }
@@ -1295,14 +1364,26 @@ function extractPnpmScripts(code) {
 const AGENTS_MD_IGNORE_RE = /<!--\s*lint-release-workflows\s*:\s*ignore-agents-ref\s*-->/iu;
 
 function parseAgentsMdLines(source) {
-  let fenced = false;
+  let fenceChar = '';
+  let fenceLen = 0;
   let open = false;
   return source.split(/\r?\n/u).map((text) => {
-    if (/^\s*(?:```|~~~)/u.test(text)) {
-      fenced = !fenced;
-      return { text: '', code: [], ignored: false };
+    const fenceMatch = /^\s*(`{3,}|~{3,})(.*)$/u.exec(text);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      const rest = fenceMatch[2].trim();
+      if (!fenceChar) {
+        fenceChar = marker[0];
+        fenceLen = marker.length;
+        return { text: '', code: [], ignored: false };
+      }
+      if (marker[0] === fenceChar && marker.length >= fenceLen && rest === '') {
+        fenceChar = '';
+        fenceLen = 0;
+        return { text: '', code: [], ignored: false };
+      }
     }
-    if (fenced) return { text: '', code: [], ignored: false };
+    if (fenceChar) return { text: '', code: [], ignored: false };
     if (!text.trim()) open = false;
     const ignored = AGENTS_MD_IGNORE_RE.test(text);
     const parts = text.split('`');
@@ -1441,8 +1522,11 @@ export async function lintAgentsMdDirectory(rootDir) {
                 message: `AGENTS.md reference not found: pnpm-script "${pkg} ${name}"`,
               });
             }
-          } else if (hasRootPkg) {
-            if (!(name in scriptsOfManifest(rootPkgPath, scriptsCache))) {
+          } else if (hasRootPkg || nearestManifest(fileDir, root)) {
+            const nearest = nearestManifest(fileDir, root);
+            const inNearest = nearest ? name in scriptsOfManifest(nearest, scriptsCache) : false;
+            const inRoot = hasRootPkg ? name in scriptsOfManifest(rootPkgPath, scriptsCache) : false;
+            if (!inNearest && !inRoot) {
               findings.push({
                 file: relFile,
                 line: lineNo,
@@ -1455,8 +1539,7 @@ export async function lintAgentsMdDirectory(rootDir) {
         }
 
         // 4. npm run script references
-        for (const m of span.matchAll(/\bnpm run ([^\s<>${}*]+)/gu)) {
-          const name = m[1];
+        for (const name of extractNpmRunScripts(span)) {
           const manifest = nearestManifest(fileDir, root);
           if (manifest && !(name in scriptsOfManifest(manifest, scriptsCache))) {
             findings.push({
@@ -1491,16 +1574,15 @@ export async function lintWorkflowsDirectory({
     actionsRoot ?? resolve(dirname(fileURLToPath(import.meta.url)), '..');
   const schemas = await loadActionSchemas(resolvedActionsRoot);
 
-  let files;
+  let files = [];
   try {
     files = (await readdir(absWorkflowsDir))
       .filter((f) => f.endsWith('.yml') || f.endsWith('.yaml'))
       .sort();
   } catch (error) {
-    if (error?.code === 'ENOENT') {
-      return { filesChecked: 0, findings: [] };
+    if (error?.code !== 'ENOENT') {
+      throw error;
     }
-    throw error;
   }
 
   const findings = [];

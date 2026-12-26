@@ -1638,6 +1638,32 @@ jobs:
     (f) => f.rule === 'workflow-dispatch-dry-run-default',
   );
   assert.deepEqual(goodFindings, []);
+
+  // Quoted 'on':, quoted input names, and inline flow mappings
+  const quotedAndInlineWorkflow = `
+name: Quoted And Inline
+'on':
+  "workflow_dispatch":
+    'inputs':
+      "dry-run": { type: boolean, default: true }
+      'dry_run':
+        default: 'true'
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+`;
+  const quotedFindings = lintWorkflowContent(
+    '.github/workflows/quoted.yml',
+    quotedAndInlineWorkflow,
+    schemas,
+  ).filter((f) => f.rule === 'workflow-dispatch-dry-run-default');
+  assert.equal(quotedFindings.length, 2);
+  assert.deepEqual(
+    quotedFindings.map((f) => f.line),
+    [6, 8],
+  );
 });
 
 test('agents-md-broken-ref catches broken links, repo paths, and package scripts across AGENTS.md files', async () => {
@@ -1728,6 +1754,63 @@ test('agents-md-broken-ref handles non-Node repos without package.json gracefull
     );
     const findings = await lintAgentsMdDirectory(dir);
     assert.deepEqual(findings, []);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('agents-md-broken-ref handles pnpm/npm edge cases, blank lines in pnpm-workspace.yaml, 4-backtick fences, and missing .github/workflows', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'lint-agents-edges-'));
+  try {
+    await mkdir(join(dir, 'packages', 'sub'), { recursive: true });
+    await writeFile(
+      join(dir, 'package.json'),
+      JSON.stringify({ name: 'root', scripts: { build: 'echo build', test: 'echo test' } }),
+      'utf8',
+    );
+    await writeFile(
+      join(dir, 'pnpm-workspace.yaml'),
+      'packages:\n  - "apps/*"\n\n  # Separated by blank line\n  - "packages/*"\n',
+      'utf8',
+    );
+    await writeFile(
+      join(dir, 'packages', 'sub', 'package.json'),
+      JSON.stringify({ name: '@demo/sub', scripts: { dev: 'echo dev' } }),
+      'utf8',
+    );
+    await writeFile(
+      join(dir, 'AGENTS.md'),
+      [
+        '# Edge Cases',
+        'Builtins with filter: `pnpm --filter @demo/sub install`, `pnpm -F "@demo/sub" exec node -v`, `pnpm --filter @demo/sub... dev`',
+        'Valid after blank line in workspace yaml: `pnpm --filter "@demo/sub" dev;`',
+        'Valid npm flags & punctuation: `npm run --if-present build;`, `npm run --silent test`',
+        '````markdown',
+        '```bash',
+        'packages/does-not-exist/foo.ts',
+        '```',
+        'packages/also-inside-4-backtick-fence.ts',
+        '````',
+      ].join('\n'),
+      'utf8',
+    );
+    await writeFile(
+      join(dir, 'packages', 'sub', 'AGENTS.md'),
+      [
+        '# Sub Package',
+        'Valid local pnpm script: `pnpm dev` and root fallback `pnpm build`',
+        'Broken path with no workflows dir: `packages/missing-file.ts`',
+      ].join('\n'),
+      'utf8',
+    );
+
+    // No .github/workflows directory exists — lintWorkflowsDirectory must still run AGENTS.md checks
+    const viaDir = await lintWorkflowsDirectory({ workingDirectory: dir, actionsRoot });
+    assert.equal(viaDir.filesChecked, 0);
+    assert.equal(viaDir.findings.length, 1, `Unexpected findings: ${JSON.stringify(viaDir.findings, null, 2)}`);
+    assert.equal(viaDir.findings[0].rule, 'agents-md-broken-ref');
+    assert.equal(viaDir.findings[0].file, 'packages/sub/AGENTS.md');
+    assert.equal(viaDir.findings[0].line, 3);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
