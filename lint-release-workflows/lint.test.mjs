@@ -10,6 +10,7 @@ import {
   isDockerfilePath,
   isNpmrcFilePath,
   isPackageJsonPath,
+  lintAgentsMdDirectory,
   lintDockerfileContent,
   lintNpmrcContent,
   lintPackageJsonContent,
@@ -1568,4 +1569,166 @@ test('REQUIRED_PUBLIC_TRIGGER_PATHS stays frozen and aligned with public-repo fi
   assert.equal(isDockerfilePath('docker/app.dockerfile'), true);
   assert.equal(isPackageJsonPath('package.json'), true);
   assert.equal(isPackageJsonPath('packages/a/package.json'), true);
+});
+
+test('workflow-dispatch-dry-run-default rejects default: true on dry_run / dry-run / dryRun inputs', async () => {
+  const schemas = await loadActionSchemas(actionsRoot);
+  const badWorkflow = `
+name: Bump Versions
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: |
+          Run without opening PR.
+        required: false
+        default: true
+        type: boolean
+      dry-run:
+        description: "Dry run mode"
+        default: "true"
+        type: boolean
+      dryRun:
+        description: "CamelCase dry run"
+        default: 'TRUE'
+        type: boolean
+      skip_tests:
+        description: "Non dry-run boolean default true is allowed"
+        default: true
+        type: boolean
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+`;
+
+  const findings = lintWorkflowContent('.github/workflows/bump.yml', badWorkflow, schemas).filter(
+    (f) => f.rule === 'workflow-dispatch-dry-run-default',
+  );
+  assert.equal(findings.length, 3);
+  assert.deepEqual(
+    findings.map((f) => f.line),
+    [10, 14, 18],
+  );
+  assert.ok(findings.every((f) => f.severity === 'error'));
+
+  const goodWorkflow = `
+name: Bump Versions
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: |
+          Example note:
+          default: true
+        required: false
+        default: false
+        type: boolean
+      dry-run:
+        description: "Omitted default is unchecked by default"
+        type: boolean
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+`;
+  const goodFindings = lintWorkflowContent('.github/workflows/bump.yml', goodWorkflow, schemas).filter(
+    (f) => f.rule === 'workflow-dispatch-dry-run-default',
+  );
+  assert.deepEqual(goodFindings, []);
+});
+
+test('agents-md-broken-ref catches broken links, repo paths, and package scripts across AGENTS.md files', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'lint-agents-md-'));
+  try {
+    await mkdir(join(dir, '.github', 'workflows'), { recursive: true });
+    await mkdir(join(dir, 'apps', 'web'), { recursive: true });
+    await mkdir(join(dir, 'docs'), { recursive: true });
+    await writeFile(join(dir, 'docs', 'guide.md'), '# Guide\n', 'utf8');
+    await writeFile(join(dir, 'apps', 'web', 'index.ts'), 'export {};\n', 'utf8');
+    await writeFile(
+      join(dir, 'package.json'),
+      JSON.stringify({ name: 'root-pkg', scripts: { build: 'echo build', test: 'echo test' } }),
+      'utf8',
+    );
+    await writeFile(join(dir, 'pnpm-workspace.yaml'), 'packages:\n  - "apps/*"\n', 'utf8');
+    await writeFile(
+      join(dir, 'apps', 'web', 'package.json'),
+      JSON.stringify({ name: '@demo/web', scripts: { dev: 'echo dev' } }),
+      'utf8',
+    );
+    await writeFile(
+      join(dir, 'AGENTS.md'),
+      [
+        '# Root Agents',
+        'Valid link: [Guide](docs/guide.md#intro) and [External](https://example.com/missing)',
+        'Broken link: [Missing](docs/missing.md)',
+        'Valid paths: `apps/web/index.ts:1` and `apps/web/` and `dream-num/other-repo/file.ts` and `apps/*`',
+        'Broken path: `apps/space-plugin/AGENTS.md`',
+        'Ignored downstream ref: `apps/downstream-only/file.ts` <!-- lint-release-workflows: ignore-agents-ref -->',
+        'Valid scripts: `pnpm build`, `pnpm install`, `pnpm --filter @demo/web dev`, `npm run test`',
+        'Broken scripts: `pnpm nonexistent`, `pnpm -F @demo/web missing`, `npm run nope`',
+        '```bash',
+        'apps/in-fenced-block/ignored.ts',
+        '```',
+      ].join('\n'),
+      'utf8',
+    );
+    await writeFile(
+      join(dir, 'apps', 'web', 'AGENTS.md'),
+      [
+        '# Web Agents',
+        'Valid relative: [Index](./index.ts) and `./index.ts` and `npm run dev`',
+        'Broken relative: `./gone.ts` and [ParentMissing](../../docs/nope.md)',
+      ].join('\n'),
+      'utf8',
+    );
+    await writeFile(
+      join(dir, '.github', 'workflows', 'ci.yml'),
+      'name: CI\non:\n  push:\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n',
+      'utf8',
+    );
+
+    const direct = await lintAgentsMdDirectory(dir);
+    assert.equal(direct.length, 7, `Unexpected findings: ${JSON.stringify(direct, null, 2)}`);
+    assert.ok(direct.every((f) => f.rule === 'agents-md-broken-ref' && f.severity === 'error'));
+    assert.ok(direct.some((f) => f.file === 'AGENTS.md' && f.line === 3 && /docs\/missing\.md/.test(f.message)));
+    assert.ok(
+      direct.some((f) => f.file === 'AGENTS.md' && f.line === 5 && /apps\/space-plugin\/AGENTS\.md/.test(f.message)),
+    );
+    assert.ok(direct.some((f) => f.file === 'AGENTS.md' && f.line === 8 && /pnpm-script "nonexistent"/.test(f.message)));
+    assert.ok(
+      direct.some((f) => f.file === 'AGENTS.md' && f.line === 8 && /pnpm-script "@demo\/web missing"/.test(f.message)),
+    );
+    assert.ok(direct.some((f) => f.file === 'AGENTS.md' && f.line === 8 && /npm-script "nope"/.test(f.message)));
+    assert.ok(direct.some((f) => f.file === 'apps/web/AGENTS.md' && f.line === 3 && /\.\/gone\.ts/.test(f.message)));
+    assert.ok(
+      direct.some((f) => f.file === 'apps/web/AGENTS.md' && f.line === 3 && /\.\.\/\.\.\/docs\/nope\.md/.test(f.message)),
+    );
+
+    // Also wired end-to-end via lintWorkflowsDirectory
+    const viaDir = await lintWorkflowsDirectory({ workingDirectory: dir, actionsRoot });
+    assert.equal(viaDir.findings.filter((f) => f.rule === 'agents-md-broken-ref').length, 7);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('agents-md-broken-ref handles non-Node repos without package.json gracefully', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'lint-agents-non-node-'));
+  try {
+    await mkdir(join(dir, 'src'), { recursive: true });
+    await writeFile(join(dir, 'src', 'main.rs'), 'fn main() {}\n', 'utf8');
+    await writeFile(
+      join(dir, 'AGENTS.md'),
+      'Entry: `src/main.rs` and `pnpm build` (ignored when no package.json).\n',
+      'utf8',
+    );
+    const findings = await lintAgentsMdDirectory(dir);
+    assert.deepEqual(findings, []);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
