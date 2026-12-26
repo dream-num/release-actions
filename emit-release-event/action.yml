@@ -23,11 +23,11 @@ inputs:
     required: false
     default: "spot-runner-release-events"
   source-run-url:
-    description: "Optional source workflow run URL for audit trail"
+    description: "Optional client-side source workflow run URL metadata (the router derives authoritative source_run_url from verified OIDC claims)"
     required: false
     default: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
   commit:
-    description: "Optional 40-char source commit SHA"
+    description: "Optional client-side 40-char source commit SHA metadata (ignored by the router relay)"
     required: false
     default: "${{ github.sha }}"
   skip:
@@ -36,13 +36,13 @@ inputs:
     default: "false"
 outputs:
   matched:
-    description: "Number of downstream targets matched by the router"
+    description: "Number of Layer-1 router relays matched (1 on accepted handoff; does not count downstream fan-out targets)"
   dispatched:
-    description: "Number of downstream targets successfully dispatched"
+    description: "Number of Layer-1 router relays dispatched (1 on accepted handoff; does not count downstream fan-out targets)"
   channel:
     description: "Release channel derived by the router (candidate | insiders | dev)"
   results-json:
-    description: "JSON array of per-target dispatch results"
+    description: "JSON array of Layer-1 relay results (always [] for public callers due to fail-closed redaction)"
 runs:
   using: node24
   main: main.ts
