@@ -99,11 +99,20 @@ export function isPackageJsonPath(filePath: string): boolean {
 }
 
 /**
+ * Minimum `on.pull_request.paths` entries required on any private or public lint
+ * workflow when path-filtered triggers are used.
+ */
+export const REQUIRED_LINT_TRIGGER_PATHS: readonly string[] = Object.freeze([
+  '.github/workflows/**',
+  '**/AGENTS.md',
+]);
+
+/**
  * Single source of truth for `on.pull_request.paths` entries required when a
  * public repository's workflow uses path-filtered triggers to invoke
  * `dream-num/release-actions/lint-release-workflows`. Keep in sync with
- * `.github/workflows/**`, `isNpmrcFilePath`, `isDockerfilePath`, and
- * `isPackageJsonPath`.
+ * `.github/workflows/**`, `isNpmrcFilePath`, `isDockerfilePath`,
+ * `isPackageJsonPath`, and `AGENTS.md`.
  */
 export const REQUIRED_PUBLIC_TRIGGER_PATHS: readonly string[] = Object.freeze([
   '.github/workflows/**',
@@ -111,6 +120,7 @@ export const REQUIRED_PUBLIC_TRIGGER_PATHS: readonly string[] = Object.freeze([
   '**/Dockerfile*',
   '**/*.dockerfile',
   '**/package.json',
+  '**/AGENTS.md',
 ]);
 
 const FIRST_PARTY_DEV_SCOPES = [

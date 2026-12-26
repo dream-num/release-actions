@@ -3,6 +3,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { lintAgentsMdDirectory } from './agents-md.ts';
 import {
+  REQUIRED_LINT_TRIGGER_PATHS,
   REQUIRED_PUBLIC_TRIGGER_PATHS,
   collectDockerfiles,
   collectNpmrcFiles,
@@ -20,10 +21,12 @@ import {
   lintWorkflowContent,
   loadActionSchemas,
   parseActionYmlInputs,
+  parsePullRequestTriggerPaths,
   parseWorkflowDispatchInputs,
 } from './workflow-rules.ts';
 
 export {
+  REQUIRED_LINT_TRIGGER_PATHS,
   REQUIRED_PUBLIC_TRIGGER_PATHS,
   isDefaultBranchTarget,
   isDockerfilePath,
@@ -36,6 +39,7 @@ export {
   lintWorkflowContent,
   loadActionSchemas,
   parseActionYmlInputs,
+  parsePullRequestTriggerPaths,
   parseWorkflowDispatchInputs,
 };
 export type {

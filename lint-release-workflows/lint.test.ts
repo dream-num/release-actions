@@ -1560,6 +1560,7 @@ test('REQUIRED_PUBLIC_TRIGGER_PATHS stays frozen and aligned with public-repo fi
     '**/Dockerfile*',
     '**/*.dockerfile',
     '**/package.json',
+    '**/AGENTS.md',
   ]);
   // Sanity-check representative paths covered by each file matcher
   assert.equal(isNpmrcFilePath('.npmrc'), true);
@@ -1815,4 +1816,191 @@ test('agents-md-broken-ref handles pnpm/npm edge cases, blank lines in pnpm-work
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('lint-workflow-trigger-coverage flags incomplete on.pull_request.paths and paths-ignore on lint workflows', async () => {
+  const schemas = await loadActionSchemas(actionsRoot);
+
+  // Private repo lint workflow missing **/AGENTS.md in paths filter
+  const privateMissingAgents = `
+name: Lint Workflows
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/**"
+      - "**/package.json"
+jobs:
+  lint:
+    runs-on: [spot, io]
+    steps:
+      - uses: dream-num/private-actions/lint-workflows@v1
+`;
+  const privFindings = lintWorkflowContent('.github/workflows/lint-workflows.yml', privateMissingAgents, schemas, {
+    repoPrivate: true,
+  }).filter((f) => f.rule === 'lint-workflow-trigger-coverage');
+  assert.equal(privFindings.length, 1);
+  assert.equal(privFindings[0].severity, 'error');
+  assert.match(privFindings[0].message, /\*\*\/AGENTS\.md/);
+
+  // Public repo lint workflow missing **/AGENTS.md and **/Dockerfile*
+  const publicMissing = `
+name: Lint Workflows
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/**"
+      - "**/*npmrc*"
+      - "**/package.json"
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: dream-num/release-actions/lint-release-workflows@v1
+`;
+  const pubFindings = lintWorkflowContent('.github/workflows/lint-workflows.yml', publicMissing, schemas, {
+    repoPrivate: false,
+  }).filter((f) => f.rule === 'lint-workflow-trigger-coverage');
+  assert.equal(pubFindings.length, 1);
+  assert.match(pubFindings[0].message, /\*\*\/Dockerfile\*/);
+  assert.match(pubFindings[0].message, /\*\*\/AGENTS\.md/);
+
+  // paths-ignore is forbidden on lint workflows
+  const withPathsIgnore = `
+name: Lint Workflows
+on:
+  pull_request:
+    paths-ignore:
+      - "**/*.md"
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: dream-num/release-actions/lint-release-workflows@v1
+`;
+  const ignoreFindings = lintWorkflowContent('.github/workflows/lint-workflows.yml', withPathsIgnore, schemas, {
+    repoPrivate: false,
+  }).filter((f) => f.rule === 'lint-workflow-trigger-coverage');
+  assert.equal(ignoreFindings.length, 1);
+  assert.match(ignoreFindings[0].message, /paths-ignore/);
+
+  // Unfiltered pull_request passes
+  const unfiltered = `
+name: Lint Workflows
+on:
+  pull_request:
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: dream-num/release-actions/lint-release-workflows@v1
+`;
+  assert.deepEqual(
+    lintWorkflowContent('.github/workflows/lint-workflows.yml', unfiltered, schemas, {
+      repoPrivate: false,
+    }).filter((f) => f.rule === 'lint-workflow-trigger-coverage'),
+    [],
+  );
+
+  // Complete paths filter passes
+  const completePublic = `
+name: Lint Workflows
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/**"
+      - "**/*npmrc*"
+      - "**/Dockerfile*"
+      - "**/*.dockerfile"
+      - "**/package.json"
+      - "**/AGENTS.md"
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: dream-num/release-actions/lint-release-workflows@v1
+`;
+  assert.deepEqual(
+    lintWorkflowContent('.github/workflows/lint-workflows.yml', completePublic, schemas, {
+      repoPrivate: false,
+    }).filter((f) => f.rule === 'lint-workflow-trigger-coverage'),
+    [],
+  );
+
+  // Same-indent block sequence and multiline flow array pass when complete
+  const sameIndentComplete = `
+name: Lint Workflows
+on:
+  pull_request:
+    paths:
+    - ".github/workflows/**"
+    - "**/AGENTS.md"
+jobs:
+  lint:
+    runs-on: [spot, io]
+    steps:
+      - uses: dream-num/private-actions/lint-workflows@v1
+`;
+  assert.deepEqual(
+    lintWorkflowContent('.github/workflows/lint-workflows.yml', sameIndentComplete, schemas, {
+      repoPrivate: true,
+    }).filter((f) => f.rule === 'lint-workflow-trigger-coverage'),
+    [],
+  );
+
+  const multiLineFlowComplete = `
+name: Lint Workflows
+on:
+  pull_request:
+    paths: [
+      ".github/workflows/**",
+      "**/AGENTS.md",
+    ]
+jobs:
+  lint:
+    runs-on: [spot, io]
+    steps:
+      - uses: dream-num/private-actions/lint-workflows@v1
+`;
+  assert.deepEqual(
+    lintWorkflowContent('.github/workflows/lint-workflows.yml', multiLineFlowComplete, schemas, {
+      repoPrivate: true,
+    }).filter((f) => f.rule === 'lint-workflow-trigger-coverage'),
+    [],
+  );
+
+  // Inline flow pull_request object and single-star "*" do not bypass coverage check
+  const inlineFlowIncomplete = `
+name: Lint Workflows
+on:
+  pull_request: { paths: [".github/workflows/**"] }
+jobs:
+  lint:
+    runs-on: [spot, io]
+    steps:
+      - uses: dream-num/private-actions/lint-workflows@v1
+`;
+  assert.equal(
+    lintWorkflowContent('.github/workflows/lint-workflows.yml', inlineFlowIncomplete, schemas, {
+      repoPrivate: true,
+    }).filter((f) => f.rule === 'lint-workflow-trigger-coverage').length,
+    1,
+  );
+
+  const singleStarOnly = `
+name: Lint Workflows
+on:
+  pull_request:
+    paths: ["*"]
+jobs:
+  lint:
+    runs-on: [spot, io]
+    steps:
+      - uses: dream-num/private-actions/lint-workflows@v1
+`;
+  assert.equal(
+    lintWorkflowContent('.github/workflows/lint-workflows.yml', singleStarOnly, schemas, {
+      repoPrivate: true,
+    }).filter((f) => f.rule === 'lint-workflow-trigger-coverage').length,
+    1,
+  );
 });

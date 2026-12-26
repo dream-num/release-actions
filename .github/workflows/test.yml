@@ -19,6 +19,8 @@ jobs:
         run: |
           bash <(curl -sSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
           ./actionlint -color
+      - name: Smoke-test composite lint-release-workflows on default runner Node
+        uses: ./lint-release-workflows
 
   typecheck:
     runs-on: ubuntu-latest
