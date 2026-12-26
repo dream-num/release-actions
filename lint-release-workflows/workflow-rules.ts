@@ -287,6 +287,23 @@ function parseInlineYamlList(rhs: string): string[] {
     .filter(Boolean);
 }
 
+function parseInlineFlowPullRequest(
+  flowText: string,
+  lineNo: number,
+  result: PullRequestTriggerPaths,
+): void {
+  result.hasPullRequest = true;
+  if (/\b['"]?paths-ignore['"]?\s*:/u.test(flowText)) {
+    result.hasPathsIgnore = true;
+    result.pathsIgnoreLine = lineNo;
+  }
+  const pathsArr = /\b['"]?paths['"]?\s*:\s*(\[[^\]]*\])/u.exec(flowText);
+  if (pathsArr) {
+    result.paths = parseInlineYamlList(pathsArr[1]);
+    result.pathsLine = lineNo;
+  }
+}
+
 /**
  * Extract `on.pull_request.paths` and `on.pull_request.paths-ignore` from a workflow file.
  */
@@ -305,6 +322,8 @@ export function parsePullRequestTriggerPaths(content: string): PullRequestTrigge
   let prIndent = -1;
   let inPathsList = false;
   let pathsIndent = -1;
+  let inFlowPaths = false;
+  let flowPathsBuffer = '';
 
   for (let i = 0; i < lines.length; i += 1) {
     const code = stripTrailingComment(lines[i]);
@@ -312,12 +331,30 @@ export function parsePullRequestTriggerPaths(content: string): PullRequestTrigge
     if (!trimmed) continue;
     const indent = indentOf(code);
 
+    if (inFlowPaths) {
+      flowPathsBuffer += ` ${trimmed}`;
+      if (trimmed.includes(']')) {
+        const bracketEnd = flowPathsBuffer.indexOf(']');
+        result.paths = parseInlineYamlList(flowPathsBuffer.slice(0, bracketEnd + 1));
+        inFlowPaths = false;
+        flowPathsBuffer = '';
+      }
+      continue;
+    }
+
     if (!inOn) {
       if (indent === 0) {
         const inlineOn = /^['"]?on['"]?\s*:\s*(.+)$/u.exec(trimmed);
         if (inlineOn) {
           const rhs = inlineOn[1].trim();
-          if (rhs === 'pull_request' || parseInlineYamlList(rhs).includes('pull_request')) {
+          if (rhs.startsWith('{')) {
+            const prFlow = /\b['"]?pull_request['"]?\s*:\s*(\{[^}]*\})/u.exec(rhs);
+            if (prFlow) {
+              parseInlineFlowPullRequest(prFlow[1], i + 1, result);
+            } else if (/\b['"]?pull_request['"]?\s*:/u.test(rhs)) {
+              result.hasPullRequest = true;
+            }
+          } else if (rhs === 'pull_request' || parseInlineYamlList(rhs).includes('pull_request')) {
             result.hasPullRequest = true;
           }
           break;
@@ -333,7 +370,7 @@ export function parsePullRequestTriggerPaths(content: string): PullRequestTrigge
     if (indent <= onIndent) break;
 
     if (inPathsList) {
-      if (indent > pathsIndent && trimmed.startsWith('-')) {
+      if (indent >= pathsIndent && trimmed.startsWith('-')) {
         const item = normalizeTriggerPath(trimmed.slice(1));
         if (item && result.paths) result.paths.push(item);
         continue;
@@ -342,10 +379,16 @@ export function parsePullRequestTriggerPaths(content: string): PullRequestTrigge
     }
 
     if (!inPr) {
-      if (/^['"]?pull_request['"]?\s*:\s*$/u.test(trimmed)) {
-        result.hasPullRequest = true;
-        inPr = true;
-        prIndent = indent;
+      const prMatch = /^['"]?pull_request['"]?\s*:\s*(.*)$/u.exec(trimmed);
+      if (prMatch) {
+        const prRhs = prMatch[1].trim();
+        if (prRhs.startsWith('{')) {
+          parseInlineFlowPullRequest(prRhs, i + 1, result);
+        } else {
+          result.hasPullRequest = true;
+          inPr = true;
+          prIndent = indent;
+        }
       }
       continue;
     }
@@ -359,7 +402,15 @@ export function parsePullRequestTriggerPaths(content: string): PullRequestTrigge
     if (pathsMatch) {
       result.pathsLine = i + 1;
       const rhs = pathsMatch[1].trim();
-      if (rhs) {
+      if (rhs.startsWith('[')) {
+        if (rhs.includes(']')) {
+          result.paths = parseInlineYamlList(rhs);
+        } else {
+          result.paths = [];
+          inFlowPaths = true;
+          flowPathsBuffer = rhs;
+        }
+      } else if (rhs) {
         result.paths = parseInlineYamlList(rhs);
       } else {
         result.paths = [];
@@ -380,7 +431,7 @@ export function parsePullRequestTriggerPaths(content: string): PullRequestTrigge
 
 function isTriggerPathCovered(requiredPath: string, configuredPaths: readonly string[]): boolean {
   const normalized = new Set(configuredPaths.map(normalizeTriggerPath));
-  if (normalized.has('**') || normalized.has('**/*') || normalized.has('*')) {
+  if (normalized.has('**') || normalized.has('**/*')) {
     return true;
   }
   if (normalized.has(requiredPath)) {

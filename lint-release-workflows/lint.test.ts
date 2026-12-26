@@ -1925,4 +1925,82 @@ jobs:
     }).filter((f) => f.rule === 'lint-workflow-trigger-coverage'),
     [],
   );
+
+  // Same-indent block sequence and multiline flow array pass when complete
+  const sameIndentComplete = `
+name: Lint Workflows
+on:
+  pull_request:
+    paths:
+    - ".github/workflows/**"
+    - "**/AGENTS.md"
+jobs:
+  lint:
+    runs-on: [spot, io]
+    steps:
+      - uses: dream-num/private-actions/lint-workflows@v1
+`;
+  assert.deepEqual(
+    lintWorkflowContent('.github/workflows/lint-workflows.yml', sameIndentComplete, schemas, {
+      repoPrivate: true,
+    }).filter((f) => f.rule === 'lint-workflow-trigger-coverage'),
+    [],
+  );
+
+  const multiLineFlowComplete = `
+name: Lint Workflows
+on:
+  pull_request:
+    paths: [
+      ".github/workflows/**",
+      "**/AGENTS.md",
+    ]
+jobs:
+  lint:
+    runs-on: [spot, io]
+    steps:
+      - uses: dream-num/private-actions/lint-workflows@v1
+`;
+  assert.deepEqual(
+    lintWorkflowContent('.github/workflows/lint-workflows.yml', multiLineFlowComplete, schemas, {
+      repoPrivate: true,
+    }).filter((f) => f.rule === 'lint-workflow-trigger-coverage'),
+    [],
+  );
+
+  // Inline flow pull_request object and single-star "*" do not bypass coverage check
+  const inlineFlowIncomplete = `
+name: Lint Workflows
+on:
+  pull_request: { paths: [".github/workflows/**"] }
+jobs:
+  lint:
+    runs-on: [spot, io]
+    steps:
+      - uses: dream-num/private-actions/lint-workflows@v1
+`;
+  assert.equal(
+    lintWorkflowContent('.github/workflows/lint-workflows.yml', inlineFlowIncomplete, schemas, {
+      repoPrivate: true,
+    }).filter((f) => f.rule === 'lint-workflow-trigger-coverage').length,
+    1,
+  );
+
+  const singleStarOnly = `
+name: Lint Workflows
+on:
+  pull_request:
+    paths: ["*"]
+jobs:
+  lint:
+    runs-on: [spot, io]
+    steps:
+      - uses: dream-num/private-actions/lint-workflows@v1
+`;
+  assert.equal(
+    lintWorkflowContent('.github/workflows/lint-workflows.yml', singleStarOnly, schemas, {
+      repoPrivate: true,
+    }).filter((f) => f.rule === 'lint-workflow-trigger-coverage').length,
+    1,
+  );
 });
