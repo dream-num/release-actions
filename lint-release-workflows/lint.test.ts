@@ -17,7 +17,7 @@ import {
   lintWorkflowContent,
   lintWorkflowsDirectory,
   loadActionSchemas,
-} from './lint.mjs';
+} from './lint.ts';
 
 const actionsRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -500,7 +500,7 @@ jobs:
   }
 
   // sync-public-sdk in public repo
-  const makeSyncWorkflow = (tokenLine) => `
+  const makeSyncWorkflow = (tokenLine: string) => `
 name: Sync Public SDK
 on:
   workflow_dispatch:

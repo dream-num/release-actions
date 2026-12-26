@@ -147,7 +147,7 @@
 ## Test and review
 Run all unit tests locally with:
 ```bash
-node --test _shared/*.test.mjs create-github-app-token/*.test.mjs emit-release-event/*.test.ts pack-npm-workspace/*.test.ts promote-npm/*.test.mjs finalize-public-promotion/*.test.mjs publish-npm-insider/*.test.mjs bump-npm-versions/*.test.mjs tag-release/*.test.mjs sync-public-sdk/*.test.mjs sync-insiders-sdk/*.test.mjs notify-release/*.test.mjs detect-changed-targets/*.test.mjs lint-release-workflows/*.test.mjs scripts/*.test.ts
+node --test _shared/*.test.mjs create-github-app-token/*.test.mjs emit-release-event/*.test.ts pack-npm-workspace/*.test.ts promote-npm/*.test.mjs finalize-public-promotion/*.test.mjs publish-npm-insider/*.test.mjs bump-npm-versions/*.test.mjs tag-release/*.test.mjs sync-public-sdk/*.test.mjs sync-insiders-sdk/*.test.mjs notify-release/*.test.mjs detect-changed-targets/*.test.mjs lint-release-workflows/*.test.ts scripts/*.test.ts
 ```
 Do not call a live registry to validate npm behavior. The floating `v1` tag is
 automatically moved to `main` by `.github/workflows/test.yml` (`update-v1-tag`)
