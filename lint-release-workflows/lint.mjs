@@ -1278,7 +1278,7 @@ function loadWorkspacePackages(root) {
       continue;
     }
     if (!trimmed || trimmed.startsWith('#')) continue;
-    if (indentOf(rawLine) === 0) break;
+    if (indentOf(rawLine) === 0 && !trimmed.startsWith('-')) break;
     const m = /^-\s+['"]?([^'"\s#]+)['"]?/u.exec(trimmed);
     if (m) globs.push(m[1]);
   }
@@ -1322,6 +1322,7 @@ function extractPnpmScripts(code) {
   for (let i = words.indexOf('pnpm'); i !== -1; i = words.indexOf('pnpm', i + 1)) {
     let idx = i + 1;
     let pkg = null;
+    let recursive = false;
     while (idx < words.length) {
       const tok = words[idx];
       if (tok === '--filter' || tok === '-F') {
@@ -1329,7 +1330,12 @@ function extractPnpmScripts(code) {
         idx += 2;
         continue;
       }
-      if (tok === '-r' || tok === '--recursive' || tok === '-w' || tok === '--workspace-root' || tok === '--silent' || tok === '-s' || tok === '--if-present') {
+      if (tok === '-r' || tok === '--recursive') {
+        recursive = true;
+        idx += 1;
+        continue;
+      }
+      if (tok === '-w' || tok === '--workspace-root' || tok === '--silent' || tok === '-s' || tok === '--if-present') {
         idx += 1;
         continue;
       }
@@ -1342,7 +1348,7 @@ function extractPnpmScripts(code) {
     const name = cleanShellToken(words[idx] ?? '');
     if (!name || /^-|[<>${}*]/u.test(name) || PNPM_BUILTINS.has(name)) continue;
     if (pkg && /[<>${}*^[\]!]|^\.{1,2}\/|\.\.\./u.test(pkg)) continue;
-    refs.push({ pkg, name });
+    refs.push({ pkg, name, recursive });
   }
   return refs;
 }
@@ -1425,6 +1431,7 @@ export async function lintAgentsMdDirectory(rootDir) {
   for (const absFile of files) {
     const relFile = relative(root, absFile).split('\\').join('/');
     const fileDir = dirname(absFile);
+    const nearestPkgPath = nearestManifest(fileDir, root);
     let source;
     try {
       source = await readFile(absFile, 'utf8');
@@ -1508,7 +1515,7 @@ export async function lintAgentsMdDirectory(rootDir) {
 
       // 3. pnpm script references (only when package.json / pnpm-workspace.yaml exists)
       for (const span of code) {
-        for (const { pkg, name } of extractPnpmScripts(span)) {
+        for (const { pkg, name, recursive } of extractPnpmScripts(span)) {
           if (pkg) {
             const wsMap = getWorkspacePkgs();
             if (!wsMap) continue;
@@ -1522,9 +1529,24 @@ export async function lintAgentsMdDirectory(rootDir) {
                 message: `AGENTS.md reference not found: pnpm-script "${pkg} ${name}"`,
               });
             }
-          } else if (hasRootPkg || nearestManifest(fileDir, root)) {
-            const nearest = nearestManifest(fileDir, root);
-            const inNearest = nearest ? name in scriptsOfManifest(nearest, scriptsCache) : false;
+          } else if (recursive) {
+            const wsMap = getWorkspacePkgs();
+            const inAnyWorkspace = wsMap
+              ? [...wsMap.values()].some((m) => name in scriptsOfManifest(m, scriptsCache))
+              : false;
+            const inNearest = nearestPkgPath ? name in scriptsOfManifest(nearestPkgPath, scriptsCache) : false;
+            const inRoot = hasRootPkg ? name in scriptsOfManifest(rootPkgPath, scriptsCache) : false;
+            if ((wsMap || nearestPkgPath || hasRootPkg) && !inAnyWorkspace && !inNearest && !inRoot) {
+              findings.push({
+                file: relFile,
+                line: lineNo,
+                rule: 'agents-md-broken-ref',
+                severity: 'error',
+                message: `AGENTS.md reference not found: pnpm-script "${name}"`,
+              });
+            }
+          } else if (hasRootPkg || nearestPkgPath) {
+            const inNearest = nearestPkgPath ? name in scriptsOfManifest(nearestPkgPath, scriptsCache) : false;
             const inRoot = hasRootPkg ? name in scriptsOfManifest(rootPkgPath, scriptsCache) : false;
             if (!inNearest && !inRoot) {
               findings.push({
@@ -1540,8 +1562,7 @@ export async function lintAgentsMdDirectory(rootDir) {
 
         // 4. npm run script references
         for (const name of extractNpmRunScripts(span)) {
-          const manifest = nearestManifest(fileDir, root);
-          if (manifest && !(name in scriptsOfManifest(manifest, scriptsCache))) {
+          if (nearestPkgPath && !(name in scriptsOfManifest(nearestPkgPath, scriptsCache))) {
             findings.push({
               file: relFile,
               line: lineNo,

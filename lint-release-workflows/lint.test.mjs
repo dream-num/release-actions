@@ -1784,6 +1784,7 @@ test('agents-md-broken-ref handles pnpm/npm edge cases, blank lines in pnpm-work
         '# Edge Cases',
         'Builtins with filter: `pnpm --filter @demo/sub install`, `pnpm -F "@demo/sub" exec node -v`, `pnpm --filter @demo/sub... dev`',
         'Valid after blank line in workspace yaml: `pnpm --filter "@demo/sub" dev;`',
+        'Valid recursive workspace script: `pnpm -r dev` and `pnpm --recursive build`',
         'Valid npm flags & punctuation: `npm run --if-present build;`, `npm run --silent test`',
         '````markdown',
         '```bash',
