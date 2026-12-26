@@ -230,6 +230,38 @@ function parseAgentsMdLines(source: string): ParsedAgentsLine[] {
   });
 }
 
+function loadUninitializedSubmodules(root: string): string[] {
+  const gitmodulesPath = join(root, '.gitmodules');
+  if (!existsSync(gitmodulesPath)) return [];
+  let content: string;
+  try {
+    content = readFileSync(gitmodulesPath, 'utf8');
+  } catch {
+    return [];
+  }
+  const uninitialized: string[] = [];
+  for (const rawLine of content.split(/\r?\n/u)) {
+    const m = /^\s*path\s*=\s*(.+?)\s*$/u.exec(rawLine);
+    if (!m) continue;
+    const subPath = m[1].replace(/^['"]|['"]$/gu, '').replace(/\/+$/u, '');
+    if (!subPath) continue;
+    if (!existsSync(join(root, subPath, '.git'))) {
+      uninitialized.push(subPath);
+    }
+  }
+  return uninitialized;
+}
+
+function isInsideUninitializedSubmodule(
+  absPath: string,
+  root: string,
+  uninitializedSubmodules: readonly string[],
+): boolean {
+  if (uninitializedSubmodules.length === 0) return false;
+  const rel = relative(root, absPath).split('\\').join('/');
+  return uninitializedSubmodules.some((sub) => rel.startsWith(`${sub}/`));
+}
+
 /**
  * Validate relative Markdown links, inline code repository paths, and package
  * script references across all `AGENTS.md` files in a repository.
@@ -240,6 +272,7 @@ export async function lintAgentsMdDirectory(rootDir: string): Promise<LintFindin
   if (files.length === 0) return [];
 
   const findings: LintFinding[] = [];
+  const uninitializedSubmodules = loadUninitializedSubmodules(root);
   const scriptsCache = new Map<string, Record<string, unknown>>();
   let workspacePkgsLoaded = false;
   let workspacePkgs: Map<string, string> | null = null;
@@ -285,7 +318,10 @@ export async function lintAgentsMdDirectory(rootDir: string): Promise<LintFindin
         const resolved = target.startsWith('/')
           ? join(root, target.slice(1))
           : resolve(fileDir, target);
-        if (!existsSync(resolved)) {
+        if (
+          !existsSync(resolved) &&
+          !isInsideUninitializedSubmodule(resolved, root, uninitializedSubmodules)
+        ) {
           findings.push({
             file: relFile,
             line: lineNo,
@@ -313,7 +349,11 @@ export async function lintAgentsMdDirectory(rootDir: string): Promise<LintFindin
         if (!ref || ref === '.' || ref === '..') continue;
 
         if (ref.startsWith('./') || ref.startsWith('../')) {
-          if (!existsSync(resolve(fileDir, ref))) {
+          const resolvedRel = resolve(fileDir, ref);
+          if (
+            !existsSync(resolvedRel) &&
+            !isInsideUninitializedSubmodule(resolvedRel, root, uninitializedSubmodules)
+          ) {
             findings.push({
               file: relFile,
               line: lineNo,
@@ -327,7 +367,14 @@ export async function lintAgentsMdDirectory(rootDir: string): Promise<LintFindin
 
         const first = ref.split('/')[0];
         const bases = [fileDir, root].filter((base) => first && existsSync(join(base, first)));
-        if (bases.length > 0 && !bases.some((base) => existsSync(join(base, ref)))) {
+        if (
+          bases.length > 0 &&
+          !bases.some(
+            (base) =>
+              existsSync(join(base, ref)) ||
+              isInsideUninitializedSubmodule(join(base, ref), root, uninitializedSubmodules),
+          )
+        ) {
           findings.push({
             file: relFile,
             line: lineNo,

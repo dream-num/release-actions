@@ -2004,3 +2004,38 @@ jobs:
     1,
   );
 });
+
+test('agents-md-broken-ref skips paths inside uninitialized git submodules from .gitmodules', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'lint-agents-submodules-'));
+  try {
+    await mkdir(join(dir, 'submodules', 'univer-pro'), { recursive: true });
+    await mkdir(join(dir, 'submodules', 'checked-out'), { recursive: true });
+    await writeFile(join(dir, 'submodules', 'checked-out', '.git'), 'gitdir: ../../.git/modules/checked-out\n', 'utf8');
+    await writeFile(
+      join(dir, '.gitmodules'),
+      [
+        '[submodule "submodules/univer-pro"]',
+        '  path = submodules/univer-pro',
+        '  url = git@github.com:dream-num/univer-pro.git',
+        '[submodule "submodules/checked-out"]',
+        '  path = submodules/checked-out',
+        '  url = git@github.com:dream-num/checked-out.git',
+      ].join('\n'),
+      'utf8',
+    );
+    await writeFile(
+      join(dir, 'AGENTS.md'),
+      [
+        'Uninitialized submodule link: [Pro](submodules/univer-pro/AGENTS.md) and `submodules/univer-pro/docs/guide.md`',
+        'Initialized submodule broken link: [Missing](submodules/checked-out/MISSING.md)',
+      ].join('\n'),
+      'utf8',
+    );
+    const findings = await lintAgentsMdDirectory(dir);
+    assert.equal(findings.length, 1);
+    assert.equal(findings[0].line, 2);
+    assert.match(findings[0].message, /submodules\/checked-out\/MISSING\.md/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
