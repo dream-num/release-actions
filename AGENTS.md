@@ -107,7 +107,7 @@
 - `tag-release`: creates and pushes an immutable annotated Git tag at a
   verified 40-hex commit SHA.
 - `bump-npm-versions`: bumps `package.json` versions either by selected units in
-  `.github/release-units.json` (`config` + `inputs`) or across all non-private
+  `.github/release-units.json` (`config` + `inputs`) or across all non-private <!-- lint-release-workflows: ignore-agents-ref -->
   workspace packages to a fixed target SemVer (`version`, auto-discovered from
   `pnpm-workspace.yaml`), and optionally delivers the bump via `delivery-mode`
   (`pr` opens/updates an auto-merge PR; `direct-push` fast-forward pushes
@@ -139,7 +139,10 @@
   mode (`github-token:`) on `tag-release`, `notify-release-conditional-summary`
   forbidding unconditional static summaries on `status: ${{ job.status }}`,
   and `public-repo-pr-token` enforcing a minted App token for
-  `bump-npm-versions` and `sync-public-sdk` in public repos).
+  `bump-npm-versions` and `sync-public-sdk` in public repos,
+  `workflow-dispatch-dry-run-default` forbidding `default: true` on `dry_run` /
+  `dry-run` / `dryRun` inputs, and `agents-md-broken-ref` validating Markdown
+  links, repo paths, and package scripts across all `AGENTS.md` files).
 
 ## Test and review
 Run all unit tests locally with:

@@ -1,5 +1,5 @@
 name: Lint release workflows
-description: Validate GitHub Actions workflows against dream-num/release-actions action.yml input contracts, OIDC permissions, and release notification standards.
+description: Validate GitHub Actions workflows (release contracts, OIDC permissions, workflow_dispatch dry_run defaults) and AGENTS.md references.
 inputs:
   workflows-dir:
     description: Relative directory containing GitHub Actions workflows to lint

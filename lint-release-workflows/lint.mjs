@@ -1,3 +1,4 @@
+import { existsSync, globSync, readFileSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -1059,8 +1060,21 @@ export function lintWorkflowContent(
     });
   }
 
+  const dispatchInputs = parseWorkflowDispatchInputs(content);
+  for (const input of dispatchInputs) {
+    if (DRY_RUN_INPUT_NAME_RE.test(input.name) && input.defaultValue?.toLowerCase() === 'true') {
+      findings.push({
+        file: relPath,
+        line: input.defaultLine ?? input.line,
+        rule: 'workflow-dispatch-dry-run-default',
+        severity: 'error',
+        message: `Workflow "${relPath}" sets workflow_dispatch input "${input.name}" default to true (checked by default); dry-run inputs must default to false (unchecked by default) to prevent accidental no-op runs`,
+      });
+    }
+  }
+
   if (usesManagedReleaseInputGuardAction) {
-    for (const input of parseWorkflowDispatchInputs(content)) {
+    for (const input of dispatchInputs) {
       if (FORBIDDEN_RELEASE_DISPATCH_INPUTS.has(input.name) && !input.allowPragma) {
         findings.push({
           file: relPath,
@@ -1076,6 +1090,7 @@ export function lintWorkflowContent(
   return findings;
 }
 
+const DRY_RUN_INPUT_NAME_RE = /^dry[_-]?run$/iu;
 const MANAGED_RELEASE_INPUT_GUARD_ACTIONS = new Set([
   'sync-public-sdk',
   'sync-insiders-sdk',
@@ -1103,6 +1118,7 @@ export function parseWorkflowDispatchInputs(content) {
   let inInputs = false;
   let inputsIndent = -1;
   let keyIndent = -1;
+  let propIndent = -1;
 
   for (let i = 0; i < lines.length; i += 1) {
     const raw = lines[i];
@@ -1112,7 +1128,7 @@ export function parseWorkflowDispatchInputs(content) {
     const indent = indentOf(code);
 
     if (!inOn) {
-      if (indent === 0 && /^on\s*:\s*$/u.test(trimmed)) {
+      if (indent === 0 && /^['"]?on['"]?\s*:\s*$/u.test(trimmed)) {
         inOn = true;
         onIndent = indent;
       }
@@ -1124,7 +1140,7 @@ export function parseWorkflowDispatchInputs(content) {
     }
 
     if (!inDispatch) {
-      if (/^workflow_dispatch\s*:\s*$/u.test(trimmed)) {
+      if (/^['"]?workflow_dispatch['"]?\s*:\s*$/u.test(trimmed)) {
         inDispatch = true;
         dispatchIndent = indent;
       }
@@ -1136,7 +1152,7 @@ export function parseWorkflowDispatchInputs(content) {
     }
 
     if (!inInputs) {
-      if (/^inputs\s*:\s*$/u.test(trimmed)) {
+      if (/^['"]?inputs['"]?\s*:\s*$/u.test(trimmed)) {
         inInputs = true;
         inputsIndent = indent;
       }
@@ -1148,18 +1164,419 @@ export function parseWorkflowDispatchInputs(content) {
     }
 
     if (keyIndent === -1 || indent === keyIndent) {
-      const m = /^([A-Za-z0-9_.-]+)\s*:\s*$/u.exec(trimmed);
+      const m = /^['"]?([A-Za-z0-9_.-]+)['"]?\s*:\s*(.*)$/u.exec(trimmed);
       if (m) {
         keyIndent = indent;
-        found.push({
+        propIndent = -1;
+        const entry = {
           name: m[1],
           line: i + 1,
           allowPragma: /#\s*lint-release-workflows\s*:\s*allow-branch-input\b/iu.test(raw),
-        });
+        };
+        const inlineRest = m[2].trim();
+        if (inlineRest.startsWith('{') && inlineRest.endsWith('}')) {
+          const inlineDefault = /\bdefault\s*:\s*([^,}]+)/u.exec(inlineRest);
+          if (inlineDefault) {
+            entry.defaultValue = inlineDefault[1].trim().replace(/^['"]|['"]$/gu, '').trim();
+            entry.defaultLine = i + 1;
+          }
+        }
+        found.push(entry);
+      }
+      continue;
+    }
+
+    if (indent > keyIndent && found.length > 0) {
+      if (propIndent === -1) {
+        propIndent = indent;
+      }
+      if (indent === propIndent) {
+        const dm = /^default\s*:\s*(.*)$/u.exec(trimmed);
+        if (dm) {
+          const val = dm[1].trim().replace(/^['"]|['"]$/gu, '').trim();
+          const current = found[found.length - 1];
+          current.defaultValue = val;
+          current.defaultLine = i + 1;
+        }
       }
     }
   }
   return found;
+}
+
+const AGENTS_MD_IGNORED_DIRS = new Set([...NPMRC_IGNORED_DIRS, 'vendor']);
+const PNPM_BUILTINS = new Set(
+  'install i add remove rm uninstall un update up deploy exec dlx run link unlink list ls why store outdated test start pack publish create env setup config patch audit licenses rebuild approve-builds self-update init import fetch prune'.split(
+    ' ',
+  ),
+);
+
+async function collectAgentsMdFiles(rootDir) {
+  const results = [];
+  async function walk(dir) {
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        if (AGENTS_MD_IGNORED_DIRS.has(entry.name)) continue;
+        await walk(join(dir, entry.name));
+      } else if (entry.isFile() && entry.name === 'AGENTS.md') {
+        results.push(join(dir, entry.name));
+      }
+    }
+  }
+  await walk(rootDir);
+  return results;
+}
+
+function readJsonSafe(file) {
+  try {
+    return JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function scriptsOfManifest(file, cache) {
+  if (cache.has(file)) return cache.get(file);
+  const parsed = existsSync(file) ? readJsonSafe(file) : null;
+  const scripts = parsed && typeof parsed.scripts === 'object' && parsed.scripts ? parsed.scripts : {};
+  cache.set(file, scripts);
+  return scripts;
+}
+
+const WORKSPACE_DEFAULT_EXCLUDES = [
+  '**/node_modules/**',
+  '**/.git/**',
+  '**/dist/**',
+  '**/build/**',
+  '**/target/**',
+];
+
+function loadWorkspacePackages(root) {
+  const wsPath = join(root, 'pnpm-workspace.yaml');
+  if (!existsSync(wsPath)) return null;
+  let yaml;
+  try {
+    yaml = readFileSync(wsPath, 'utf8');
+  } catch {
+    return null;
+  }
+  const globs = [];
+  let inPackages = false;
+  for (const rawLine of yaml.split(/\r?\n/u)) {
+    const trimmed = rawLine.trim();
+    if (!inPackages) {
+      if (/^packages\s*:\s*(?:#.*)?$/u.test(trimmed) && indentOf(rawLine) === 0) {
+        inPackages = true;
+      }
+      continue;
+    }
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (indentOf(rawLine) === 0 && !trimmed.startsWith('-')) break;
+    const m = /^-\s+['"]?([^'"\s#]+)['"]?/u.exec(trimmed);
+    if (m) globs.push(m[1]);
+  }
+  const exclude = [
+    ...WORKSPACE_DEFAULT_EXCLUDES,
+    ...globs.filter((g) => g.startsWith('!')).map((g) => g.slice(1)),
+  ];
+  const map = new Map();
+  for (const g of globs.filter((item) => !item.startsWith('!'))) {
+    for (const dir of globSync(g, { cwd: root, exclude })) {
+      const pkgFile = join(root, dir, 'package.json');
+      if (!existsSync(pkgFile)) continue;
+      const pkg = readJsonSafe(pkgFile);
+      if (pkg && typeof pkg.name === 'string' && pkg.name) {
+        map.set(pkg.name, pkgFile);
+      }
+    }
+  }
+  return map;
+}
+
+function nearestManifest(dir, root) {
+  for (let current = dir; ; current = dirname(current)) {
+    const candidate = join(current, 'package.json');
+    if (existsSync(candidate)) return candidate;
+    if (current === root || current === dirname(current)) return null;
+  }
+}
+
+function cleanShellToken(raw) {
+  if (!raw) return '';
+  return raw
+    .replace(/^['"]+|['"]+$/gu, '')
+    .replace(/[;,)&|]+$/gu, '')
+    .replace(/^['"]+|['"]+$/gu, '');
+}
+
+function extractPnpmScripts(code) {
+  const refs = [];
+  const words = code.trim().split(/\s+/u);
+  for (let i = words.indexOf('pnpm'); i !== -1; i = words.indexOf('pnpm', i + 1)) {
+    let idx = i + 1;
+    let pkg = null;
+    let recursive = false;
+    while (idx < words.length) {
+      const tok = words[idx];
+      if (tok === '--filter' || tok === '-F') {
+        pkg = cleanShellToken(words[idx + 1] ?? '');
+        idx += 2;
+        continue;
+      }
+      if (tok === '-r' || tok === '--recursive') {
+        recursive = true;
+        idx += 1;
+        continue;
+      }
+      if (tok === '-w' || tok === '--workspace-root' || tok === '--silent' || tok === '-s' || tok === '--if-present') {
+        idx += 1;
+        continue;
+      }
+      break;
+    }
+    if (words[idx] === 'run') {
+      idx += 1;
+      while (idx < words.length && words[idx].startsWith('-')) idx += 1;
+    }
+    const name = cleanShellToken(words[idx] ?? '');
+    if (!name || /^-|[<>${}*]/u.test(name) || PNPM_BUILTINS.has(name)) continue;
+    if (pkg && /[<>${}*^[\]!]|^\.{1,2}\/|\.\.\./u.test(pkg)) continue;
+    refs.push({ pkg, name, recursive });
+  }
+  return refs;
+}
+
+function extractNpmRunScripts(code) {
+  const refs = [];
+  const words = code.trim().split(/\s+/u);
+  for (let i = 0; i < words.length - 2; i += 1) {
+    if (words[i] !== 'npm' || words[i + 1] !== 'run') continue;
+    let idx = i + 2;
+    while (idx < words.length && words[idx].startsWith('-')) idx += 1;
+    const name = cleanShellToken(words[idx] ?? '');
+    if (!name || /^-|[<>${}*]/u.test(name)) continue;
+    refs.push(name);
+  }
+  return refs;
+}
+
+const AGENTS_MD_IGNORE_RE = /<!--\s*lint-release-workflows\s*:\s*ignore-agents-ref\s*-->/iu;
+
+function parseAgentsMdLines(source) {
+  let fenceChar = '';
+  let fenceLen = 0;
+  let open = false;
+  return source.split(/\r?\n/u).map((text) => {
+    const fenceMatch = /^\s*(`{3,}|~{3,})(.*)$/u.exec(text);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      const rest = fenceMatch[2].trim();
+      if (!fenceChar) {
+        fenceChar = marker[0];
+        fenceLen = marker.length;
+        return { text: '', code: [], ignored: false };
+      }
+      if (marker[0] === fenceChar && marker.length >= fenceLen && rest === '') {
+        fenceChar = '';
+        fenceLen = 0;
+        return { text: '', code: [], ignored: false };
+      }
+    }
+    if (fenceChar) return { text: '', code: [], ignored: false };
+    if (!text.trim()) open = false;
+    const ignored = AGENTS_MD_IGNORE_RE.test(text);
+    const parts = text.split('`');
+    const code = [];
+    const prose = [];
+    for (let idx = 0; idx < parts.length; idx += 1) {
+      const isCode = idx % 2 === (open ? 0 : 1);
+      if (isCode) code.push(parts[idx]);
+      else prose.push(parts[idx]);
+    }
+    if (parts.length % 2 === 0) open = !open;
+    return { text: prose.join(' '), code, ignored };
+  });
+}
+
+/**
+ * Validate relative Markdown links, inline code repository paths, and package
+ * script references across all `AGENTS.md` files in a repository.
+ */
+export async function lintAgentsMdDirectory(rootDir) {
+  const root = resolve(rootDir);
+  const files = await collectAgentsMdFiles(root);
+  if (files.length === 0) return [];
+
+  const findings = [];
+  const scriptsCache = new Map();
+  let workspacePkgsLoaded = false;
+  let workspacePkgs = null;
+  const getWorkspacePkgs = () => {
+    if (!workspacePkgsLoaded) {
+      workspacePkgs = loadWorkspacePackages(root);
+      workspacePkgsLoaded = true;
+    }
+    return workspacePkgs;
+  };
+  const rootPkgPath = join(root, 'package.json');
+  const hasRootPkg = existsSync(rootPkgPath);
+
+  for (const absFile of files) {
+    const relFile = relative(root, absFile).split('\\').join('/');
+    const fileDir = dirname(absFile);
+    const nearestPkgPath = nearestManifest(fileDir, root);
+    let source;
+    try {
+      source = await readFile(absFile, 'utf8');
+    } catch {
+      continue;
+    }
+
+    const parsedLines = parseAgentsMdLines(source);
+    for (let idx = 0; idx < parsedLines.length; idx += 1) {
+      const lineNo = idx + 1;
+      const { text, code, ignored } = parsedLines[idx];
+      if (ignored) continue;
+
+      // 1. Markdown links: [label](target)
+      for (const m of text.matchAll(/\]\(([^)\s]+)(?:\s+"[^"]*")?\)/gu)) {
+        const rawTarget = m[1].split('#')[0].split('?')[0];
+        if (!rawTarget || /^(?:https?|mailto|tel):/iu.test(rawTarget) || /[<>${}*]/u.test(rawTarget)) {
+          continue;
+        }
+        let target = rawTarget;
+        try {
+          target = decodeURIComponent(rawTarget);
+        } catch {
+          // keep rawTarget if malformed percent-encoding
+        }
+        const resolved = target.startsWith('/')
+          ? join(root, target.slice(1))
+          : resolve(fileDir, target);
+        if (!existsSync(resolved)) {
+          findings.push({
+            file: relFile,
+            line: lineNo,
+            rule: 'agents-md-broken-ref',
+            severity: 'error',
+            message: `AGENTS.md reference not found: link "${rawTarget}"`,
+          });
+        }
+      }
+
+      // 2. Inline code repository paths
+      for (const span of code) {
+        const token = span.trim();
+        if (
+          !token ||
+          !token.includes('/') ||
+          /[\s<>*{$}|,;]|:\/\/|^(?:@|~|-|https?:)/iu.test(token)
+        ) {
+          continue;
+        }
+        const ref = token
+          .replace(/#L\d+(?:-L?\d+)?$/u, '')
+          .replace(/:\d+(?:[:-]\d+)?$/u, '')
+          .replace(/\/+$/u, '');
+        if (!ref || ref === '.' || ref === '..') continue;
+
+        if (ref.startsWith('./') || ref.startsWith('../')) {
+          if (!existsSync(resolve(fileDir, ref))) {
+            findings.push({
+              file: relFile,
+              line: lineNo,
+              rule: 'agents-md-broken-ref',
+              severity: 'error',
+              message: `AGENTS.md reference not found: path "${ref}"`,
+            });
+          }
+          continue;
+        }
+
+        const first = ref.split('/')[0];
+        const bases = [fileDir, root].filter((base) => first && existsSync(join(base, first)));
+        if (bases.length > 0 && !bases.some((base) => existsSync(join(base, ref)))) {
+          findings.push({
+            file: relFile,
+            line: lineNo,
+            rule: 'agents-md-broken-ref',
+            severity: 'error',
+            message: `AGENTS.md reference not found: path "${ref}"`,
+          });
+        }
+      }
+
+      // 3. pnpm script references (only when package.json / pnpm-workspace.yaml exists)
+      for (const span of code) {
+        for (const { pkg, name, recursive } of extractPnpmScripts(span)) {
+          if (pkg) {
+            const wsMap = getWorkspacePkgs();
+            if (!wsMap) continue;
+            const manifest = wsMap.get(pkg);
+            if (!manifest || !(name in scriptsOfManifest(manifest, scriptsCache))) {
+              findings.push({
+                file: relFile,
+                line: lineNo,
+                rule: 'agents-md-broken-ref',
+                severity: 'error',
+                message: `AGENTS.md reference not found: pnpm-script "${pkg} ${name}"`,
+              });
+            }
+          } else if (recursive) {
+            const wsMap = getWorkspacePkgs();
+            const inAnyWorkspace = wsMap
+              ? [...wsMap.values()].some((m) => name in scriptsOfManifest(m, scriptsCache))
+              : false;
+            const inNearest = nearestPkgPath ? name in scriptsOfManifest(nearestPkgPath, scriptsCache) : false;
+            const inRoot = hasRootPkg ? name in scriptsOfManifest(rootPkgPath, scriptsCache) : false;
+            if ((wsMap || nearestPkgPath || hasRootPkg) && !inAnyWorkspace && !inNearest && !inRoot) {
+              findings.push({
+                file: relFile,
+                line: lineNo,
+                rule: 'agents-md-broken-ref',
+                severity: 'error',
+                message: `AGENTS.md reference not found: pnpm-script "${name}"`,
+              });
+            }
+          } else if (hasRootPkg || nearestPkgPath) {
+            const inNearest = nearestPkgPath ? name in scriptsOfManifest(nearestPkgPath, scriptsCache) : false;
+            const inRoot = hasRootPkg ? name in scriptsOfManifest(rootPkgPath, scriptsCache) : false;
+            if (!inNearest && !inRoot) {
+              findings.push({
+                file: relFile,
+                line: lineNo,
+                rule: 'agents-md-broken-ref',
+                severity: 'error',
+                message: `AGENTS.md reference not found: pnpm-script "${name}"`,
+              });
+            }
+          }
+        }
+
+        // 4. npm run script references
+        for (const name of extractNpmRunScripts(span)) {
+          if (nearestPkgPath && !(name in scriptsOfManifest(nearestPkgPath, scriptsCache))) {
+            findings.push({
+              file: relFile,
+              line: lineNo,
+              rule: 'agents-md-broken-ref',
+              severity: 'error',
+              message: `AGENTS.md reference not found: npm-script "${name}"`,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  return findings;
 }
 
 export async function lintWorkflowsDirectory({
@@ -1178,16 +1595,15 @@ export async function lintWorkflowsDirectory({
     actionsRoot ?? resolve(dirname(fileURLToPath(import.meta.url)), '..');
   const schemas = await loadActionSchemas(resolvedActionsRoot);
 
-  let files;
+  let files = [];
   try {
     files = (await readdir(absWorkflowsDir))
       .filter((f) => f.endsWith('.yml') || f.endsWith('.yaml'))
       .sort();
   } catch (error) {
-    if (error?.code === 'ENOENT') {
-      return { filesChecked: 0, findings: [] };
+    if (error?.code !== 'ENOENT') {
+      throw error;
     }
-    throw error;
   }
 
   const findings = [];
@@ -1262,6 +1678,8 @@ export async function lintWorkflowsDirectory({
       }
     }
   }
+
+  findings.push(...(await lintAgentsMdDirectory(root)));
 
   return { filesChecked: files.length, findings };
 }
