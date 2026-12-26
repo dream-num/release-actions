@@ -112,6 +112,15 @@
   `pnpm-workspace.yaml`), and optionally delivers the bump via `delivery-mode`
   (`pr` opens/updates an auto-merge PR; `direct-push` fast-forward pushes
   directly to `base` and outputs `commit`).
+- `emit-release-event`: pure Node 24 native `.ts` OIDC release-fact emitter
+  (default audience `spot-runner-release-events`); derives sibling
+  `/release-events` from `token-endpoint` (or accepts explicit `endpoint`),
+  retries only transient pre-delivery / 502/503/504 errors (bounded to 3
+  attempts, failing fast on 4xx/500/`retryable: false`/post-send timeouts),
+  and outputs Layer-1 relay handoff status (`results-json` is `[]` for public
+  callers).
+- `pack-npm-workspace`: `composite` action executing Node 24 native `.ts` to
+  pack and validate tarballs across `pnpm-workspace.yaml` workspaces.
 - `notify-release`: OIDC-only release notification (`prepare-release`,
   `insider-publish`, `public-promote`, `sdk-sync`) routed centrally (no static
   webhook keys).
@@ -135,7 +144,7 @@
 ## Test and review
 Run all unit tests locally with:
 ```bash
-node --test _shared/*.test.mjs create-github-app-token/*.test.mjs promote-npm/*.test.mjs finalize-public-promotion/*.test.mjs publish-npm-insider/*.test.mjs bump-npm-versions/*.test.mjs tag-release/*.test.mjs sync-public-sdk/*.test.mjs sync-insiders-sdk/*.test.mjs notify-release/*.test.mjs detect-changed-targets/*.test.mjs lint-release-workflows/*.test.mjs
+node --test _shared/*.test.mjs create-github-app-token/*.test.mjs emit-release-event/*.test.ts pack-npm-workspace/*.test.ts promote-npm/*.test.mjs finalize-public-promotion/*.test.mjs publish-npm-insider/*.test.mjs bump-npm-versions/*.test.mjs tag-release/*.test.mjs sync-public-sdk/*.test.mjs sync-insiders-sdk/*.test.mjs notify-release/*.test.mjs detect-changed-targets/*.test.mjs lint-release-workflows/*.test.mjs scripts/*.test.ts
 ```
 Do not call a live registry to validate npm behavior. The floating `v1` tag is
 automatically moved to `main` by `.github/workflows/test.yml` (`update-v1-tag`)
