@@ -140,6 +140,21 @@ export function isPackageJsonPath(filePath) {
   return base === 'package.json';
 }
 
+/**
+ * Single source of truth for `on.pull_request.paths` entries required when a
+ * public repository's workflow uses path-filtered triggers to invoke
+ * `dream-num/release-actions/lint-release-workflows`. Keep in sync with
+ * `.github/workflows/**`, `isNpmrcFilePath`, `isDockerfilePath`, and
+ * `isPackageJsonPath`.
+ */
+export const REQUIRED_PUBLIC_TRIGGER_PATHS = Object.freeze([
+  '.github/workflows/**',
+  '**/*npmrc*',
+  '**/Dockerfile*',
+  '**/*.dockerfile',
+  '**/package.json',
+]);
+
 const FIRST_PARTY_DEV_SCOPES = [
   '@univerjs/',
   '@univerjs-pro/',
