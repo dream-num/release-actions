@@ -141,8 +141,10 @@
   and `public-repo-pr-token` enforcing a minted App token for
   `bump-npm-versions` and `sync-public-sdk` in public repos,
   `workflow-dispatch-dry-run-default` forbidding `default: true` on `dry_run` /
-  `dry-run` / `dryRun` inputs, and `agents-md-broken-ref` validating Markdown
-  links, repo paths, and package scripts across all `AGENTS.md` files).
+  `dry-run` / `dryRun` inputs, `agents-md-broken-ref` validating Markdown
+  links, repo paths, and package scripts across all `AGENTS.md` files, and
+  `lint-workflow-trigger-coverage` self-checking that lint workflows cover all
+  required trigger paths when using `on.pull_request.paths`).
 
 ## Test and review
 Run all unit tests locally with:

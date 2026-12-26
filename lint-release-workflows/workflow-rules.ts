@@ -1,6 +1,7 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { PROMOTE_WORKFLOW_FILENAME_RE } from '../_shared/promote-context.mjs';
+import { REQUIRED_LINT_TRIGGER_PATHS, REQUIRED_PUBLIC_TRIGGER_PATHS } from './public-repo-files.ts';
 import {
   indentOf,
   stripTrailingComment,
@@ -43,6 +44,8 @@ const REMOVED_ACTIONS = new Map<string, string>([
 ]);
 const RELEASE_ACTIONS_USES_RE =
   /^\s*(?:-\s*)?uses\s*:\s*['"]?dream-num\/release-actions\/([A-Za-z0-9_.-]+)@([^\s'"]+)['"]?/u;
+const LINT_WORKFLOW_ACTION_USES_RE =
+  /^\s*(?:-\s*)?uses\s*:\s*['"]?dream-num\/(?:release-actions\/lint-release-workflows|private-actions\/lint-workflows)@[^\s'"]+['"]?/u;
 const FORBIDDEN_PUBLIC_PR_TOKEN_RE =
   /\b(?:github(?:\.token|\[\s*['"]token['"]\s*\])|secrets(?:\.[A-Za-z0-9_]+|\[\s*['"][A-Za-z0-9_]+['"]\s*\]))/iu;
 const YAML_BLOCK_SCALAR_RE = /^[|>](?:[+-]?\d*|\d*[+-]?)$/u;
@@ -258,6 +261,137 @@ export function parseWorkflowDispatchInputs(content: string): WorkflowDispatchIn
   return found;
 }
 
+interface PullRequestTriggerPaths {
+  hasPullRequest: boolean;
+  paths: string[] | null;
+  pathsLine: number;
+  hasPathsIgnore: boolean;
+  pathsIgnoreLine: number;
+}
+
+function normalizeTriggerPath(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^['"]|['"]$/gu, '')
+    .trim()
+    .replace(/^\.\//u, '');
+}
+
+function parseInlineYamlList(rhs: string): string[] {
+  const trimmed = rhs.trim();
+  if (!trimmed.startsWith('[') || !trimmed.endsWith(']')) return [];
+  return trimmed
+    .slice(1, -1)
+    .split(',')
+    .map(normalizeTriggerPath)
+    .filter(Boolean);
+}
+
+/**
+ * Extract `on.pull_request.paths` and `on.pull_request.paths-ignore` from a workflow file.
+ */
+export function parsePullRequestTriggerPaths(content: string): PullRequestTriggerPaths {
+  const result: PullRequestTriggerPaths = {
+    hasPullRequest: false,
+    paths: null,
+    pathsLine: 0,
+    hasPathsIgnore: false,
+    pathsIgnoreLine: 0,
+  };
+  const lines = content.split(/\r?\n/u);
+  let inOn = false;
+  let onIndent = -1;
+  let inPr = false;
+  let prIndent = -1;
+  let inPathsList = false;
+  let pathsIndent = -1;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const code = stripTrailingComment(lines[i]);
+    const trimmed = code.trim();
+    if (!trimmed) continue;
+    const indent = indentOf(code);
+
+    if (!inOn) {
+      if (indent === 0) {
+        const inlineOn = /^['"]?on['"]?\s*:\s*(.+)$/u.exec(trimmed);
+        if (inlineOn) {
+          const rhs = inlineOn[1].trim();
+          if (rhs === 'pull_request' || parseInlineYamlList(rhs).includes('pull_request')) {
+            result.hasPullRequest = true;
+          }
+          break;
+        }
+        if (/^['"]?on['"]?\s*:\s*$/u.test(trimmed)) {
+          inOn = true;
+          onIndent = indent;
+        }
+      }
+      continue;
+    }
+
+    if (indent <= onIndent) break;
+
+    if (inPathsList) {
+      if (indent > pathsIndent && trimmed.startsWith('-')) {
+        const item = normalizeTriggerPath(trimmed.slice(1));
+        if (item && result.paths) result.paths.push(item);
+        continue;
+      }
+      inPathsList = false;
+    }
+
+    if (!inPr) {
+      if (/^['"]?pull_request['"]?\s*:\s*$/u.test(trimmed)) {
+        result.hasPullRequest = true;
+        inPr = true;
+        prIndent = indent;
+      }
+      continue;
+    }
+
+    if (indent <= prIndent) {
+      inPr = false;
+      continue;
+    }
+
+    const pathsMatch = /^['"]?paths['"]?\s*:\s*(.*)$/u.exec(trimmed);
+    if (pathsMatch) {
+      result.pathsLine = i + 1;
+      const rhs = pathsMatch[1].trim();
+      if (rhs) {
+        result.paths = parseInlineYamlList(rhs);
+      } else {
+        result.paths = [];
+        inPathsList = true;
+        pathsIndent = indent;
+      }
+      continue;
+    }
+
+    if (/^['"]?paths-ignore['"]?\s*:/u.test(trimmed)) {
+      result.hasPathsIgnore = true;
+      result.pathsIgnoreLine = i + 1;
+    }
+  }
+
+  return result;
+}
+
+function isTriggerPathCovered(requiredPath: string, configuredPaths: readonly string[]): boolean {
+  const normalized = new Set(configuredPaths.map(normalizeTriggerPath));
+  if (normalized.has('**') || normalized.has('**/*') || normalized.has('*')) {
+    return true;
+  }
+  if (normalized.has(requiredPath)) {
+    return true;
+  }
+  if (requiredPath === '**/AGENTS.md' && (normalized.has('**/*.md') || normalized.has('**.md'))) {
+    return true;
+  }
+  return false;
+}
+
 export function lintWorkflowContent(
   relPath: string,
   content: string,
@@ -280,6 +414,7 @@ export function lintWorkflowContent(
   let handwrittenPnpmPackLine = 0;
   let promoteSubmitSkipRetireLine = 0;
   let usesFinalizePublicPromotion = false;
+  let invokesOrgLintAction = false;
   const reusableReleaseCallLines: number[] = [];
 
   // Job-level runs-on, permissions & continue-on-error tracking for accurate per-job validation.
@@ -526,6 +661,10 @@ export function lintWorkflowContent(
 
     if (/^uses\s*:\s*['"]?\.\/\.github\/workflows\/[^\s'"]*release[^\s'"]*\.ya?ml['"]?\s*$/u.test(trimmed)) {
       reusableReleaseCallLines.push(i + 1);
+    }
+
+    if (LINT_WORKFLOW_ACTION_USES_RE.test(code)) {
+      invokesOrgLintAction = true;
     }
 
     const usesMatch = RELEASE_ACTIONS_USES_RE.exec(code);
@@ -954,6 +1093,32 @@ export function lintWorkflowContent(
           rule: 'release-workflow-no-branch-override-input',
           severity: 'error',
           message: `Workflow "${relPath}" exposes "${input.name}" in workflow_dispatch.inputs; branch/ref selection belongs to GitHub's top-level ref or internal SemVer derivation (use "version" for release versions, or add "# lint-release-workflows: allow-branch-input")`,
+        });
+      }
+    }
+  }
+
+  if (invokesOrgLintAction) {
+    const prTrigger = parsePullRequestTriggerPaths(content);
+    if (prTrigger.hasPathsIgnore) {
+      findings.push({
+        file: relPath,
+        line: prTrigger.pathsIgnoreLine || 1,
+        rule: 'lint-workflow-trigger-coverage',
+        severity: 'error',
+        message: `Lint workflow "${relPath}" uses "on.pull_request.paths-ignore", which can silently skip required lint targets; remove paths-ignore or list explicit paths`,
+      });
+    } else if (prTrigger.paths !== null) {
+      const required =
+        repoPrivate === false ? REQUIRED_PUBLIC_TRIGGER_PATHS : REQUIRED_LINT_TRIGGER_PATHS;
+      const missing = required.filter((req) => !isTriggerPathCovered(req, prTrigger.paths!));
+      if (missing.length > 0) {
+        findings.push({
+          file: relPath,
+          line: prTrigger.pathsLine || 1,
+          rule: 'lint-workflow-trigger-coverage',
+          severity: 'error',
+          message: `Lint workflow "${relPath}" has incomplete on.pull_request.paths (missing: ${missing.join(', ')}); add the missing path(s) or remove the paths filter so all lint targets are checked before merge`,
         });
       }
     }

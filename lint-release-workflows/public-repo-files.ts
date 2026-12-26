@@ -105,12 +105,18 @@ export function isPackageJsonPath(filePath: string): boolean {
  * `.github/workflows/**`, `isNpmrcFilePath`, `isDockerfilePath`, and
  * `isPackageJsonPath`.
  */
+export const REQUIRED_LINT_TRIGGER_PATHS: readonly string[] = Object.freeze([
+  '.github/workflows/**',
+  '**/AGENTS.md',
+]);
+
 export const REQUIRED_PUBLIC_TRIGGER_PATHS: readonly string[] = Object.freeze([
   '.github/workflows/**',
   '**/*npmrc*',
   '**/Dockerfile*',
   '**/*.dockerfile',
   '**/package.json',
+  '**/AGENTS.md',
 ]);
 
 const FIRST_PARTY_DEV_SCOPES = [
