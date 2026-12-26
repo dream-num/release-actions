@@ -6,6 +6,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
+  REQUIRED_PUBLIC_TRIGGER_PATHS,
   isDockerfilePath,
   isNpmrcFilePath,
   isPackageJsonPath,
@@ -1548,4 +1549,23 @@ test('forbids insiders and first-party dev dependencies in public default branch
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('REQUIRED_PUBLIC_TRIGGER_PATHS stays frozen and aligned with public-repo file matchers', () => {
+  assert.ok(Object.isFrozen(REQUIRED_PUBLIC_TRIGGER_PATHS));
+  assert.deepEqual(REQUIRED_PUBLIC_TRIGGER_PATHS, [
+    '.github/workflows/**',
+    '**/*npmrc*',
+    '**/Dockerfile*',
+    '**/*.dockerfile',
+    '**/package.json',
+  ]);
+  // Sanity-check representative paths covered by each file matcher
+  assert.equal(isNpmrcFilePath('.npmrc'), true);
+  assert.equal(isNpmrcFilePath('packages/a/custom.npmrc'), true);
+  assert.equal(isDockerfilePath('Dockerfile'), true);
+  assert.equal(isDockerfilePath('docker/Dockerfile.prod'), true);
+  assert.equal(isDockerfilePath('docker/app.dockerfile'), true);
+  assert.equal(isPackageJsonPath('package.json'), true);
+  assert.equal(isPackageJsonPath('packages/a/package.json'), true);
 });
