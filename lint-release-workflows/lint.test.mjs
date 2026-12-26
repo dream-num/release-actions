@@ -8,8 +8,10 @@ import { fileURLToPath } from 'node:url';
 import {
   isDockerfilePath,
   isNpmrcFilePath,
+  isPackageJsonPath,
   lintDockerfileContent,
   lintNpmrcContent,
+  lintPackageJsonContent,
   lintWorkflowContent,
   lintWorkflowsDirectory,
   loadActionSchemas,
@@ -1468,4 +1470,82 @@ jobs:
   assert.equal(branchFindings.length, 1);
   assert.equal(branchFindings[0].severity, 'error');
   assert.match(branchFindings[0].message, /target_branch/);
+});
+
+test('forbids insiders and first-party dev dependencies in public default branch package.json', async () => {
+  assert.equal(isPackageJsonPath('package.json'), true);
+  assert.equal(isPackageJsonPath('apps/cli/package.json'), true);
+  assert.equal(isPackageJsonPath('node_modules/foo/package.json'), false);
+  assert.equal(isPackageJsonPath('dist/package.json'), false);
+
+  const badPkg = JSON.stringify(
+    {
+      name: 'demo',
+      dependencies: {
+        '@univerjs-pro/doc-typst-native-binding': '1.0.0-insiders.20260723-c21613b',
+        '@univerjs/core': '^1.7.0-insiders.20261224-abcdef0',
+        'univer-cli': '1.7.0-insiders',
+        'alias-pkg': 'npm:@univerjs-pro/doc@1.0.0-insiders.20260723-c21613b',
+        'bare-tag': 'insiders',
+        '@univerkit/core': '0.2.0-dev.1',
+        'custom-unscoped-cli': '0.1.0-dev.20261224-abcdef0',
+      },
+      devDependencies: {
+        '@typescript/native-preview': '^7.0.0-dev.20260707.2',
+        typescript: '5.9.3',
+      },
+      pnpm: {
+        overrides: {
+          '@univer-cli/daemon': '1.7.0-dev.feature-abc',
+        },
+      },
+    },
+    null,
+    2,
+  );
+
+  const findings = lintPackageJsonContent('apps/cli/package.json', badPkg, { defaultBranch: 'main' });
+  assert.equal(findings.length, 8);
+  assert.ok(findings.every((f) => f.rule === 'no-prerelease-internal-deps-in-public-default-branch'));
+  assert.ok(findings.every((f) => f.severity === 'error'));
+  // Third-party @typescript/native-preview dev version must NOT be flagged
+  assert.ok(!findings.some((f) => f.message.includes('@typescript/native-preview')));
+  // Malformed JSON must not throw
+  assert.deepEqual(lintPackageJsonContent('broken/package.json', '{not-json'), []);
+
+  // Integration check via lintWorkflowsDirectory: blocked on default branch, allowed on feature branch
+  const dir = await mkdtemp(join(tmpdir(), 'lint-pkg-json-'));
+  try {
+    await mkdir(join(dir, '.github', 'workflows'), { recursive: true });
+    await writeFile(join(dir, '.github', 'workflows', 'ci.yml'), 'name: CI\non: push\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n');
+    await writeFile(join(dir, 'package.json'), badPkg);
+
+    const onDefault = await lintWorkflowsDirectory({
+      workingDirectory: dir,
+      actionsRoot,
+      repoPrivate: false,
+      eventName: 'pull_request',
+      baseRef: 'main',
+      defaultBranch: 'main',
+    });
+    assert.equal(
+      onDefault.findings.filter((f) => f.rule === 'no-prerelease-internal-deps-in-public-default-branch').length,
+      8,
+    );
+
+    const onFeature = await lintWorkflowsDirectory({
+      workingDirectory: dir,
+      actionsRoot,
+      repoPrivate: false,
+      eventName: 'pull_request',
+      baseRef: 'feat/test',
+      defaultBranch: 'main',
+    });
+    assert.equal(
+      onFeature.findings.filter((f) => f.rule === 'no-prerelease-internal-deps-in-public-default-branch').length,
+      0,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

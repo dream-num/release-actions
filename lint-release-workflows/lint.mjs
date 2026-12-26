@@ -133,6 +133,110 @@ export function isDockerfilePath(filePath) {
   return base === 'dockerfile' || base.startsWith('dockerfile.') || base.endsWith('.dockerfile');
 }
 
+export function isPackageJsonPath(filePath) {
+  const normalized = String(filePath || '').replace(/\\/gu, '/');
+  if (IGNORED_PATH_SEGMENT_RE.test(normalized)) return false;
+  const base = normalized.slice(normalized.lastIndexOf('/') + 1).toLowerCase();
+  return base === 'package.json';
+}
+
+const FIRST_PARTY_DEV_SCOPES = [
+  '@univerjs/',
+  '@univerjs-pro/',
+  '@univer-cli/',
+  '@univerkit/',
+  '@ooxml-inspector/',
+  '@dream-num/',
+  '@univerjs-labs/',
+];
+const INSIDERS_VERSION_SPEC_RE = /-insiders(?:\.|[\s,+]|$)|^insiders$/iu;
+const DEV_VERSION_SPEC_RE = /-dev(?:\.|[\s,+]|$)|^dev$/iu;
+const ORG_DEV_TIMESTAMP_RE = /-dev\.\d{8}-[0-9a-f]{7}(?:[^0-9a-f]|$)/iu;
+
+function isForbiddenPublicDefaultDepSpec(pkgName, versionSpec) {
+  if (typeof versionSpec !== 'string') return null;
+  const trimmed = versionSpec.trim();
+  if (!trimmed) return null;
+  if (INSIDERS_VERSION_SPEC_RE.test(trimmed)) {
+    return 'insiders';
+  }
+  const lowerPkg = String(pkgName || '').trim().toLowerCase();
+  const isFirstPartyScoped = FIRST_PARTY_DEV_SCOPES.some((scope) => lowerPkg.startsWith(scope));
+  if (isFirstPartyScoped && DEV_VERSION_SPEC_RE.test(trimmed)) {
+    return 'first-party dev';
+  }
+  if (ORG_DEV_TIMESTAMP_RE.test(trimmed)) {
+    return 'org dev snapshot';
+  }
+  return null;
+}
+
+function findJsonKeyLine(lines, key, value) {
+  const escapedKey = JSON.stringify(key);
+  const escapedValue = JSON.stringify(value);
+  for (let i = 0; i < lines.length; i += 1) {
+    if (lines[i].includes(escapedKey) && lines[i].includes(escapedValue)) {
+      return i + 1;
+    }
+  }
+  for (let i = 0; i < lines.length; i += 1) {
+    if (lines[i].includes(escapedKey)) {
+      return i + 1;
+    }
+  }
+  return 1;
+}
+
+export function lintPackageJsonContent(relPath, content, { defaultBranch = '' } = {}) {
+  const findings = [];
+  let parsed;
+  try {
+    parsed = JSON.parse(content);
+  } catch {
+    return findings;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return findings;
+  }
+
+  const lines = content.split(/\r?\n/u);
+  const targetLabel = defaultBranch || 'the default branch';
+  const sections = [
+    ['dependencies', parsed.dependencies],
+    ['devDependencies', parsed.devDependencies],
+    ['optionalDependencies', parsed.optionalDependencies],
+    ['peerDependencies', parsed.peerDependencies],
+    ['overrides', parsed.overrides],
+    ['resolutions', parsed.resolutions],
+    ['pnpm.overrides', parsed.pnpm && typeof parsed.pnpm === 'object' ? parsed.pnpm.overrides : null],
+  ];
+
+  const visitMap = (sectionName, obj) => {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return;
+    for (const [pkgName, rawVal] of Object.entries(obj)) {
+      if (typeof rawVal === 'string') {
+        const reason = isForbiddenPublicDefaultDepSpec(pkgName, rawVal);
+        if (reason) {
+          findings.push({
+            file: relPath,
+            line: findJsonKeyLine(lines, pkgName, rawVal),
+            rule: 'no-prerelease-internal-deps-in-public-default-branch',
+            severity: 'error',
+            message: `Public repository default branch must not depend on ${reason} version "${pkgName}": "${rawVal}" in "${relPath}" (${sectionName}); replace with a public release version before merging to ${targetLabel} (allowed on feature branches only)`,
+          });
+        }
+      } else if (rawVal && typeof rawVal === 'object' && !Array.isArray(rawVal)) {
+        visitMap(sectionName, rawVal);
+      }
+    }
+  };
+
+  for (const [sectionName, sectionObj] of sections) {
+    visitMap(sectionName, sectionObj);
+  }
+  return findings;
+}
+
 async function collectFilesMatching(rootDir, predicate, currentDir = rootDir, results = []) {
   let entries;
   try {
@@ -158,6 +262,10 @@ async function collectNpmrcFiles(rootDir) {
 
 async function collectDockerfiles(rootDir) {
   return collectFilesMatching(rootDir, isDockerfilePath);
+}
+
+async function collectPackageJsonFiles(rootDir) {
+  return collectFilesMatching(rootDir, isPackageJsonPath);
 }
 
 function parseInlineRunsOnLabels(rawValue) {
@@ -1130,6 +1238,12 @@ export async function lintWorkflowsDirectory({
         const relPath = relative(root, absPath).split('\\').join('/');
         const content = await readFile(absPath, 'utf8');
         findings.push(...lintNpmrcContent(relPath, content, { defaultBranch }));
+      }
+      const pkgFiles = await collectPackageJsonFiles(root);
+      for (const absPath of pkgFiles) {
+        const relPath = relative(root, absPath).split('\\').join('/');
+        const content = await readFile(absPath, 'utf8');
+        findings.push(...lintPackageJsonContent(relPath, content, { defaultBranch }));
       }
     }
   }
