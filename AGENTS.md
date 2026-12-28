@@ -1,6 +1,7 @@
 # Release Actions: engineering contract
 
 ## Responsibility and identity
+- See [README.md](./README.md) for the Action overview catalog (exact I/O parameters live in each `<action>/action.yml`).
 - Shared Actions hold implementation, not product workflow dispatch, allowlists,
   GitHub permissions, or npm Trusted Publisher identity.
 - Canonical public promotion entry is `promote-public.yml` on the repository's
