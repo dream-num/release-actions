@@ -2075,7 +2075,163 @@ jobs:
   assert.equal(missingPromoteFindings[0].line, 2);
   assert.match(
     missingPromoteFindings[0].message,
-    /run-name: "🚀 Promote Public FFI \(\$\{\{ inputs\.version \}\}\)\$\{\{ inputs\.dry_run == true && ' \(dry-run\)' \|\| '' \}\}"/,
+    /run-name: "🚀 Promote Public FFI \(\$\{\{ inputs\.version \|\| github\.ref_name \}\}\)\$\{\{ inputs\.dry_run == true && ' \(dry-run\)' \|\| '' \}\}"/,
+  );
+
+  // 1b. Round-trip self-consistency: escaped quotes + # in name, multiline quoted run-name with #,
+  // multiline block scalar name, case-insensitive expression ref, single-quoted `}}` inside ${{ }},
+  // inline flow mapping with quoted `type: string` in description, and pragma anchor check
+  const quotedHashWorkflow = `
+name: 'Build "Core #1"'
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        required: true
+        type: string
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+`;
+  const quotedHashErr = lintWorkflowContent('.github/workflows/quoted-hash.yml', quotedHashWorkflow, schemas).filter(
+    (f) => f.rule === 'workflow-dispatch-version-run-name',
+  );
+  assert.equal(quotedHashErr.length, 1);
+  const suggestedLineMatch = /`(run-name: [^`]+)`/u.exec(quotedHashErr[0].message);
+  assert.ok(suggestedLineMatch, `Expected suggested run-name snippet, got: ${quotedHashErr[0].message}`);
+  const fixedQuotedHash = quotedHashWorkflow.replace(
+    "name: 'Build \"Core #1\"'",
+    `name: 'Build "Core #1"'\n${suggestedLineMatch[1]}`,
+  );
+  assert.deepEqual(
+    lintWorkflowContent('.github/workflows/quoted-hash.yml', fixedQuotedHash, schemas).filter(
+      (f) => f.rule === 'workflow-dispatch-version-run-name',
+    ),
+    [],
+    `Round-trip suggested run-name must pass cleanly: ${suggestedLineMatch[1]}`,
+  );
+
+  const multilineQuotedHash = `
+name: Release
+run-name: "Release
+  #1 (\${{ inputs.Version }})"
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        required: true
+        type: string
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+`;
+  assert.deepEqual(
+    lintWorkflowContent('.github/workflows/multi-quoted.yml', multilineQuotedHash, schemas).filter(
+      (f) => f.rule === 'workflow-dispatch-version-run-name',
+    ),
+    [],
+  );
+
+  const bracesInStringExpr = `
+name: Braces In Expr
+run-name: "\${{ format('{{{0}}}', inputs.version) }}"
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        required: true
+        type: string
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+`;
+  assert.deepEqual(
+    lintWorkflowContent('.github/workflows/braces.yml', bracesInStringExpr, schemas).filter(
+      (f) => f.rule === 'workflow-dispatch-version-run-name',
+    ),
+    [],
+  );
+
+  const multilineNameWorkflow = `
+name: >-
+  Promote Public
+on:
+  workflow_dispatch:
+    inputs:
+      version: { required: true, type: string }
+      dry_run: { description: "type: string", type: boolean, default: false }
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+`;
+  const multiNameFindings = lintWorkflowContent(
+    '.github/workflows/multi-name.yml',
+    multilineNameWorkflow,
+    schemas,
+  ).filter((f) => f.rule === 'workflow-dispatch-version-run-name');
+  assert.equal(multiNameFindings.length, 1);
+  assert.match(multiNameFindings[0].message, /run-name: "Promote Public \(/);
+  assert.match(multiNameFindings[0].message, /inputs\.dry_run == true/);
+
+  // Toolchain/runtime version selectors (node_version, runner_version, rust_version, etc.) do not trigger
+  const toolchainOnly = `
+name: Runner Image Build
+on:
+  workflow_dispatch:
+    inputs:
+      runner_version:
+        default: "2.338.2"
+        type: string
+      node-version:
+        default: "24"
+        type: string
+      rustVersion:
+        default: "1.86"
+        type: string
+      trivy_version:
+        default: "0.60"
+        type: string
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+`;
+  assert.deepEqual(
+    lintWorkflowContent('.github/workflows/toolchain.yml', toolchainOnly, schemas).filter(
+      (f) => f.rule === 'workflow-dispatch-version-run-name',
+    ),
+    [],
+  );
+
+  // Unanchored non-comment text mentioning pragma does not suppress
+  const fakePragma = `
+name: Promote
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        required: true
+        type: string
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "lint-release-workflows: allow-static-run-name"
+`;
+  assert.equal(
+    lintWorkflowContent('.github/workflows/fake-pragma.yml', fakePragma, schemas).filter(
+      (f) => f.rule === 'workflow-dispatch-version-run-name',
+    ).length,
+    1,
   );
 
   // 2. Missing run-name with optional version + string dry_run (default GHA input type)
