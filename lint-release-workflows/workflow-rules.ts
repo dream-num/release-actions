@@ -10,6 +10,7 @@ import {
   type LintFinding,
   type WorkflowDispatchInput,
   type WorkflowLintOptions,
+  type WorkflowRunNameMetadata,
 } from './types.ts';
 
 const OIDC_ACTIONS = new Set([
@@ -53,6 +54,44 @@ const GITHUB_HOSTED_RUNNER_RE = /^(?:ubuntu|macos|windows)(?:-[A-Za-z0-9._-]+)?$
 const SELF_HOSTED_RUNNER_RE = /^(?:self-hosted|spot)$/iu;
 const HANDWRITTEN_PNPM_PACK_RE = /\bpnpm\b[^\n]*\bpack\b/u;
 const DRY_RUN_INPUT_NAME_RE = /^dry[_-]?run$/iu;
+const ALLOW_STATIC_RUN_NAME_RE = /#\s*lint-release-workflows\s*:\s*allow-static-run-name\b/iu;
+// Governance boundary: only include unambiguous runtime/toolchain/CLI binary
+// version selectors here — never add product/package prefixes (e.g. npm/helm/docker)
+// that can double as publishable artifact versions. Long-tail exceptions belong
+// to per-workflow `# lint-release-workflows: allow-static-run-name`.
+const TOOLCHAIN_VERSION_INPUT_PREFIXES = new Set([
+  'actionlint',
+  'bun',
+  'cargo',
+  'chromium',
+  'clang',
+  'cmake',
+  'deno',
+  'dotnet',
+  'gcc',
+  'go',
+  'golang',
+  'java',
+  'jdk',
+  'kubectl',
+  'libreoffice',
+  'llvm',
+  'node',
+  'onlyoffice',
+  'php',
+  'playwright',
+  'pnpm',
+  'py',
+  'python',
+  'ruby',
+  'runner',
+  'rust',
+  'rustc',
+  'terraform',
+  'trivy',
+  'yarn',
+  'zizmor',
+]);
 const MANAGED_RELEASE_INPUT_GUARD_ACTIONS = new Set([
   'sync-public-sdk',
   'sync-insiders-sdk',
@@ -232,11 +271,14 @@ export function parseWorkflowDispatchInputs(content: string): WorkflowDispatchIn
         };
         const inlineRest = m[2].trim();
         if (inlineRest.startsWith('{') && inlineRest.endsWith('}')) {
-          const inlineDefault = /\bdefault\s*:\s*([^,}]+)/u.exec(inlineRest);
-          if (inlineDefault) {
-            entry.defaultValue = inlineDefault[1].trim().replace(/^['"]|['"]$/gu, '').trim();
+          const flowProps = parseInlineFlowMappingProps(inlineRest);
+          const inlineDefault = flowProps.get('default');
+          if (inlineDefault !== undefined) {
+            entry.defaultValue = inlineDefault;
             entry.defaultLine = i + 1;
           }
+          const inlineType = flowProps.get('type')?.toLowerCase();
+          if (inlineType) entry.type = inlineType;
         }
         found.push(entry);
       }
@@ -248,17 +290,429 @@ export function parseWorkflowDispatchInputs(content: string): WorkflowDispatchIn
         propIndent = indent;
       }
       if (indent === propIndent) {
-        const dm = /^default\s*:\s*(.*)$/u.exec(trimmed);
+        const current = found[found.length - 1];
+        const dm = /^['"]?default['"]?\s*:\s*(.*)$/u.exec(trimmed);
         if (dm) {
-          const val = dm[1].trim().replace(/^['"]|['"]$/gu, '').trim();
-          const current = found[found.length - 1];
+          const val = unquoteYamlScalar(dm[1].replace(/,\s*$/u, '').trim());
           current.defaultValue = val;
           current.defaultLine = i + 1;
+        }
+        const tm = /^['"]?type['"]?\s*:\s*(.*)$/u.exec(trimmed);
+        if (tm) {
+          current.type = unquoteYamlScalar(tm[1].replace(/,\s*$/u, '').trim()).toLowerCase();
         }
       }
     }
   }
   return found;
+}
+
+function parseInlineFlowMappingProps(flowMapping: string): Map<string, string> {
+  const props = new Map<string, string>();
+  const inner = flowMapping.slice(1, -1);
+  let i = 0;
+
+  while (i < inner.length) {
+    while (i < inner.length && /[\s,]/u.test(inner[i])) i += 1;
+    if (i >= inner.length) break;
+
+    // Parse key (quoted only if starting with ' or ")
+    let key = '';
+    if (inner[i] === "'" || inner[i] === '"') {
+      const q = inner[i];
+      i += 1;
+      while (i < inner.length) {
+        if (q === '"' && inner[i] === '\\' && i + 1 < inner.length) {
+          key += inner[i + 1];
+          i += 2;
+          continue;
+        }
+        if (inner[i] === q) {
+          if (q === "'" && inner[i + 1] === "'") {
+            key += "'";
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        key += inner[i];
+        i += 1;
+      }
+      while (i < inner.length && /\s/u.test(inner[i])) i += 1;
+      if (inner[i] !== ':') {
+        while (i < inner.length && inner[i] !== ',') i += 1;
+        continue;
+      }
+      i += 1;
+    } else {
+      const colonIdx = inner.indexOf(':', i);
+      if (colonIdx === -1) break;
+      key = inner.slice(i, colonIdx).trim();
+      i = colonIdx + 1;
+    }
+
+    while (i < inner.length && /\s/u.test(inner[i])) i += 1;
+
+    // Parse value: only enter quoted mode if the value itself begins with ' or "
+    let rawVal = '';
+    if (inner[i] === "'" || inner[i] === '"') {
+      const q = inner[i];
+      const start = i;
+      i += 1;
+      while (i < inner.length) {
+        if (q === '"' && inner[i] === '\\' && i + 1 < inner.length) {
+          i += 2;
+          continue;
+        }
+        if (inner[i] === q) {
+          if (q === "'" && inner[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      rawVal = inner.slice(start, i);
+      while (i < inner.length && inner[i] !== ',') i += 1;
+    } else {
+      const start = i;
+      let depth = 0;
+      while (i < inner.length) {
+        const ch = inner[i];
+        if (ch === '{' || ch === '[') depth += 1;
+        else if (ch === '}' || ch === ']') depth = Math.max(0, depth - 1);
+        else if (ch === ',' && depth === 0) break;
+        i += 1;
+      }
+      rawVal = inner.slice(start, i).trim();
+    }
+
+    if (/^[A-Za-z0-9_.-]+$/u.test(key)) {
+      props.set(key, unquoteYamlScalar(rawVal));
+    }
+  }
+  return props;
+}
+
+function unquoteYamlScalar(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    return trimmed.slice(1, -1).replace(/''/gu, "'");
+  }
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed
+      .slice(1, -1)
+      .replace(/\\(["\\])/gu, '$1');
+  }
+  return trimmed;
+}
+
+type ScalarQuoteMode = 'plain' | 'single' | 'double' | 'closed';
+
+interface ScalarParseState {
+  mode: ScalarQuoteMode;
+}
+
+function stripPlainComment(text: string): string {
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] === '#' && (i === 0 || /\s/u.test(text[i - 1]))) {
+      return text.slice(0, i);
+    }
+  }
+  return text;
+}
+
+function consumeScalarLine(line: string, state: ScalarParseState, isFirstLine: boolean): string {
+  const text = isFirstLine ? line.trimStart() : line;
+  if (isFirstLine) {
+    if (text.startsWith("'")) {
+      state.mode = 'single';
+    } else if (text.startsWith('"')) {
+      state.mode = 'double';
+    } else {
+      state.mode = 'plain';
+    }
+  }
+
+  if (state.mode === 'plain' || state.mode === 'closed') {
+    return stripPlainComment(text);
+  }
+
+  const startIdx = isFirstLine ? 1 : 0;
+  for (let i = startIdx; i < text.length; i += 1) {
+    const ch = text[i];
+    if (state.mode === 'double') {
+      if (ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        state.mode = 'closed';
+        const rest = stripPlainComment(text.slice(i + 1));
+        return text.slice(0, i + 1) + rest;
+      }
+    } else if (state.mode === 'single') {
+      if (ch === "'") {
+        if (text[i + 1] === "'") {
+          i += 1;
+          continue;
+        }
+        state.mode = 'closed';
+        const rest = stripPlainComment(text.slice(i + 1));
+        return text.slice(0, i + 1) + rest;
+      }
+    }
+  }
+  return text;
+}
+
+/**
+ * Extract top-level `name` and `run-name` (including multi-line block/folded/quoted scalars)
+ * from a GitHub Actions workflow file.
+ */
+export function parseWorkflowRunNameMetadata(content: string): WorkflowRunNameMetadata {
+  const lines = content.split(/\r?\n/u);
+  let workflowNameLine = 0;
+  let collectingName = false;
+  let nameIsBlockScalar = false;
+  let nameState: ScalarParseState = { mode: 'plain' };
+  const nameParts: string[] = [];
+
+  let hasRunName = false;
+  let runNameLine = 0;
+  let collectingRunName = false;
+  let runNameIsBlockScalar = false;
+  let runNameState: ScalarParseState = { mode: 'plain' };
+  const runNameParts: string[] = [];
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const raw = lines[i];
+    if (collectingName) {
+      if (!raw.trim()) {
+        if (nameIsBlockScalar) nameParts.push('');
+        continue;
+      }
+      if (indentOf(raw) > 0) {
+        if (nameIsBlockScalar) {
+          nameParts.push(raw.trim());
+        } else {
+          const stripped = consumeScalarLine(raw, nameState, false).trim();
+          if (stripped) nameParts.push(stripped);
+        }
+        continue;
+      }
+      collectingName = false;
+    }
+
+    if (collectingRunName) {
+      if (!raw.trim()) {
+        if (runNameIsBlockScalar) runNameParts.push('');
+        continue;
+      }
+      if (indentOf(raw) > 0) {
+        if (runNameIsBlockScalar) {
+          runNameParts.push(raw.trim());
+        } else {
+          const stripped = consumeScalarLine(raw, runNameState, false).trim();
+          if (stripped) runNameParts.push(stripped);
+        }
+        continue;
+      }
+      collectingRunName = false;
+    }
+
+    if (!raw.trim() || raw.trimStart().startsWith('#')) continue;
+    if (indentOf(raw) !== 0) continue;
+
+    const nameMatch = /^['"]?name['"]?\s*:\s*(.*)$/u.exec(raw);
+    if (nameMatch) {
+      workflowNameLine = i + 1;
+      nameParts.length = 0;
+      nameState = { mode: 'plain' };
+      const rhs = consumeScalarLine(nameMatch[1], nameState, true).trim();
+      if (!rhs || YAML_BLOCK_SCALAR_RE.test(rhs)) {
+        collectingName = true;
+        nameIsBlockScalar = YAML_BLOCK_SCALAR_RE.test(rhs);
+      } else {
+        nameParts.push(rhs);
+        collectingName = true;
+        nameIsBlockScalar = false;
+      }
+      continue;
+    }
+
+    const runNameMatch = /^['"]?run-name['"]?\s*:\s*(.*)$/u.exec(raw);
+    if (runNameMatch) {
+      hasRunName = true;
+      runNameLine = i + 1;
+      runNameParts.length = 0;
+      runNameState = { mode: 'plain' };
+      const rhs = consumeScalarLine(runNameMatch[1], runNameState, true).trim();
+      if (!rhs || YAML_BLOCK_SCALAR_RE.test(rhs)) {
+        collectingRunName = true;
+        runNameIsBlockScalar = YAML_BLOCK_SCALAR_RE.test(rhs);
+      } else {
+        runNameParts.push(rhs);
+        collectingRunName = true;
+        runNameIsBlockScalar = false;
+      }
+    }
+  }
+
+  const joinedName = nameParts.join(' ').trim();
+  const workflowName = nameIsBlockScalar ? joinedName : unquoteYamlScalar(joinedName);
+  const joinedRunName = runNameParts.join(' ').trim();
+  const runNameValue = runNameIsBlockScalar ? joinedRunName : unquoteYamlScalar(joinedRunName);
+
+  return {
+    workflowName,
+    workflowNameLine,
+    hasRunName,
+    runNameLine,
+    runNameValue,
+  };
+}
+
+function isVersionDispatchInputName(name: string): boolean {
+  const snakeOrKebab = /^(?:(.+)[_-])?version$/iu.exec(name);
+  if (snakeOrKebab) {
+    const prefix = snakeOrKebab[1]?.toLowerCase();
+    if (prefix && TOOLCHAIN_VERSION_INPUT_PREFIXES.has(prefix)) {
+      return false;
+    }
+    return true;
+  }
+  const camel = /^(.+[a-z0-9])Version$/u.exec(name);
+  if (camel) {
+    const prefix = camel[1].toLowerCase();
+    if (TOOLCHAIN_VERSION_INPUT_PREFIXES.has(prefix)) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+}
+
+function extractGhaExpressions(text: string): string[] {
+  const expressions: string[] = [];
+  let i = 0;
+  while (i < text.length) {
+    const start = text.indexOf('${{', i);
+    if (start === -1) break;
+    let j = start + 3;
+    let inSingle = false;
+    let end = -1;
+    while (j < text.length) {
+      const ch = text[j];
+      if (ch === "'") {
+        if (inSingle && text[j + 1] === "'") {
+          j += 2;
+          continue;
+        }
+        inSingle = !inSingle;
+        j += 1;
+        continue;
+      }
+      if (!inSingle && ch === '}' && text[j + 1] === '}') {
+        end = j;
+        break;
+      }
+      j += 1;
+    }
+    if (end === -1) break;
+    expressions.push(text.slice(start + 3, end));
+    i = end + 2;
+  }
+  return expressions;
+}
+
+function maskNonBracketGhaStrings(expr: string): string {
+  let out = '';
+  let i = 0;
+  while (i < expr.length) {
+    if (expr[i] !== "'") {
+      out += expr[i];
+      i += 1;
+      continue;
+    }
+    const isBracketKey = out.trimEnd().endsWith('[');
+    const start = i;
+    i += 1;
+    while (i < expr.length) {
+      if (expr[i] === "'") {
+        if (expr[i + 1] === "'") {
+          i += 2;
+          continue;
+        }
+        i += 1;
+        break;
+      }
+      i += 1;
+    }
+    out += isBracketKey ? expr.slice(start, i) : "''";
+  }
+  return out;
+}
+
+function runNameReferencesInput(runNameValue: string, inputName: string): boolean {
+  const escaped = escapeRegExp(inputName);
+  const dotRe = new RegExp(
+    `(?:^|[^A-Za-z0-9_.-])(?:github\\.event\\.)?inputs\\.${escaped}(?=$|[^A-Za-z0-9_-])`,
+    'iu',
+  );
+  const bracketRe = new RegExp(
+    `(?:^|[^A-Za-z0-9_.-])(?:github\\.event\\.)?inputs\\[\\s*'${escaped}'\\s*\\]`,
+    'iu',
+  );
+  for (const expr of extractGhaExpressions(runNameValue)) {
+    const sanitized = maskNonBracketGhaStrings(expr);
+    if (dotRe.test(sanitized) || bracketRe.test(sanitized)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function formatInputRef(name: string): string {
+  return /^[A-Za-z_][A-Za-z0-9_-]*$/u.test(name) ? `inputs.${name}` : `inputs['${name}']`;
+}
+
+function formatDryRunCondition(dryRunInput: WorkflowDispatchInput): string {
+  const ref = formatInputRef(dryRunInput.name);
+  return dryRunInput.type === 'boolean' ? `${ref} == true` : `${ref} == 'true'`;
+}
+
+function buildSuggestedRunName(
+  workflowName: string,
+  relPath: string,
+  versionInputs: readonly WorkflowDispatchInput[],
+  dryRunInput?: WorkflowDispatchInput,
+): string {
+  const label = (workflowName || basename(relPath).replace(/\.ya?ml$/iu, ''))
+    .replace(/\\/gu, '\\\\')
+    .replace(/"/gu, '\\"')
+    .trim();
+  const prioritized = [...versionInputs].sort((a, b) => {
+    const aExact = a.name.toLowerCase() === 'version' ? 0 : 1;
+    const bExact = b.name.toLowerCase() === 'version' ? 0 : 1;
+    return aExact - bExact;
+  });
+  // Always keep a `|| github.ref_name` fallback so multi-trigger workflows
+  // (e.g. pull_request/push/repository_dispatch + workflow_dispatch) never
+  // render empty parentheses when inputs are absent.
+  const refs = prioritized.slice(0, 3).map((v) => formatInputRef(v.name));
+  const versionExpr = `\${{ ${refs.join(' || ')} || github.ref_name }}`;
+  const dryRunSuffix = dryRunInput
+    ? `\${{ ${formatDryRunCondition(dryRunInput)} && ' (dry-run)' || '' }}`
+    : '';
+  return `run-name: "${label} (${versionExpr})${dryRunSuffix}"`;
 }
 
 interface PullRequestTriggerPaths {
@@ -1131,6 +1585,53 @@ export function lintWorkflowContent(
         rule: 'workflow-dispatch-dry-run-default',
         severity: 'error',
         message: `Workflow "${relPath}" sets workflow_dispatch input "${input.name}" default to true (checked by default); dry-run inputs must default to false (unchecked by default) to prevent accidental no-op runs`,
+      });
+    }
+  }
+
+  const versionInputs = dispatchInputs.filter(
+    (input) => input.type !== 'boolean' && isVersionDispatchInputName(input.name),
+  );
+  if (versionInputs.length > 0 && !ALLOW_STATIC_RUN_NAME_RE.test(content)) {
+    const runNameMeta = parseWorkflowRunNameMetadata(content);
+    const dryRunInput = dispatchInputs.find((input) => DRY_RUN_INPUT_NAME_RE.test(input.name));
+    const versionNames = versionInputs.map((input) => input.name).join(', ');
+    const suggested = buildSuggestedRunName(
+      runNameMeta.workflowName,
+      relPath,
+      versionInputs,
+      dryRunInput,
+    );
+
+    const multiVersionNote =
+      versionInputs.length > 3
+        ? ' (for multi-component workflows, format each active version input as needed)'
+        : '';
+
+    if (!runNameMeta.hasRunName || !runNameMeta.runNameValue) {
+      findings.push({
+        file: relPath,
+        line: runNameMeta.runNameLine || runNameMeta.workflowNameLine || versionInputs[0].line,
+        rule: 'workflow-dispatch-version-run-name',
+        severity: 'error',
+        message: `Workflow "${relPath}" declares version input(s) [${versionNames}] in workflow_dispatch but omits top-level "run-name", so GitHub Actions shows only the static workflow name without version context. How to fix: add top-level \`${suggested}\`${multiVersionNote} (keep job names stable; add "# lint-release-workflows: allow-static-run-name" only for non-versioned exceptions)`,
+      });
+    } else if (!versionInputs.some((input) => runNameReferencesInput(runNameMeta.runNameValue, input.name))) {
+      findings.push({
+        file: relPath,
+        line: runNameMeta.runNameLine,
+        rule: 'workflow-dispatch-version-run-name',
+        severity: 'error',
+        message: `Workflow "${relPath}" declares version input(s) [${versionNames}] in workflow_dispatch, but top-level "run-name" does not reference any of them inside "\${{ ... }}". How to fix: include the version input in run-name, e.g. \`${suggested}\`${multiVersionNote} (keep job names stable; add "# lint-release-workflows: allow-static-run-name" only for non-versioned exceptions)`,
+      });
+    } else if (dryRunInput && !runNameReferencesInput(runNameMeta.runNameValue, dryRunInput.name)) {
+      const dryRunCond = formatDryRunCondition(dryRunInput);
+      findings.push({
+        file: relPath,
+        line: runNameMeta.runNameLine,
+        rule: 'workflow-dispatch-version-run-name',
+        severity: 'warn',
+        message: `Workflow "${relPath}" declares dry-run input "${dryRunInput.name}", but top-level "run-name" does not indicate dry-run mode. How to fix: append \`\${{ ${dryRunCond} && ' (dry-run)' || '' }}\` to run-name so dry-run executions are distinguishable from real runs`,
       });
     }
   }

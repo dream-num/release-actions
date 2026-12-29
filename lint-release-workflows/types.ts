@@ -19,8 +19,17 @@ export interface WorkflowDispatchInput {
   name: string;
   line: number;
   allowPragma: boolean;
+  type?: string;
   defaultValue?: string;
   defaultLine?: number;
+}
+
+export interface WorkflowRunNameMetadata {
+  workflowName: string;
+  workflowNameLine: number;
+  hasRunName: boolean;
+  runNameLine: number;
+  runNameValue: string;
 }
 
 export interface DefaultBranchTargetOptions {
@@ -70,9 +79,19 @@ export function stripTrailingComment(line: string): string {
   let inDouble = false;
   for (let i = 0; i < line.length; i += 1) {
     const ch = line[i];
-    if (ch === "'" && !inDouble) inSingle = !inSingle;
-    else if (ch === '"' && !inSingle) inDouble = !inDouble;
-    else if (ch === '#' && !inSingle && !inDouble && (i === 0 || /\s/u.test(line[i - 1]))) {
+    if (inDouble && ch === '\\') {
+      i += 1;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      if (inSingle && line[i + 1] === "'") {
+        i += 1;
+        continue;
+      }
+      inSingle = !inSingle;
+    } else if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+    } else if (ch === '#' && !inSingle && !inDouble && (i === 0 || /\s/u.test(line[i - 1]))) {
       return line.slice(0, i);
     }
   }
