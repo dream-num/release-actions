@@ -19,7 +19,6 @@ export interface WorkflowDispatchInput {
   name: string;
   line: number;
   allowPragma: boolean;
-  required?: boolean;
   type?: string;
   defaultValue?: string;
   defaultLine?: number;

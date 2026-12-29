@@ -55,6 +55,10 @@ const SELF_HOSTED_RUNNER_RE = /^(?:self-hosted|spot)$/iu;
 const HANDWRITTEN_PNPM_PACK_RE = /\bpnpm\b[^\n]*\bpack\b/u;
 const DRY_RUN_INPUT_NAME_RE = /^dry[_-]?run$/iu;
 const ALLOW_STATIC_RUN_NAME_RE = /#\s*lint-release-workflows\s*:\s*allow-static-run-name\b/iu;
+// Governance boundary: only include unambiguous runtime/toolchain/CLI binary
+// version selectors here — never add product/package prefixes (e.g. npm/helm/docker)
+// that can double as publishable artifact versions. Long-tail exceptions belong
+// to per-workflow `# lint-release-workflows: allow-static-run-name`.
 const TOOLCHAIN_VERSION_INPUT_PREFIXES = new Set([
   'actionlint',
   'bun',
@@ -63,19 +67,16 @@ const TOOLCHAIN_VERSION_INPUT_PREFIXES = new Set([
   'clang',
   'cmake',
   'deno',
-  'docker',
   'dotnet',
   'gcc',
   'go',
   'golang',
-  'helm',
   'java',
   'jdk',
   'kubectl',
   'libreoffice',
   'llvm',
   'node',
-  'npm',
   'onlyoffice',
   'php',
   'playwright',
@@ -276,9 +277,6 @@ export function parseWorkflowDispatchInputs(content: string): WorkflowDispatchIn
             entry.defaultValue = inlineDefault;
             entry.defaultLine = i + 1;
           }
-          const inlineRequired = flowProps.get('required')?.toLowerCase();
-          if (inlineRequired === 'true') entry.required = true;
-          else if (inlineRequired === 'false') entry.required = false;
           const inlineType = flowProps.get('type')?.toLowerCase();
           if (inlineType) entry.type = inlineType;
         }
@@ -293,21 +291,15 @@ export function parseWorkflowDispatchInputs(content: string): WorkflowDispatchIn
       }
       if (indent === propIndent) {
         const current = found[found.length - 1];
-        const dm = /^default\s*:\s*(.*)$/u.exec(trimmed);
+        const dm = /^['"]?default['"]?\s*:\s*(.*)$/u.exec(trimmed);
         if (dm) {
-          const val = dm[1].trim().replace(/^['"]|['"]$/gu, '').trim();
+          const val = unquoteYamlScalar(dm[1].replace(/,\s*$/u, '').trim());
           current.defaultValue = val;
           current.defaultLine = i + 1;
         }
-        const rm = /^required\s*:\s*(.*)$/u.exec(trimmed);
-        if (rm) {
-          const val = rm[1].trim().replace(/^['"]|['"]$/gu, '').trim().toLowerCase();
-          if (val === 'true') current.required = true;
-          else if (val === 'false') current.required = false;
-        }
-        const tm = /^type\s*:\s*(.*)$/u.exec(trimmed);
+        const tm = /^['"]?type['"]?\s*:\s*(.*)$/u.exec(trimmed);
         if (tm) {
-          current.type = tm[1].trim().replace(/^['"]|['"]$/gu, '').trim().toLowerCase();
+          current.type = unquoteYamlScalar(tm[1].replace(/,\s*$/u, '').trim()).toLowerCase();
         }
       }
     }
@@ -318,51 +310,89 @@ export function parseWorkflowDispatchInputs(content: string): WorkflowDispatchIn
 function parseInlineFlowMappingProps(flowMapping: string): Map<string, string> {
   const props = new Map<string, string>();
   const inner = flowMapping.slice(1, -1);
-  const parts: string[] = [];
-  let current = '';
-  let inSingle = false;
-  let inDouble = false;
-  let depth = 0;
+  let i = 0;
 
-  for (let i = 0; i < inner.length; i += 1) {
-    const ch = inner[i];
-    if (inDouble && ch === '\\' && i + 1 < inner.length) {
-      current += ch + inner[i + 1];
+  while (i < inner.length) {
+    while (i < inner.length && /[\s,]/u.test(inner[i])) i += 1;
+    if (i >= inner.length) break;
+
+    // Parse key (quoted only if starting with ' or ")
+    let key = '';
+    if (inner[i] === "'" || inner[i] === '"') {
+      const q = inner[i];
       i += 1;
-      continue;
-    }
-    if (ch === "'" && !inDouble) {
-      if (inSingle && inner[i + 1] === "'") {
-        current += "''";
+      while (i < inner.length) {
+        if (q === '"' && inner[i] === '\\' && i + 1 < inner.length) {
+          key += inner[i + 1];
+          i += 2;
+          continue;
+        }
+        if (inner[i] === q) {
+          if (q === "'" && inner[i + 1] === "'") {
+            key += "'";
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        key += inner[i];
         i += 1;
+      }
+      while (i < inner.length && /\s/u.test(inner[i])) i += 1;
+      if (inner[i] !== ':') {
+        while (i < inner.length && inner[i] !== ',') i += 1;
         continue;
       }
-      inSingle = !inSingle;
-      current += ch;
-      continue;
+      i += 1;
+    } else {
+      const colonIdx = inner.indexOf(':', i);
+      if (colonIdx === -1) break;
+      key = inner.slice(i, colonIdx).trim();
+      i = colonIdx + 1;
     }
-    if (ch === '"' && !inSingle) {
-      inDouble = !inDouble;
-      current += ch;
-      continue;
-    }
-    if (!inSingle && !inDouble) {
-      if (ch === '{' || ch === '[') depth += 1;
-      else if (ch === '}' || ch === ']') depth = Math.max(0, depth - 1);
-      else if (ch === ',' && depth === 0) {
-        parts.push(current);
-        current = '';
-        continue;
-      }
-    }
-    current += ch;
-  }
-  if (current.trim()) parts.push(current);
 
-  for (const part of parts) {
-    const m = /^\s*['"]?([A-Za-z0-9_.-]+)['"]?\s*:\s*([\s\S]*)$/u.exec(part);
-    if (!m) continue;
-    props.set(m[1], unquoteYamlScalar(m[2]));
+    while (i < inner.length && /\s/u.test(inner[i])) i += 1;
+
+    // Parse value: only enter quoted mode if the value itself begins with ' or "
+    let rawVal = '';
+    if (inner[i] === "'" || inner[i] === '"') {
+      const q = inner[i];
+      const start = i;
+      i += 1;
+      while (i < inner.length) {
+        if (q === '"' && inner[i] === '\\' && i + 1 < inner.length) {
+          i += 2;
+          continue;
+        }
+        if (inner[i] === q) {
+          if (q === "'" && inner[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      rawVal = inner.slice(start, i);
+      while (i < inner.length && inner[i] !== ',') i += 1;
+    } else {
+      const start = i;
+      let depth = 0;
+      while (i < inner.length) {
+        const ch = inner[i];
+        if (ch === '{' || ch === '[') depth += 1;
+        else if (ch === '}' || ch === ']') depth = Math.max(0, depth - 1);
+        else if (ch === ',' && depth === 0) break;
+        i += 1;
+      }
+      rawVal = inner.slice(start, i).trim();
+    }
+
+    if (/^[A-Za-z0-9_.-]+$/u.test(key)) {
+      props.set(key, unquoteYamlScalar(rawVal));
+    }
   }
   return props;
 }
@@ -380,34 +410,63 @@ function unquoteYamlScalar(raw: string): string {
   return trimmed;
 }
 
-function stripTrailingCommentStateful(
-  line: string,
-  state: { inSingle: boolean; inDouble: boolean },
-): string {
-  for (let i = 0; i < line.length; i += 1) {
-    const ch = line[i];
-    if (state.inDouble && ch === '\\') {
-      i += 1;
-      continue;
+type ScalarQuoteMode = 'plain' | 'single' | 'double' | 'closed';
+
+interface ScalarParseState {
+  mode: ScalarQuoteMode;
+}
+
+function stripPlainComment(text: string): string {
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] === '#' && (i === 0 || /\s/u.test(text[i - 1]))) {
+      return text.slice(0, i);
     }
-    if (ch === "'" && !state.inDouble) {
-      if (state.inSingle && line[i + 1] === "'") {
+  }
+  return text;
+}
+
+function consumeScalarLine(line: string, state: ScalarParseState, isFirstLine: boolean): string {
+  const text = isFirstLine ? line.trimStart() : line;
+  if (isFirstLine) {
+    if (text.startsWith("'")) {
+      state.mode = 'single';
+    } else if (text.startsWith('"')) {
+      state.mode = 'double';
+    } else {
+      state.mode = 'plain';
+    }
+  }
+
+  if (state.mode === 'plain' || state.mode === 'closed') {
+    return stripPlainComment(text);
+  }
+
+  const startIdx = isFirstLine ? 1 : 0;
+  for (let i = startIdx; i < text.length; i += 1) {
+    const ch = text[i];
+    if (state.mode === 'double') {
+      if (ch === '\\') {
         i += 1;
         continue;
       }
-      state.inSingle = !state.inSingle;
-    } else if (ch === '"' && !state.inSingle) {
-      state.inDouble = !state.inDouble;
-    } else if (
-      ch === '#' &&
-      !state.inSingle &&
-      !state.inDouble &&
-      (i === 0 || /\s/u.test(line[i - 1]))
-    ) {
-      return line.slice(0, i);
+      if (ch === '"') {
+        state.mode = 'closed';
+        const rest = stripPlainComment(text.slice(i + 1));
+        return text.slice(0, i + 1) + rest;
+      }
+    } else if (state.mode === 'single') {
+      if (ch === "'") {
+        if (text[i + 1] === "'") {
+          i += 1;
+          continue;
+        }
+        state.mode = 'closed';
+        const rest = stripPlainComment(text.slice(i + 1));
+        return text.slice(0, i + 1) + rest;
+      }
     }
   }
-  return line;
+  return text;
 }
 
 /**
@@ -419,14 +478,14 @@ export function parseWorkflowRunNameMetadata(content: string): WorkflowRunNameMe
   let workflowNameLine = 0;
   let collectingName = false;
   let nameIsBlockScalar = false;
-  let nameQuoteState = { inSingle: false, inDouble: false };
+  let nameState: ScalarParseState = { mode: 'plain' };
   const nameParts: string[] = [];
 
   let hasRunName = false;
   let runNameLine = 0;
   let collectingRunName = false;
   let runNameIsBlockScalar = false;
-  let runNameQuoteState = { inSingle: false, inDouble: false };
+  let runNameState: ScalarParseState = { mode: 'plain' };
   const runNameParts: string[] = [];
 
   for (let i = 0; i < lines.length; i += 1) {
@@ -440,7 +499,7 @@ export function parseWorkflowRunNameMetadata(content: string): WorkflowRunNameMe
         if (nameIsBlockScalar) {
           nameParts.push(raw.trim());
         } else {
-          const stripped = stripTrailingCommentStateful(raw, nameQuoteState).trim();
+          const stripped = consumeScalarLine(raw, nameState, false).trim();
           if (stripped) nameParts.push(stripped);
         }
         continue;
@@ -457,7 +516,7 @@ export function parseWorkflowRunNameMetadata(content: string): WorkflowRunNameMe
         if (runNameIsBlockScalar) {
           runNameParts.push(raw.trim());
         } else {
-          const stripped = stripTrailingCommentStateful(raw, runNameQuoteState).trim();
+          const stripped = consumeScalarLine(raw, runNameState, false).trim();
           if (stripped) runNameParts.push(stripped);
         }
         continue;
@@ -465,18 +524,15 @@ export function parseWorkflowRunNameMetadata(content: string): WorkflowRunNameMe
       collectingRunName = false;
     }
 
-    const code = stripTrailingComment(raw);
-    const trimmed = code.trim();
-    if (!trimmed) continue;
-    if (indentOf(code) !== 0) continue;
+    if (!raw.trim() || raw.trimStart().startsWith('#')) continue;
+    if (indentOf(raw) !== 0) continue;
 
-    const nameMatch = /^['"]?name['"]?\s*:\s*(.*)$/u.exec(trimmed);
+    const nameMatch = /^['"]?name['"]?\s*:\s*(.*)$/u.exec(raw);
     if (nameMatch) {
       workflowNameLine = i + 1;
       nameParts.length = 0;
-      nameQuoteState = { inSingle: false, inDouble: false };
-      const rhsRaw = /^['"]?name['"]?\s*:\s*(.*)$/u.exec(raw.trimStart())?.[1] ?? '';
-      const rhs = stripTrailingCommentStateful(rhsRaw, nameQuoteState).trim();
+      nameState = { mode: 'plain' };
+      const rhs = consumeScalarLine(nameMatch[1], nameState, true).trim();
       if (!rhs || YAML_BLOCK_SCALAR_RE.test(rhs)) {
         collectingName = true;
         nameIsBlockScalar = YAML_BLOCK_SCALAR_RE.test(rhs);
@@ -488,14 +544,13 @@ export function parseWorkflowRunNameMetadata(content: string): WorkflowRunNameMe
       continue;
     }
 
-    const runNameMatch = /^['"]?run-name['"]?\s*:\s*(.*)$/u.exec(trimmed);
+    const runNameMatch = /^['"]?run-name['"]?\s*:\s*(.*)$/u.exec(raw);
     if (runNameMatch) {
       hasRunName = true;
       runNameLine = i + 1;
       runNameParts.length = 0;
-      runNameQuoteState = { inSingle: false, inDouble: false };
-      const rhsRaw = /^['"]?run-name['"]?\s*:\s*(.*)$/u.exec(raw.trimStart())?.[1] ?? '';
-      const rhs = stripTrailingCommentStateful(rhsRaw, runNameQuoteState).trim();
+      runNameState = { mode: 'plain' };
+      const rhs = consumeScalarLine(runNameMatch[1], runNameState, true).trim();
       if (!rhs || YAML_BLOCK_SCALAR_RE.test(rhs)) {
         collectingRunName = true;
         runNameIsBlockScalar = YAML_BLOCK_SCALAR_RE.test(rhs);
@@ -578,6 +633,34 @@ function extractGhaExpressions(text: string): string[] {
   return expressions;
 }
 
+function maskNonBracketGhaStrings(expr: string): string {
+  let out = '';
+  let i = 0;
+  while (i < expr.length) {
+    if (expr[i] !== "'") {
+      out += expr[i];
+      i += 1;
+      continue;
+    }
+    const isBracketKey = out.trimEnd().endsWith('[');
+    const start = i;
+    i += 1;
+    while (i < expr.length) {
+      if (expr[i] === "'") {
+        if (expr[i + 1] === "'") {
+          i += 2;
+          continue;
+        }
+        i += 1;
+        break;
+      }
+      i += 1;
+    }
+    out += isBracketKey ? expr.slice(start, i) : "''";
+  }
+  return out;
+}
+
 function runNameReferencesInput(runNameValue: string, inputName: string): boolean {
   const escaped = escapeRegExp(inputName);
   const dotRe = new RegExp(
@@ -585,11 +668,12 @@ function runNameReferencesInput(runNameValue: string, inputName: string): boolea
     'iu',
   );
   const bracketRe = new RegExp(
-    `(?:^|[^A-Za-z0-9_.-])(?:github\\.event\\.)?inputs\\[\\s*['"]${escaped}['"]\\s*\\]`,
+    `(?:^|[^A-Za-z0-9_.-])(?:github\\.event\\.)?inputs\\[\\s*'${escaped}'\\s*\\]`,
     'iu',
   );
   for (const expr of extractGhaExpressions(runNameValue)) {
-    if (dotRe.test(expr) || bracketRe.test(expr)) {
+    const sanitized = maskNonBracketGhaStrings(expr);
+    if (dotRe.test(sanitized) || bracketRe.test(sanitized)) {
       return true;
     }
   }
@@ -1505,7 +1589,9 @@ export function lintWorkflowContent(
     }
   }
 
-  const versionInputs = dispatchInputs.filter((input) => isVersionDispatchInputName(input.name));
+  const versionInputs = dispatchInputs.filter(
+    (input) => input.type !== 'boolean' && isVersionDispatchInputName(input.name),
+  );
   if (versionInputs.length > 0 && !ALLOW_STATIC_RUN_NAME_RE.test(content)) {
     const runNameMeta = parseWorkflowRunNameMetadata(content);
     const dryRunInput = dispatchInputs.find((input) => DRY_RUN_INPUT_NAME_RE.test(input.name));
