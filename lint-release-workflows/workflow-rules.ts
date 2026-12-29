@@ -10,6 +10,7 @@ import {
   type LintFinding,
   type WorkflowDispatchInput,
   type WorkflowLintOptions,
+  type WorkflowRunNameMetadata,
 } from './types.ts';
 
 const OIDC_ACTIONS = new Set([
@@ -53,6 +54,8 @@ const GITHUB_HOSTED_RUNNER_RE = /^(?:ubuntu|macos|windows)(?:-[A-Za-z0-9._-]+)?$
 const SELF_HOSTED_RUNNER_RE = /^(?:self-hosted|spot)$/iu;
 const HANDWRITTEN_PNPM_PACK_RE = /\bpnpm\b[^\n]*\bpack\b/u;
 const DRY_RUN_INPUT_NAME_RE = /^dry[_-]?run$/iu;
+const ALLOW_STATIC_RUN_NAME_RE = /lint-release-workflows\s*:\s*allow-static-run-name\b/iu;
+const GHA_EXPR_RE = /\$\{\{([\s\S]*?)\}\}/gu;
 const MANAGED_RELEASE_INPUT_GUARD_ACTIONS = new Set([
   'sync-public-sdk',
   'sync-insiders-sdk',
@@ -237,6 +240,16 @@ export function parseWorkflowDispatchInputs(content: string): WorkflowDispatchIn
             entry.defaultValue = inlineDefault[1].trim().replace(/^['"]|['"]$/gu, '').trim();
             entry.defaultLine = i + 1;
           }
+          const inlineRequired = /\brequired\s*:\s*([^,}]+)/u.exec(inlineRest);
+          if (inlineRequired) {
+            const reqVal = inlineRequired[1].trim().replace(/^['"]|['"]$/gu, '').trim().toLowerCase();
+            if (reqVal === 'true') entry.required = true;
+            else if (reqVal === 'false') entry.required = false;
+          }
+          const inlineType = /\btype\s*:\s*([^,}]+)/u.exec(inlineRest);
+          if (inlineType) {
+            entry.type = inlineType[1].trim().replace(/^['"]|['"]$/gu, '').trim().toLowerCase();
+          }
         }
         found.push(entry);
       }
@@ -248,17 +261,179 @@ export function parseWorkflowDispatchInputs(content: string): WorkflowDispatchIn
         propIndent = indent;
       }
       if (indent === propIndent) {
+        const current = found[found.length - 1];
         const dm = /^default\s*:\s*(.*)$/u.exec(trimmed);
         if (dm) {
           const val = dm[1].trim().replace(/^['"]|['"]$/gu, '').trim();
-          const current = found[found.length - 1];
           current.defaultValue = val;
           current.defaultLine = i + 1;
+        }
+        const rm = /^required\s*:\s*(.*)$/u.exec(trimmed);
+        if (rm) {
+          const val = rm[1].trim().replace(/^['"]|['"]$/gu, '').trim().toLowerCase();
+          if (val === 'true') current.required = true;
+          else if (val === 'false') current.required = false;
+        }
+        const tm = /^type\s*:\s*(.*)$/u.exec(trimmed);
+        if (tm) {
+          current.type = tm[1].trim().replace(/^['"]|['"]$/gu, '').trim().toLowerCase();
         }
       }
     }
   }
   return found;
+}
+
+function unquoteYamlScalar(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    return trimmed.slice(1, -1).replace(/''/gu, "'");
+  }
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed
+      .slice(1, -1)
+      .replace(/\\(["\\])/gu, '$1');
+  }
+  return trimmed;
+}
+
+/**
+ * Extract top-level `name` and `run-name` (including multi-line block/folded scalars)
+ * from a GitHub Actions workflow file.
+ */
+export function parseWorkflowRunNameMetadata(content: string): WorkflowRunNameMetadata {
+  const lines = content.split(/\r?\n/u);
+  let workflowName = '';
+  let workflowNameLine = 0;
+  let hasRunName = false;
+  let runNameLine = 0;
+  let collectingRunName = false;
+  let runNameIsBlockScalar = false;
+  const runNameParts: string[] = [];
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const raw = lines[i];
+    if (collectingRunName) {
+      if (!raw.trim()) {
+        if (runNameIsBlockScalar) runNameParts.push('');
+        continue;
+      }
+      if (indentOf(raw) > 0) {
+        if (runNameIsBlockScalar) {
+          runNameParts.push(raw.trim());
+        } else {
+          const stripped = stripTrailingComment(raw).trim();
+          if (stripped) runNameParts.push(stripped);
+        }
+        continue;
+      }
+      collectingRunName = false;
+    }
+
+    const code = stripTrailingComment(raw);
+    const trimmed = code.trim();
+    if (!trimmed) continue;
+    if (indentOf(code) !== 0) continue;
+
+    const nameMatch = /^['"]?name['"]?\s*:\s*(.*)$/u.exec(trimmed);
+    if (nameMatch) {
+      workflowName = unquoteYamlScalar(nameMatch[1]);
+      workflowNameLine = i + 1;
+      continue;
+    }
+
+    const runNameMatch = /^['"]?run-name['"]?\s*:\s*(.*)$/u.exec(trimmed);
+    if (runNameMatch) {
+      hasRunName = true;
+      runNameLine = i + 1;
+      runNameParts.length = 0;
+      const rhs = runNameMatch[1].trim();
+      if (!rhs || YAML_BLOCK_SCALAR_RE.test(rhs)) {
+        collectingRunName = true;
+        runNameIsBlockScalar = YAML_BLOCK_SCALAR_RE.test(rhs);
+      } else {
+        runNameParts.push(rhs);
+        collectingRunName = true;
+        runNameIsBlockScalar = false;
+      }
+    }
+  }
+
+  const joined = runNameParts.join(' ').trim();
+  const runNameValue = runNameIsBlockScalar ? joined : unquoteYamlScalar(joined);
+
+  return {
+    workflowName,
+    workflowNameLine,
+    hasRunName,
+    runNameLine,
+    runNameValue,
+  };
+}
+
+function isVersionDispatchInputName(name: string): boolean {
+  return /^(?:.+[_-])?version$/iu.test(name) || /[a-z0-9]Version$/u.test(name);
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+}
+
+function runNameReferencesInput(runNameValue: string, inputName: string): boolean {
+  const escaped = escapeRegExp(inputName);
+  const dotRe = new RegExp(`(?:^|[^A-Za-z0-9_.-])(?:github\\.event\\.)?inputs\\.${escaped}(?=$|[^A-Za-z0-9_-])`, 'u');
+  const bracketRe = new RegExp(
+    `(?:^|[^A-Za-z0-9_.-])(?:github\\.event\\.)?inputs\\[\\s*['"]${escaped}['"]\\s*\\]`,
+    'u',
+  );
+  GHA_EXPR_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = GHA_EXPR_RE.exec(runNameValue)) !== null) {
+    const expr = match[1];
+    if (dotRe.test(expr) || bracketRe.test(expr)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function formatInputRef(name: string): string {
+  return /^[A-Za-z_][A-Za-z0-9_-]*$/u.test(name) ? `inputs.${name}` : `inputs['${name}']`;
+}
+
+function formatDryRunCondition(dryRunInput: WorkflowDispatchInput): string {
+  const ref = formatInputRef(dryRunInput.name);
+  return dryRunInput.type === 'boolean' ? `${ref} == true` : `${ref} == 'true'`;
+}
+
+function buildSuggestedRunName(
+  workflowName: string,
+  relPath: string,
+  versionInputs: readonly WorkflowDispatchInput[],
+  dryRunInput?: WorkflowDispatchInput,
+): string {
+  const label = (workflowName || basename(relPath).replace(/\.ya?ml$/iu, ''))
+    .replace(/\\/gu, '\\\\')
+    .replace(/"/gu, '\\"')
+    .trim();
+  const prioritized = [...versionInputs].sort((a, b) => {
+    const aExact = a.name.toLowerCase() === 'version' ? 0 : 1;
+    const bExact = b.name.toLowerCase() === 'version' ? 0 : 1;
+    return aExact - bExact;
+  });
+  let versionExpr: string;
+  if (prioritized.length === 1) {
+    const [single] = prioritized;
+    const ref = formatInputRef(single.name);
+    versionExpr = single.required === true ? `\${{ ${ref} }}` : `\${{ ${ref} || github.ref_name }}`;
+  } else {
+    const refs = prioritized.slice(0, 3).map((v) => formatInputRef(v.name));
+    versionExpr = `\${{ ${refs.join(' || ')} || github.ref_name }}`;
+  }
+  const dryRunSuffix = dryRunInput
+    ? `\${{ ${formatDryRunCondition(dryRunInput)} && ' (dry-run)' || '' }}`
+    : '';
+  return `run-name: "${label} (${versionExpr})${dryRunSuffix}"`;
 }
 
 interface PullRequestTriggerPaths {
@@ -1131,6 +1306,46 @@ export function lintWorkflowContent(
         rule: 'workflow-dispatch-dry-run-default',
         severity: 'error',
         message: `Workflow "${relPath}" sets workflow_dispatch input "${input.name}" default to true (checked by default); dry-run inputs must default to false (unchecked by default) to prevent accidental no-op runs`,
+      });
+    }
+  }
+
+  const versionInputs = dispatchInputs.filter((input) => isVersionDispatchInputName(input.name));
+  if (versionInputs.length > 0 && !ALLOW_STATIC_RUN_NAME_RE.test(content)) {
+    const runNameMeta = parseWorkflowRunNameMetadata(content);
+    const dryRunInput = dispatchInputs.find((input) => DRY_RUN_INPUT_NAME_RE.test(input.name));
+    const versionNames = versionInputs.map((input) => input.name).join(', ');
+    const suggested = buildSuggestedRunName(
+      runNameMeta.workflowName,
+      relPath,
+      versionInputs,
+      dryRunInput,
+    );
+
+    if (!runNameMeta.hasRunName || !runNameMeta.runNameValue) {
+      findings.push({
+        file: relPath,
+        line: runNameMeta.runNameLine || runNameMeta.workflowNameLine || versionInputs[0].line,
+        rule: 'workflow-dispatch-version-run-name',
+        severity: 'error',
+        message: `Workflow "${relPath}" declares version input(s) [${versionNames}] in workflow_dispatch but omits top-level "run-name", so GitHub Actions shows only the static workflow name without version context. How to fix: add top-level \`${suggested}\` right after "name:" (keep job names stable; add "# lint-release-workflows: allow-static-run-name" only for non-versioned exceptions)`,
+      });
+    } else if (!versionInputs.some((input) => runNameReferencesInput(runNameMeta.runNameValue, input.name))) {
+      findings.push({
+        file: relPath,
+        line: runNameMeta.runNameLine,
+        rule: 'workflow-dispatch-version-run-name',
+        severity: 'error',
+        message: `Workflow "${relPath}" declares version input(s) [${versionNames}] in workflow_dispatch, but top-level "run-name" does not reference any of them inside "\${{ ... }}". How to fix: include the version input in run-name, e.g. \`${suggested}\` (keep job names stable; add "# lint-release-workflows: allow-static-run-name" only for non-versioned exceptions)`,
+      });
+    } else if (dryRunInput && !runNameReferencesInput(runNameMeta.runNameValue, dryRunInput.name)) {
+      const dryRunCond = formatDryRunCondition(dryRunInput);
+      findings.push({
+        file: relPath,
+        line: runNameMeta.runNameLine,
+        rule: 'workflow-dispatch-version-run-name',
+        severity: 'warn',
+        message: `Workflow "${relPath}" declares dry-run input "${dryRunInput.name}", but top-level "run-name" does not indicate dry-run mode. How to fix: append \`\${{ ${dryRunCond} && ' (dry-run)' || '' }}\` to run-name so dry-run executions are distinguishable from real runs`,
       });
     }
   }

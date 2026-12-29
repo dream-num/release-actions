@@ -23,6 +23,7 @@ import {
   parseActionYmlInputs,
   parsePullRequestTriggerPaths,
   parseWorkflowDispatchInputs,
+  parseWorkflowRunNameMetadata,
 } from './workflow-rules.ts';
 
 export {
@@ -41,6 +42,7 @@ export {
   parseActionYmlInputs,
   parsePullRequestTriggerPaths,
   parseWorkflowDispatchInputs,
+  parseWorkflowRunNameMetadata,
 };
 export type {
   ActionInputSpec,
@@ -52,6 +54,7 @@ export type {
   LintSeverity,
   WorkflowDispatchInput,
   WorkflowLintOptions,
+  WorkflowRunNameMetadata,
 } from './types.ts';
 
 export async function lintWorkflowsDirectory({

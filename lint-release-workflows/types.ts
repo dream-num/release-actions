@@ -19,8 +19,18 @@ export interface WorkflowDispatchInput {
   name: string;
   line: number;
   allowPragma: boolean;
+  required?: boolean;
+  type?: string;
   defaultValue?: string;
   defaultLine?: number;
+}
+
+export interface WorkflowRunNameMetadata {
+  workflowName: string;
+  workflowNameLine: number;
+  hasRunName: boolean;
+  runNameLine: number;
+  runNameValue: string;
 }
 
 export interface DefaultBranchTargetOptions {
