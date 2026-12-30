@@ -398,11 +398,16 @@ export async function resolveTrustedReceipt(
   }
 
   const candidateArtifacts = await listMatchingArtifacts();
-  // Multi-unit reusable-workflow orchestrators (e.g. rs-publish.yml) pass both a non-empty `unit`
-  // and a reusable-workflow job name `<caller> / <callee>`. A failure in an unrelated sibling unit
-  // marks the aggregate run `failure`, so scope the completion check to all jobs under `<caller> / `.
+  // Multi-unit reusable-workflow orchestrators pass both a non-empty `unit` and a reusable-workflow
+  // job name `<caller> / <callee>`. A failure in an unrelated sibling reusable unit marks the
+  // aggregate run `failure`, so scope completion to `<caller> / ` plus all top-level non-reusable jobs.
   const reusableUnitSep = publishJob.indexOf(' / ');
-  const reusableUnitPrefix = unit && reusableUnitSep > 0 ? publishJob.slice(0, reusableUnitSep + 3) : '';
+  const reusableUnitCaller = reusableUnitSep > 0 ? publishJob.slice(0, reusableUnitSep).trim() : '';
+  const reusableUnitCallee = reusableUnitSep > 0 ? publishJob.slice(reusableUnitSep + 3).trim() : '';
+  const reusableUnitPrefix =
+    unit && reusableUnitCaller.length > 0 && reusableUnitCallee.length > 0
+      ? publishJob.slice(0, reusableUnitSep + 3)
+      : '';
   const isAcceptableRunConclusion = (run) =>
     run?.status === 'completed' &&
     (run.conclusion === 'success' || (Boolean(reusableUnitPrefix) && run.conclusion === 'failure'));
@@ -496,18 +501,36 @@ export async function resolveTrustedReceipt(
   );
   const job = jobMatches[0];
   if (exact.conclusion !== 'success') {
+    const isCleanJob = (j) =>
+      j.run_attempt === attempt &&
+      j.status === 'completed' &&
+      (j.conclusion === 'success' || j.conclusion === 'skipped');
     const unitJobs = jobs.filter(
       (j) => typeof j?.name === 'string' && j.name.startsWith(reusableUnitPrefix),
     );
-    const failedUnitJobs = unitJobs.filter(
-      (j) =>
-        j.run_attempt !== attempt ||
-        j.status !== 'completed' ||
-        (j.conclusion !== 'success' && j.conclusion !== 'skipped'),
-    );
+    const failedUnitJobs = unitJobs.filter((j) => !isCleanJob(j));
     require(
       failedUnitJobs.length === 0,
       `Source reusable-workflow unit "${reusableUnitPrefix.slice(0, -3)}" has non-successful job(s) in attempt ${attempt}: ${failedUnitJobs.map((j) => `${j.name} (${j.status}/${j.conclusion})`).join(', ')}`,
+    );
+    const topLevelJobs = jobs.filter(
+      (j) => typeof j?.name === 'string' && !j.name.includes(' / '),
+    );
+    const failedTopLevelJobs = topLevelJobs.filter((j) => !isCleanJob(j));
+    require(
+      failedTopLevelJobs.length === 0,
+      `Source run #${runId} has non-successful top-level job(s) in attempt ${attempt}: ${failedTopLevelJobs.map((j) => `${j.name} (${j.status}/${j.conclusion})`).join(', ')}`,
+    );
+    const failedSiblingReusableJobs = jobs.filter(
+      (j) =>
+        typeof j?.name === 'string' &&
+        j.name.includes(' / ') &&
+        !j.name.startsWith(reusableUnitPrefix) &&
+        !isCleanJob(j),
+    );
+    require(
+      failedSiblingReusableJobs.length > 0,
+      `Source run #${runId} failed without an attributable sibling reusable-workflow failure in attempt ${attempt}`,
     );
   }
 
@@ -606,7 +629,9 @@ export async function resolveTrustedReceipt(
 
   const current = verifyRunRecord(await json(base));
   require(
-    current.run_attempt === attempt && current.head_sha === exact.head_sha,
+    current.run_attempt === attempt &&
+      current.head_sha === exact.head_sha &&
+      current.conclusion === exact.conclusion,
     'Source attempt changed during verification',
   );
 

@@ -55,15 +55,19 @@
   1. Queries `GET /repos/{owner}/{repo}/actions/artifacts?name=insider-release-v1-<version>[-<unit>]&per_page=30`
      (paginated, deduplicating repeated IDs across pages).
   2. Verifies repository/owner/workflow identity, checks the candidate run's
-     latest attempt (`completed/success` — or `completed/failure` strictly when
-     both `unit` is set and `publish-job` is a reusable workflow `<caller> / <callee>`
-     whose `<caller> / ` jobs all completed as `success` or `skipped` —
-     `workflow_dispatch`, matching workflow path and allowed ref), downloads
-     and SHA-256-verifies the receipt ZIP once, and confirms `version` and
-     optional `anchor-package`.
+     latest attempt (`completed/success` — or `completed/failure` only when both
+     `unit` is set and `publish-job` uses `<caller> / <callee>` reusable-workflow
+     naming — `workflow_dispatch`, matching workflow path and allowed ref),
+     downloads and SHA-256-verifies the receipt ZIP once, and confirms `version`
+     and optional `anchor-package`.
   3. Verifies the unique successful `publish-job` in the exact attempt
      (paginated `/jobs`) and confirms `artifact.created_at` falls within
-     `[job.started_at, job.completed_at]`.
+     `[job.started_at, job.completed_at]`. When a multi-unit reusable-workflow
+     aggregate run has `conclusion === 'failure'`, also verifies that every job
+     under `<caller> / ` and every top-level non-reusable job (no ` / `) in that
+     attempt completed as `success` or `skipped`, and that at least one sibling
+     reusable-workflow job failed (non-reusable multi-unit `publish-job` names
+     must not include ` / `).
   4. Anti-regression & Anti-TOCTOU: blocks if a newer non-cancelled run for the
      same commit (`head_sha`) failed or is in progress, or if a newer matching
      receipt artifact or identity change appeared during verification.

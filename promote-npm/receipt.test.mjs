@@ -616,152 +616,221 @@ test('resolveTrustedReceipt detects TOCTOU when a newer receipt artifact appears
   );
 });
 
-test('resolveTrustedReceipt accepts a reusable-workflow unit from a failed aggregate run when only sibling units failed, and rejects failures inside the same unit or non-reusable runs', async () => {
-  const pkg = { name: '@univerjs-pro/exchange-node-binding', version: '1.5.0-alpha.0', integrity: hash512('office') };
-  const zip = makeReceiptZip({
-    'insider-receipt.json': JSON.stringify({
-      schema: 1,
-      repo: 'dream-num/univer-rs',
-      runId: 201,
-      attempt: 1,
-      ref: 'refs/heads/main',
-      commit: sha,
-      packages: [pkg],
-    }),
-  });
-  const art = makeArtifact({
+test('resolveTrustedReceipt scopes aggregate run failure to reusable-workflow unit and enforces top-level and anti-regression guards', async () => {
+  const pkg = { name: '@example/unit-b-binding', version: '1.5.0-alpha.0', integrity: hash512('unit-b') };
+  const makeUnitZip = (runId) =>
+    makeReceiptZip({
+      'insider-receipt.json': JSON.stringify({
+        schema: 1,
+        repo: 'dream-num/example-multi-unit',
+        runId,
+        attempt: 1,
+        ref: 'refs/heads/main',
+        commit: sha,
+        packages: [pkg],
+      }),
+    });
+  const zip201 = makeUnitZip(201);
+  const art201 = makeArtifact({
     id: 401,
     runId: 201,
     version: '1.5.0-alpha.0',
-    unit: 'office-binding',
+    unit: 'unit-b',
     headSha: sha,
     createdAt: '2026-12-14T10:03:00Z',
-    zip,
+    zip: zip201,
   });
+  const baseRun = (overrides = {}) =>
+    makeRun({
+      id: 201,
+      repo: 'dream-num/example-multi-unit',
+      workflow: 'publish-all.yml',
+      headSha: sha,
+      conclusion: 'failure',
+      createdAt: '2026-12-14T10:00:00Z',
+      ...overrides,
+    });
+  const baseOpts = {
+    sourceRepo: 'dream-num/example-multi-unit',
+    version: '1.5.0-alpha.0',
+    sourceWorkflow: 'publish-all.yml',
+    publishJob: 'Unit B / publish',
+    unit: 'unit-b',
+  };
 
-  // Case 1: Sibling unit ("Formula Binding / ...") failed; every "Office Binding / ..." job succeeded.
+  // Case 1: Sibling reusable unit ("Unit A / publish") failed; every "Unit B / ..." job (including
+  // nested reusable job & skipped leg) and every top-level non-reusable job succeeded or was skipped.
   const mockSiblingFailure = makeMockGitHub({
-    repo: 'dream-num/univer-rs',
-    workflow: 'rs-publish.yml',
-    runs: [
-      makeRun({
-        id: 201,
-        repo: 'dream-num/univer-rs',
-        workflow: 'rs-publish.yml',
-        headSha: sha,
-        conclusion: 'failure',
-        createdAt: '2026-12-14T10:00:00Z',
-      }),
-    ],
-    artifactsByRun: { 201: [art] },
-    zipsByArtifact: { 401: zip },
+    repo: 'dream-num/example-multi-unit',
+    workflow: 'publish-all.yml',
+    runs: [baseRun()],
+    artifactsByRun: { 201: [art201] },
+    zipsByArtifact: { 401: zip201 },
     jobsByRun: {
       201: [
         { id: 1, name: 'plan', run_attempt: 1, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:00:00Z', completed_at: '2026-12-14T10:00:30Z' },
-        { id: 2, name: 'Formula Binding / publish Formula Binding', run_attempt: 1, status: 'completed', conclusion: 'failure', started_at: '2026-12-14T10:01:00Z', completed_at: '2026-12-14T10:02:00Z' },
-        { id: 3, name: 'Office Binding / authorize release and inspect registry', run_attempt: 1, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:00:35Z', completed_at: '2026-12-14T10:01:00Z' },
-        { id: 4, name: 'Office Binding / publish Office Binding', run_attempt: 1, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:02:00Z', completed_at: '2026-12-14T10:04:00Z' },
-        { id: 5, name: 'Office Binding / release result', run_attempt: 1, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:04:05Z', completed_at: '2026-12-14T10:04:20Z' },
+        { id: 2, name: 'dispatch-downstream', run_attempt: 1, status: 'completed', conclusion: 'skipped', started_at: '2026-12-14T10:04:30Z', completed_at: '2026-12-14T10:04:30Z' },
+        { id: 3, name: 'Unit A / publish', run_attempt: 1, status: 'completed', conclusion: 'failure', started_at: '2026-12-14T10:01:00Z', completed_at: '2026-12-14T10:02:00Z' },
+        { id: 4, name: 'Unit B / prepare', run_attempt: 1, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:00:35Z', completed_at: '2026-12-14T10:01:00Z' },
+        { id: 5, name: 'Unit B / optional-check', run_attempt: 1, status: 'completed', conclusion: 'skipped', started_at: '2026-12-14T10:01:00Z', completed_at: '2026-12-14T10:01:00Z' },
+        { id: 6, name: 'Unit B / linux-build (x64) / build', run_attempt: 1, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:01:05Z', completed_at: '2026-12-14T10:01:50Z' },
+        { id: 7, name: 'Unit B / publish', run_attempt: 1, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:02:00Z', completed_at: '2026-12-14T10:04:00Z' },
+        { id: 8, name: 'Unit B / verify', run_attempt: 1, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:04:05Z', completed_at: '2026-12-14T10:04:20Z' },
       ],
     },
   });
 
-  const resolved = await resolveTrustedReceipt(
-    {
-      sourceRepo: 'dream-num/univer-rs',
-      version: '1.5.0-alpha.0',
-      sourceWorkflow: 'rs-publish.yml',
-      publishJob: 'Office Binding / publish Office Binding',
-      unit: 'office-binding',
-    },
-    { fetcher: mockSiblingFailure.fetcher, now: Date.parse('2026-12-14T12:00:00Z') },
-  );
+  const resolved = await resolveTrustedReceipt(baseOpts, {
+    fetcher: mockSiblingFailure.fetcher,
+    now: Date.parse('2026-12-14T12:00:00Z'),
+  });
   assert.equal(resolved.runId, 201);
   assert.deepEqual(resolved.packages, [pkg]);
 
-  // Case 2: A job inside the SAME reusable-workflow unit ("Office Binding / release result") failed -> must reject.
-  const mockSameUnitFailure = makeMockGitHub({
-    repo: 'dream-num/univer-rs',
-    workflow: 'rs-publish.yml',
-    runs: [
-      makeRun({
-        id: 201,
-        repo: 'dream-num/univer-rs',
-        workflow: 'rs-publish.yml',
-        headSha: sha,
-        conclusion: 'failure',
-        createdAt: '2026-12-14T10:00:00Z',
-      }),
-    ],
-    artifactsByRun: { 201: [art] },
-    zipsByArtifact: { 401: zip },
+  // Case 2: Post-publish or nested job inside the SAME reusable unit failed / cancelled / wrong attempt -> must reject.
+  for (const badJob of [
+    { id: 8, name: 'Unit B / verify', run_attempt: 1, status: 'completed', conclusion: 'failure', started_at: '2026-12-14T10:04:05Z', completed_at: '2026-12-14T10:04:20Z' },
+    { id: 6, name: 'Unit B / linux-build (x64) / build', run_attempt: 1, status: 'completed', conclusion: 'failure', started_at: '2026-12-14T10:01:05Z', completed_at: '2026-12-14T10:01:50Z' },
+    { id: 8, name: 'Unit B / verify', run_attempt: 1, status: 'completed', conclusion: 'cancelled', started_at: '2026-12-14T10:04:05Z', completed_at: '2026-12-14T10:04:20Z' },
+    { id: 8, name: 'Unit B / verify', run_attempt: 2, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:04:05Z', completed_at: '2026-12-14T10:04:20Z' },
+  ]) {
+    const mockBadSameUnit = makeMockGitHub({
+      repo: 'dream-num/example-multi-unit',
+      workflow: 'publish-all.yml',
+      runs: [baseRun()],
+      artifactsByRun: { 201: [art201] },
+      zipsByArtifact: { 401: zip201 },
+      jobsByRun: {
+        201: [
+          { id: 3, name: 'Unit A / publish', run_attempt: 1, status: 'completed', conclusion: 'failure', started_at: '2026-12-14T10:01:00Z', completed_at: '2026-12-14T10:02:00Z' },
+          { id: 7, name: 'Unit B / publish', run_attempt: 1, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:02:00Z', completed_at: '2026-12-14T10:04:00Z' },
+          badJob,
+        ],
+      },
+    });
+    await assert.rejects(
+      resolveTrustedReceipt(baseOpts, { fetcher: mockBadSameUnit.fetcher, now: Date.parse('2026-12-14T12:00:00Z') }),
+      /non-successful job\(s\)/,
+    );
+  }
+
+  // Case 3: Top-level non-reusable gate job failed (including non-reusable workflow whose publish job contains " / ") -> must reject.
+  const mockTopLevelFailure = makeMockGitHub({
+    repo: 'dream-num/example-multi-unit',
+    workflow: 'publish-all.yml',
+    runs: [baseRun()],
+    artifactsByRun: { 201: [art201] },
+    zipsByArtifact: { 401: zip201 },
     jobsByRun: {
       201: [
-        { id: 4, name: 'Office Binding / publish Office Binding', run_attempt: 1, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:02:00Z', completed_at: '2026-12-14T10:04:00Z' },
-        { id: 5, name: 'Office Binding / release result', run_attempt: 1, status: 'completed', conclusion: 'failure', started_at: '2026-12-14T10:04:05Z', completed_at: '2026-12-14T10:04:20Z' },
+        { id: 1, name: 'security-scan', run_attempt: 1, status: 'completed', conclusion: 'failure', started_at: '2026-12-14T10:00:00Z', completed_at: '2026-12-14T10:00:30Z' },
+        { id: 3, name: 'Unit A / publish', run_attempt: 1, status: 'completed', conclusion: 'failure', started_at: '2026-12-14T10:01:00Z', completed_at: '2026-12-14T10:02:00Z' },
+        { id: 7, name: 'Unit B / publish', run_attempt: 1, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:02:00Z', completed_at: '2026-12-14T10:04:00Z' },
       ],
     },
   });
-
   await assert.rejects(
-    resolveTrustedReceipt(
-      {
-        sourceRepo: 'dream-num/univer-rs',
-        version: '1.5.0-alpha.0',
-        sourceWorkflow: 'rs-publish.yml',
-        publishJob: 'Office Binding / publish Office Binding',
-        unit: 'office-binding',
-      },
-      { fetcher: mockSameUnitFailure.fetcher, now: Date.parse('2026-12-14T12:00:00Z') },
-    ),
-    /non-successful job\(s\).*Office Binding \/ release result/,
+    resolveTrustedReceipt(baseOpts, { fetcher: mockTopLevelFailure.fetcher, now: Date.parse('2026-12-14T12:00:00Z') }),
+    /non-successful top-level job\(s\).*security-scan/,
   );
 
-  // Case 3: Non-reusable job name (no " / ") with unit set must still reject run conclusion=failure.
+  // Case 4: Aggregate run failed without any failed sibling reusable-workflow job -> must reject.
+  const mockNoSiblingFailure = makeMockGitHub({
+    repo: 'dream-num/example-multi-unit',
+    workflow: 'publish-all.yml',
+    runs: [baseRun()],
+    artifactsByRun: { 201: [art201] },
+    zipsByArtifact: { 401: zip201 },
+    jobsByRun: {
+      201: [
+        { id: 1, name: 'plan', run_attempt: 1, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:00:00Z', completed_at: '2026-12-14T10:00:30Z' },
+        { id: 7, name: 'Unit B / publish', run_attempt: 1, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:02:00Z', completed_at: '2026-12-14T10:04:00Z' },
+      ],
+    },
+  });
   await assert.rejects(
-    resolveTrustedReceipt(
-      {
-        sourceRepo: 'dream-num/univer-rs',
-        version: '1.5.0-alpha.0',
-        sourceWorkflow: 'rs-publish.yml',
-        publishJob: 'publish',
-        unit: 'office-binding',
-      },
-      { fetcher: mockSiblingFailure.fetcher, now: Date.parse('2026-12-14T12:00:00Z') },
-    ),
+    resolveTrustedReceipt(baseOpts, { fetcher: mockNoSiblingFailure.fetcher, now: Date.parse('2026-12-14T12:00:00Z') }),
+    /without an attributable sibling reusable-workflow failure/,
+  );
+
+  // Case 5: Non-reusable job name (no " / ") or empty unit must still reject aggregate run conclusion=failure.
+  await assert.rejects(
+    resolveTrustedReceipt({ ...baseOpts, publishJob: 'publish' }, {
+      fetcher: mockSiblingFailure.fetcher,
+      now: Date.parse('2026-12-14T12:00:00Z'),
+    }),
+    /Newest release run #201 for version 1\.5\.0-alpha\.0 did not succeed/,
+  );
+  const artNoUnit = makeArtifact({
+    id: 402,
+    runId: 201,
+    version: '1.5.0-alpha.0',
+    unit: '',
+    headSha: sha,
+    createdAt: '2026-12-14T10:03:00Z',
+    zip: zip201,
+  });
+  const mockNoUnit = makeMockGitHub({
+    repo: 'dream-num/example-multi-unit',
+    workflow: 'publish-all.yml',
+    runs: [baseRun()],
+    artifactsByRun: { 201: [artNoUnit] },
+    zipsByArtifact: { 402: zip201 },
+  });
+  await assert.rejects(
+    resolveTrustedReceipt({ ...baseOpts, unit: '' }, {
+      fetcher: mockNoUnit.fetcher,
+      now: Date.parse('2026-12-14T12:00:00Z'),
+    }),
     /Newest release run #201 for version 1\.5\.0-alpha\.0 did not succeed/,
   );
 
-  // Case 4: In-progress aggregate run must still be rejected even for reusable-workflow units.
+  // Case 6: In-progress aggregate run must still be rejected even for reusable-workflow units.
   const mockInProgress = makeMockGitHub({
-    repo: 'dream-num/univer-rs',
-    workflow: 'rs-publish.yml',
-    runs: [
-      makeRun({
-        id: 201,
-        repo: 'dream-num/univer-rs',
-        workflow: 'rs-publish.yml',
-        headSha: sha,
-        status: 'in_progress',
-        conclusion: null,
-        createdAt: '2026-12-14T10:00:00Z',
-      }),
-    ],
-    artifactsByRun: { 201: [art] },
-    zipsByArtifact: { 401: zip },
+    repo: 'dream-num/example-multi-unit',
+    workflow: 'publish-all.yml',
+    runs: [baseRun({ status: 'in_progress', conclusion: null })],
+    artifactsByRun: { 201: [art201] },
+    zipsByArtifact: { 401: zip201 },
   });
-
   await assert.rejects(
-    resolveTrustedReceipt(
-      {
-        sourceRepo: 'dream-num/univer-rs',
-        version: '1.5.0-alpha.0',
-        sourceWorkflow: 'rs-publish.yml',
-        publishJob: 'Office Binding / publish Office Binding',
-        unit: 'office-binding',
-      },
-      { fetcher: mockInProgress.fetcher, now: Date.parse('2026-12-14T12:00:00Z') },
-    ),
+    resolveTrustedReceipt(baseOpts, { fetcher: mockInProgress.fetcher, now: Date.parse('2026-12-14T12:00:00Z') }),
     /did not succeed \(status=in_progress/,
+  );
+
+  // Case 7: Anti-regression — newer run #202 failed inside the SAME unit while older run #201 was green -> must reject without falling back.
+  const zip202 = makeUnitZip(202);
+  const art202 = makeArtifact({
+    id: 403,
+    runId: 202,
+    version: '1.5.0-alpha.0',
+    unit: 'unit-b',
+    headSha: sha,
+    createdAt: '2026-12-14T11:03:00Z',
+    zip: zip202,
+  });
+  const mockAntiRegression = makeMockGitHub({
+    repo: 'dream-num/example-multi-unit',
+    workflow: 'publish-all.yml',
+    runs: [
+      baseRun({ id: 202, conclusion: 'failure', createdAt: '2026-12-14T11:00:00Z' }),
+      baseRun({ id: 201, conclusion: 'success', createdAt: '2026-12-14T10:00:00Z' }),
+    ],
+    artifactsByRun: { 202: [art202], 201: [art201] },
+    zipsByArtifact: { 403: zip202, 401: zip201 },
+    jobsByRun: {
+      202: [
+        { id: 10, name: 'Unit A / publish', run_attempt: 1, status: 'completed', conclusion: 'failure', started_at: '2026-12-14T11:01:00Z', completed_at: '2026-12-14T11:02:00Z' },
+        { id: 11, name: 'Unit B / publish', run_attempt: 1, status: 'completed', conclusion: 'success', started_at: '2026-12-14T11:02:00Z', completed_at: '2026-12-14T11:04:00Z' },
+        { id: 12, name: 'Unit B / verify', run_attempt: 1, status: 'completed', conclusion: 'failure', started_at: '2026-12-14T11:04:05Z', completed_at: '2026-12-14T11:04:20Z' },
+      ],
+      201: [
+        { id: 7, name: 'Unit B / publish', run_attempt: 1, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:02:00Z', completed_at: '2026-12-14T10:04:00Z' },
+      ],
+    },
+  });
+  await assert.rejects(
+    resolveTrustedReceipt(baseOpts, { fetcher: mockAntiRegression.fetcher, now: Date.parse('2026-12-14T12:00:00Z') }),
+    /non-successful job\(s\).*Unit B \/ verify/,
   );
 });
