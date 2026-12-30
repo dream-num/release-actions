@@ -688,11 +688,11 @@ test('resolveTrustedReceipt scopes aggregate run failure to reusable-workflow un
   assert.deepEqual(resolved.packages, [pkg]);
 
   // Case 2: Post-publish or nested job inside the SAME reusable unit failed / cancelled / wrong attempt -> must reject.
-  for (const badJob of [
-    { id: 8, name: 'Unit B / verify', run_attempt: 1, status: 'completed', conclusion: 'failure', started_at: '2026-12-14T10:04:05Z', completed_at: '2026-12-14T10:04:20Z' },
-    { id: 6, name: 'Unit B / linux-build (x64) / build', run_attempt: 1, status: 'completed', conclusion: 'failure', started_at: '2026-12-14T10:01:05Z', completed_at: '2026-12-14T10:01:50Z' },
-    { id: 8, name: 'Unit B / verify', run_attempt: 1, status: 'completed', conclusion: 'cancelled', started_at: '2026-12-14T10:04:05Z', completed_at: '2026-12-14T10:04:20Z' },
-    { id: 8, name: 'Unit B / verify', run_attempt: 2, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:04:05Z', completed_at: '2026-12-14T10:04:20Z' },
+  for (const [badJob, expectedPattern] of [
+    [{ id: 8, name: 'Unit B / verify', run_attempt: 1, status: 'completed', conclusion: 'failure', started_at: '2026-12-14T10:04:05Z', completed_at: '2026-12-14T10:04:20Z' }, /non-successful job\(s\)/],
+    [{ id: 6, name: 'Unit B / linux-build (x64) / build', run_attempt: 1, status: 'completed', conclusion: 'failure', started_at: '2026-12-14T10:01:05Z', completed_at: '2026-12-14T10:01:50Z' }, /non-successful job\(s\)/],
+    [{ id: 8, name: 'Unit B / verify', run_attempt: 1, status: 'completed', conclusion: 'cancelled', started_at: '2026-12-14T10:04:05Z', completed_at: '2026-12-14T10:04:20Z' }, /non-successful job\(s\)/],
+    [{ id: 8, name: 'Unit B / verify', run_attempt: 2, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:04:05Z', completed_at: '2026-12-14T10:04:20Z' }, /malformed or cross-attempt job record/],
   ]) {
     const mockBadSameUnit = makeMockGitHub({
       repo: 'dream-num/example-multi-unit',
@@ -710,7 +710,7 @@ test('resolveTrustedReceipt scopes aggregate run failure to reusable-workflow un
     });
     await assert.rejects(
       resolveTrustedReceipt(baseOpts, { fetcher: mockBadSameUnit.fetcher, now: Date.parse('2026-12-14T12:00:00Z') }),
-      /non-successful job\(s\)/,
+      expectedPattern,
     );
   }
 
