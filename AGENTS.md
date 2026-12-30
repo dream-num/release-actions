@@ -143,9 +143,11 @@
   `bump-npm-versions` and `sync-public-sdk` in public repos,
   `workflow-dispatch-dry-run-default` forbidding `default: true` on `dry_run` /
   `dry-run` / `dryRun` inputs, `agents-md-broken-ref` validating Markdown
-  links, repo paths, and package scripts across all `AGENTS.md` files, and
+  links, repo paths, and package scripts across all `AGENTS.md` files,
   `lint-workflow-trigger-coverage` self-checking that lint workflows cover all
-  required trigger paths when using `on.pull_request.paths`).
+  required trigger paths when using `on.pull_request.paths`, and
+  `no-unauthenticated-github-api` warning on unauthenticated `curl`/`wget`/`fetch`
+  calls to the GitHub REST API inside workflow `run:`/`script:` blocks).
 
 ## Test and review
 Run all unit tests locally with:

@@ -1,6 +1,7 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { PROMOTE_WORKFLOW_FILENAME_RE } from '../_shared/promote-context.mjs';
+import { lintUnauthenticatedGithubApi } from './github-api-auth.ts';
 import { REQUIRED_LINT_TRIGGER_PATHS, REQUIRED_PUBLIC_TRIGGER_PATHS } from './public-repo-files.ts';
 import {
   indentOf,
@@ -1174,6 +1175,8 @@ export function lintWorkflowContent(
       }
     }
   }
+
+  findings.push(...lintUnauthenticatedGithubApi(relPath, lines));
 
   return findings;
 }
