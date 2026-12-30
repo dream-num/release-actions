@@ -109,6 +109,22 @@ function defaultExec(cmd, args, opts = {}) {
   }).trim();
 }
 
+export function createRemoteBranchFromRef(
+  sourceRef,
+  targetBranch,
+  { cwd, env = process.env, exec = defaultExec } = {},
+) {
+  const authEnv = buildGitAuthEnv({ cwd, env, exec });
+  const existing = exec('git', ['ls-remote', '--heads', 'origin', targetBranch], { cwd, env: authEnv });
+  if (existing) {
+    exec('git', ['fetch', 'origin', targetBranch], { cwd, env: authEnv });
+    return { created: false };
+  }
+  exec('git', ['push', 'origin', `${sourceRef}:refs/heads/${targetBranch}`], { cwd, env: authEnv });
+  exec('git', ['fetch', 'origin', targetBranch], { cwd, env: authEnv });
+  return { created: true };
+}
+
 export function mergeTargetBranchIntoWorkingTree(
   targetBranch,
   { branchName = 'HEAD', cwd, env, exec = defaultExec } = {},
@@ -206,6 +222,7 @@ export async function runSync(env = process.env) {
 
   const mainBranch = (env.SYNC_MAIN_BRANCH ?? 'main').trim() || 'main';
   const nextBranch = (env.SYNC_NEXT_BRANCH ?? 'next').trim() || 'next';
+  const manageNextBranch = (env.SYNC_MANAGE_NEXT_BRANCH ?? 'false').trim() === 'true';
   const explicitTargetBranch = (env.SYNC_TARGET_BRANCH ?? '').trim() || undefined;
   const layout = (env.SYNC_LOCKFILE_LAYOUT ?? 'workspace').trim();
   const subdirsGlobRoot = (env.SYNC_SUBDIRS_ROOT ?? 'examples').trim();
@@ -256,6 +273,8 @@ export async function runSync(env = process.env) {
     mainVersion,
     nextVersion,
     nextBranchExists,
+    manageNextBranch,
+    registryMode,
     explicitTargetBranch,
     mainBranch,
     nextBranch,
@@ -272,11 +291,13 @@ export async function runSync(env = process.env) {
   );
 
   const branchName = isInsiderMode ? `chore/verify-insider-${version}` : `chore/public-npm-${version}`;
-  const humanProtection = detectProtectedHumanSyncPr({
-    baseBranch: plan.targetBranch,
-    syncBranch: branchName,
-    env,
-  });
+  const humanProtection = plan.createNextBranch
+    ? { protected: false, prUrl: '', humanCommits: [], hasRemoteBranch: false }
+    : detectProtectedHumanSyncPr({
+        baseBranch: plan.targetBranch,
+        syncBranch: branchName,
+        env,
+      });
   if (humanProtection.protected) {
     console.log(
       `Skipping ${branchName} because open PR ${humanProtection.prUrl} contains human adaptation commit(s).`,
@@ -292,7 +313,7 @@ export async function runSync(env = process.env) {
 
   execGit(['checkout', '-B', branchName, `origin/${plan.baseBranch}`], false, env);
 
-  if (plan.baseBranch !== plan.targetBranch) {
+  if (plan.baseBranch !== plan.targetBranch && !plan.createNextBranch) {
     mergeTargetBranchIntoWorkingTree(plan.targetBranch, { branchName, env });
   }
 
@@ -332,8 +353,9 @@ export async function runSync(env = process.env) {
     runUpdateCommand(updateCommand, { version, env });
   } else {
     if (bumpDeps) {
-      const baseCohortVersions =
-        plan.baseBranch !== plan.targetBranch
+      const baseCohortVersions = plan.createNextBranch
+        ? [mainVersion].filter(Boolean)
+        : plan.baseBranch !== plan.targetBranch
           ? [nextVersion, mainVersion].filter(Boolean)
           : [plan.baseBranch === nextBranch ? nextVersion : mainVersion].filter(Boolean);
       const manifests = execGit(['ls-files', '--', 'package.json', '*/package.json', '*/*/package.json'], true, env)
@@ -384,7 +406,7 @@ export async function runSync(env = process.env) {
   }
 
   const dirty = execGit(['status', '--porcelain'], true, env);
-  if (!dirty && plan.baseBranch === plan.targetBranch) {
+  if (!dirty && (plan.baseBranch === plan.targetBranch || plan.createNextBranch)) {
     console.log(`Target branch ${plan.targetBranch} is already clean on ${registryMode} npm for ${version}.`);
     writeOutputs({
       action: 'noop',
@@ -417,8 +439,15 @@ export async function runSync(env = process.env) {
     ? `chore(release): verify insider candidate ${version}`
     : `chore(release): sync public npm ${version}`;
   const prBody = isInsiderMode
-    ? `Automated Insider candidate verification for \`${version}\` (\`${plan.baseBranch}\` -> \`${plan.targetBranch}\`, reason: \`${plan.reason}\`).\n\n- Uses temporary scoped Insider \`.npmrc\` (\`${INSIDER_NPM_REGISTRY}\`)\n- Refreshes lockfile(s) against Insider candidate packages for pre-promotion CI verification\n- **Do not merge before public promotion** (auto-merge is disabled; for stable versions targeting \`main\`, a red \`merge-gate\` is expected protection against premature merge; superseded and auto-closed by \`chore/public-npm-${version}\` after promotion).`
+    ? `Automated Insider candidate verification for \`${version}\` (\`${plan.baseBranch}\` -> \`${plan.targetBranch}\`, reason: \`${plan.reason}\`).\n\n- Uses temporary scoped Insider \`.npmrc\` (\`${INSIDER_NPM_REGISTRY}\`)\n- Refreshes lockfile(s) against Insider candidate packages for pre-promotion CI verification\n- **Do not merge before public promotion** (auto-merge is disabled; when targeting \`main\`, a red \`merge-gate\` is expected protection against premature merge; superseded and auto-closed by \`chore/public-npm-${version}\` after promotion).`
     : `Automated public npm sync for \`${version}\` (\`${plan.baseBranch}\` -> \`${plan.targetBranch}\`, reason: \`${plan.reason}\`).\n\n- Removes any temporary Insider \`.npmrc\`\n- Refreshes lockfile(s) cleanly from \`https://registry.npmjs.org/\`\n- Enables auto-merge when supported by repository settings; otherwise ready for review once CI passes.`;
+
+  if (plan.createNextBranch) {
+    const { created } = createRemoteBranchFromRef(`origin/${plan.baseBranch}`, plan.targetBranch, { env });
+    if (created) {
+      console.log(`Created ephemeral prerelease branch "${plan.targetBranch}" from origin/${plan.baseBranch}.`);
+    }
+  }
 
   commitAndPushBranch({
     branch: branchName,

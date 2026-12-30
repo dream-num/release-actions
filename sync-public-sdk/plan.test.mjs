@@ -120,3 +120,74 @@ test('planSyncRoute supports single-trunk repos with nextBranch === mainBranch',
     { action: 'sync', baseBranch: 'main', targetBranch: 'main', reason: 'stable-patch-on-main' },
   );
 });
+
+test('planSyncRoute preserves conservative skip when next is absent and manageNextBranch is false', () => {
+  assert.deepEqual(
+    planSyncRoute({
+      version: '1.8.0-alpha.0',
+      mainVersion: '1.7.0',
+      nextBranchExists: false,
+      manageNextBranch: false,
+      registryMode: 'public',
+    }),
+    { action: 'skip', reason: 'no-next-branch' },
+  );
+});
+
+test('planSyncRoute manages ephemeral next lifecycle for insider and public prereleases', () => {
+  // Insider prerelease verifies against main without creating next
+  assert.deepEqual(
+    planSyncRoute({
+      version: '1.8.0-alpha.0',
+      mainVersion: '1.7.0',
+      nextBranchExists: false,
+      manageNextBranch: true,
+      registryMode: 'insider',
+    }),
+    { action: 'sync', baseBranch: 'main', targetBranch: 'main', reason: 'prerelease-insider-on-main' },
+  );
+
+  // Public prerelease creates next from main on cycle start
+  assert.deepEqual(
+    planSyncRoute({
+      version: '1.8.0-alpha.0',
+      mainVersion: '1.7.0',
+      nextBranchExists: false,
+      manageNextBranch: true,
+      registryMode: 'public',
+    }),
+    {
+      action: 'sync',
+      baseBranch: 'main',
+      targetBranch: 'next',
+      createNextBranch: true,
+      reason: 'prerelease-create-next',
+    },
+  );
+
+  // Prerelease older than main is skipped without creating next or tripping stale-next error
+  assert.deepEqual(
+    planSyncRoute({
+      version: '1.7.0-alpha.3',
+      mainVersion: '1.7.0',
+      nextBranchExists: false,
+      manageNextBranch: true,
+      registryMode: 'public',
+    }),
+    { action: 'skip', reason: 'older-than-main' },
+  );
+
+  // Stale next behind main fails closed instead of syncing onto an expired cycle
+  assert.throws(
+    () =>
+      planSyncRoute({
+        version: '1.8.0-alpha.0',
+        mainVersion: '1.7.0',
+        nextVersion: '1.7.0-alpha.2',
+        nextBranchExists: true,
+        manageNextBranch: true,
+        registryMode: 'public',
+      }),
+    /Stale prerelease branch "next" \(1\.7\.0-alpha\.2\) is behind "main" \(1\.7\.0\)/,
+  );
+});

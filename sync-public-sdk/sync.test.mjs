@@ -8,6 +8,7 @@ import test from 'node:test';
 import {
   assertPublicHygiene,
   closeSupersededInsiderPr,
+  createRemoteBranchFromRef,
   mergeTargetBranchIntoWorkingTree,
   runUpdateCommand,
   updateManifestDependencies,
@@ -296,5 +297,33 @@ test('buildGitAuthEnv defaults env to process.env so persist-credentials:false s
   } finally {
     if (prev === undefined) delete process.env.GH_TOKEN;
     else process.env.GH_TOKEN = prev;
+  }
+});
+
+test('createRemoteBranchFromRef creates remote next branch from origin/main and is idempotent', () => {
+  const root = mkdtempSync(join(tmpdir(), 'sync-public-sdk-create-next-'));
+  const remoteDir = join(root, 'remote.git');
+  const workDir = join(root, 'work');
+  try {
+    git(root, ['init', '--bare', remoteDir]);
+    git(root, ['clone', remoteDir, workDir]);
+    git(workDir, ['config', 'user.name', 'Test User']);
+    git(workDir, ['config', 'user.email', 'test@example.com']);
+    git(workDir, ['checkout', '-b', 'main']);
+    writeFileSync(join(workDir, 'README.md'), 'hello\n');
+    git(workDir, ['add', 'README.md']);
+    git(workDir, ['commit', '-m', 'init main']);
+    git(workDir, ['push', '-u', 'origin', 'main']);
+    git(workDir, ['fetch', 'origin', 'main']);
+
+    const mainSha = git(workDir, ['rev-parse', 'origin/main']);
+    const first = createRemoteBranchFromRef('origin/main', 'next', { cwd: workDir, env: { ...process.env, GH_TOKEN: '' } });
+    assert.deepEqual(first, { created: true });
+    assert.equal(git(workDir, ['rev-parse', 'origin/next']), mainSha);
+
+    const second = createRemoteBranchFromRef('origin/main', 'next', { cwd: workDir, env: { ...process.env, GH_TOKEN: '' } });
+    assert.deepEqual(second, { created: false });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

@@ -17,6 +17,10 @@ inputs:
     description: "Prerelease branch name (default: next)"
     required: false
     default: "next"
+  manage-next-branch:
+    description: "Manage ephemeral next branch lifecycle: verify insider prereleases against main without creating next, create next from main on first public prerelease, and fail closed if a stale next branch lags behind main (default: false)"
+    required: false
+    default: "false"
   lockfile-layout:
     description: "Lockfile layout: workspace (single root pnpm-lock.yaml) | per-subdir (independent examples/*/pnpm-lock.yaml)"
     required: false
@@ -75,6 +79,7 @@ runs:
         SYNC_TARGET_BRANCH: ${{ inputs.target-branch }}
         SYNC_MAIN_BRANCH: ${{ inputs.main-branch }}
         SYNC_NEXT_BRANCH: ${{ inputs.next-branch }}
+        SYNC_MANAGE_NEXT_BRANCH: ${{ inputs.manage-next-branch }}
         SYNC_LOCKFILE_LAYOUT: ${{ inputs.lockfile-layout }}
         SYNC_SUBDIRS_ROOT: ${{ inputs.subdirs-root }}
         SYNC_VERSION_MANIFEST: ${{ inputs.version-manifest }}

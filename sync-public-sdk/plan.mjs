@@ -9,6 +9,8 @@ export function parseSemVer(raw) {
 export function planSyncRoute(input) {
   const mainBranch = input.mainBranch ?? 'main';
   const nextBranch = input.nextBranch ?? 'next';
+  const manageNextBranch = Boolean(input.manageNextBranch);
+  const registryMode = input.registryMode ?? 'public';
   const version = parseSemVer(input.version);
   const isPrerelease = version.prerelease.length > 0;
   const mainVersion = input.mainVersion ? parseSemVer(input.mainVersion) : undefined;
@@ -30,8 +32,34 @@ export function planSyncRoute(input) {
   }
 
   if (isPrerelease) {
+    const isDistinctNext = nextBranch !== mainBranch;
+    if (isDistinctNext && mainVersion && compareSemVer(version, mainVersion) < 0) {
+      return { action: 'skip', reason: 'older-than-main' };
+    }
     if (!input.nextBranchExists) {
-      return { action: 'skip', reason: 'no-next-branch' };
+      if (!manageNextBranch) {
+        return { action: 'skip', reason: 'no-next-branch' };
+      }
+      if (registryMode === 'insider') {
+        return {
+          action: 'sync',
+          baseBranch: mainBranch,
+          targetBranch: mainBranch,
+          reason: 'prerelease-insider-on-main',
+        };
+      }
+      return {
+        action: 'sync',
+        baseBranch: mainBranch,
+        targetBranch: nextBranch,
+        createNextBranch: true,
+        reason: 'prerelease-create-next',
+      };
+    }
+    if (isDistinctNext && mainVersion && nextVersion && compareSemVer(mainVersion, nextVersion) > 0) {
+      throw new Error(
+        `Stale prerelease branch "${nextBranch}" (${nextVersion.raw}) is behind "${mainBranch}" (${mainVersion.raw}). Delete "${nextBranch}" before syncing "${version.raw}" so the new prerelease cycle starts cleanly from "${mainBranch}".`,
+      );
     }
     if (nextVersion && compareSemVer(version, nextVersion) < 0) {
       return { action: 'skip', reason: 'older-than-next' };
