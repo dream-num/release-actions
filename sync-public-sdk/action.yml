@@ -3,7 +3,7 @@ description: SemVer-aware downstream sync after public npm promotion (auto-route
 
 inputs:
   mode:
-    description: "Execution mode: sync (default, sync SDK deps and open PR) | cleanup-next (delete graduated ephemeral next branch when its SDK version <= merged stable version)"
+    description: "Execution mode: sync (default, sync SDK deps and open PR) | cleanup-next (zero-checkout safe: delete graduated ephemeral next branch when its prerelease SDK version <= merged stable version and no open PRs target next)"
     required: false
     default: "sync"
   version:
@@ -59,7 +59,7 @@ inputs:
 
 outputs:
   action:
-    description: "Result action: pr | noop | skip"
+    description: "Result action: pr | noop | skip | deleted"
     value: ${{ steps.sync.outputs.action }}
   reason:
     description: "Routing decision reason"

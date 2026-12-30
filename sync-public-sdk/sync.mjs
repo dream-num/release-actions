@@ -1,5 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -109,12 +110,19 @@ function defaultExec(cmd, args, opts = {}) {
   }).trim();
 }
 
-function parseStrictBoolean(raw, name, defaultValue = false) {
+export function parseStrictBoolean(raw, name, defaultValue = false) {
   const normalized = (raw ?? '').trim();
   if (!normalized) return defaultValue;
   if (normalized === 'true') return true;
   if (normalized === 'false') return false;
   throw new Error(`Invalid ${name} "${raw}" (expected "true" or "false")`);
+}
+
+function fetchBranchRef(branch, { cwd, env, exec = defaultExec, depth } = {}) {
+  const args = ['fetch'];
+  if (depth) args.push(`--depth=${depth}`);
+  args.push('origin', `+refs/heads/${branch}:refs/remotes/origin/${branch}`);
+  exec('git', args, { cwd, env });
 }
 
 function remoteBranchExists(branch, { cwd, env = process.env, exec = defaultExec } = {}) {
@@ -134,7 +142,7 @@ export function createRemoteBranchFromRef(
   const authEnv = buildGitAuthEnv({ cwd, env, exec });
   const targetRef = `refs/heads/${targetBranch}`;
   if (remoteBranchExists(targetBranch, { cwd, env, exec })) {
-    exec('git', ['fetch', 'origin', targetBranch], { cwd, env: authEnv });
+    fetchBranchRef(targetBranch, { cwd, env: authEnv, exec });
     return { created: false };
   }
   try {
@@ -143,15 +151,32 @@ export function createRemoteBranchFromRef(
       ['push', `--force-with-lease=${targetRef}:`, 'origin', `${sourceRef}:${targetRef}`],
       { cwd, env: authEnv },
     );
-    exec('git', ['fetch', 'origin', targetBranch], { cwd, env: authEnv });
+    fetchBranchRef(targetBranch, { cwd, env: authEnv, exec });
     return { created: true };
   } catch (pushError) {
     if (remoteBranchExists(targetBranch, { cwd, env, exec })) {
-      exec('git', ['fetch', 'origin', targetBranch], { cwd, env: authEnv });
+      fetchBranchRef(targetBranch, { cwd, env: authEnv, exec });
       return { created: false };
     }
     throw pushError;
   }
+}
+
+function hasGitOrigin(cwd, exec = defaultExec) {
+  try {
+    return Boolean(exec('git', ['remote', 'get-url', 'origin'], { cwd }));
+  } catch {
+    return false;
+  }
+}
+
+function hasOpenPrsTargetingBranch(branch, { repository, cwd, env = process.env, exec = defaultExec } = {}) {
+  const args = ['pr', 'list', '--base', branch, '--state', 'open', '--json', 'url', '--jq', '.[].url'];
+  if (repository) {
+    args.push('--repo', repository);
+  }
+  const out = exec('gh', args, { cwd, env });
+  return Boolean(out && out.trim());
 }
 
 export function cleanupGraduatedNextBranch({
@@ -160,6 +185,8 @@ export function cleanupGraduatedNextBranch({
   nextBranch = 'next',
   versionManifestPath = 'package.json',
   versionPackage = '',
+  repository = '',
+  remoteUrl = '',
   cwd,
   env = process.env,
   exec = defaultExec,
@@ -174,39 +201,78 @@ export function cleanupGraduatedNextBranch({
   if (!versionPackage) {
     throw new Error('version-package is required for mode="cleanup-next" to prevent deleting a newer prerelease branch');
   }
-  if (!remoteBranchExists(nextBranch, { cwd, env, exec })) {
-    return { action: 'noop', reason: 'no-next-branch' };
-  }
-  const authEnv = buildGitAuthEnv({ cwd, env, exec });
-  exec('git', ['fetch', 'origin', nextBranch], { cwd, env: authEnv });
-  const manifestContent = exec('git', ['show', `origin/${nextBranch}:${versionManifestPath}`], {
-    cwd,
-    env: authEnv,
-  });
-  let nextRaw;
+
+  const repoSlug = (repository || env.GITHUB_REPOSITORY || '').trim();
+  let workDir = cwd;
+  let tempDir;
   try {
-    const pkg = JSON.parse(manifestContent);
-    nextRaw = pkg.dependencies?.[versionPackage] ?? pkg.devDependencies?.[versionPackage];
-  } catch {
-    nextRaw = undefined;
+    if (!hasGitOrigin(workDir, exec)) {
+      const originUrl =
+        remoteUrl ||
+        (repoSlug ? `${(env.GITHUB_SERVER_URL || 'https://github.com').replace(/\/+$/u, '')}/${repoSlug}.git` : '');
+      if (!originUrl) {
+        throw new Error(
+          'mode="cleanup-next" requires either a git checkout with remote "origin" or GITHUB_REPOSITORY set',
+        );
+      }
+      tempDir = mkdtempSync(join(tmpdir(), 'sync-public-sdk-cleanup-'));
+      workDir = tempDir;
+      exec('git', ['init', '--quiet'], { cwd: workDir, env });
+      exec('git', ['remote', 'add', 'origin', originUrl], { cwd: workDir, env });
+    }
+
+    if (!remoteBranchExists(nextBranch, { cwd: workDir, env, exec })) {
+      return { action: 'noop', reason: 'no-next-branch' };
+    }
+    const authEnv = buildGitAuthEnv({ cwd: workDir, env, exec });
+    fetchBranchRef(nextBranch, { cwd: workDir, env: authEnv, exec, depth: tempDir ? 1 : undefined });
+    const manifestContent = exec('git', ['show', `origin/${nextBranch}:${versionManifestPath}`], {
+      cwd: workDir,
+      env: authEnv,
+    });
+    let nextRaw;
+    try {
+      const pkg = JSON.parse(manifestContent);
+      nextRaw = pkg.dependencies?.[versionPackage] ?? pkg.devDependencies?.[versionPackage];
+    } catch {
+      nextRaw = undefined;
+    }
+    if (!nextRaw) {
+      throw new Error(
+        `Cannot verify "${versionPackage}" in origin/${nextBranch}:${versionManifestPath}; refusing to delete "${nextBranch}".`,
+      );
+    }
+    const nextVer = parseSemVer(nextRaw);
+    if (nextVer.prerelease.length === 0) {
+      return { action: 'skip', reason: 'next-not-prerelease', nextVersion: nextVer.raw };
+    }
+    if (compareSemVer(nextVer, parsed) > 0) {
+      return { action: 'skip', reason: 'next-is-newer', nextVersion: nextVer.raw };
+    }
+    if (hasOpenPrsTargetingBranch(nextBranch, { repository: repoSlug, cwd: workDir, env, exec })) {
+      return { action: 'skip', reason: 'open-prs-targeting-next', nextVersion: nextVer.raw };
+    }
+
+    const targetRef = `refs/heads/${nextBranch}`;
+    const expectedSha = exec('git', ['rev-parse', `origin/${nextBranch}`], { cwd: workDir, env: authEnv });
+    try {
+      exec(
+        'git',
+        ['push', `--force-with-lease=${targetRef}:${expectedSha}`, 'origin', `:${targetRef}`],
+        { cwd: workDir, env: authEnv },
+      );
+      return { action: 'deleted', reason: 'graduated-next-deleted', nextVersion: nextVer.raw };
+    } catch (deleteError) {
+      if (!remoteBranchExists(nextBranch, { cwd: workDir, env, exec })) {
+        return { action: 'noop', reason: 'no-next-branch' };
+      }
+      throw deleteError;
+    }
+  } finally {
+    if (tempDir) {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   }
-  if (!nextRaw) {
-    throw new Error(
-      `Cannot verify "${versionPackage}" in origin/${nextBranch}:${versionManifestPath}; refusing to delete "${nextBranch}".`,
-    );
-  }
-  const nextVer = parseSemVer(nextRaw);
-  if (compareSemVer(nextVer, parsed) > 0) {
-    return { action: 'skip', reason: 'next-is-newer', nextVersion: nextVer.raw };
-  }
-  const targetRef = `refs/heads/${nextBranch}`;
-  const expectedSha = exec('git', ['rev-parse', `origin/${nextBranch}`], { cwd, env: authEnv });
-  exec(
-    'git',
-    ['push', `--force-with-lease=${targetRef}:${expectedSha}`, 'origin', `:${targetRef}`],
-    { cwd, env: authEnv },
-  );
-  return { action: 'deleted', reason: 'graduated-next-deleted', nextVersion: nextVer.raw };
 }
 
 export function mergeTargetBranchIntoWorkingTree(
@@ -335,6 +401,9 @@ export async function runSync(env = process.env) {
   }
 
   const manageNextBranch = parseStrictBoolean(env.SYNC_MANAGE_NEXT_BRANCH, 'SYNC_MANAGE_NEXT_BRANCH', false);
+  if (manageNextBranch && !versionPackage) {
+    throw new Error('version-package is required when manage-next-branch="true"');
+  }
   const explicitTargetBranch = (env.SYNC_TARGET_BRANCH ?? '').trim() || undefined;
   const layout = (env.SYNC_LOCKFILE_LAYOUT ?? 'workspace').trim();
   const subdirsGlobRoot = (env.SYNC_SUBDIRS_ROOT ?? 'examples').trim();

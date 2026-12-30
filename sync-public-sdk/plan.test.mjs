@@ -221,4 +221,17 @@ test('planSyncRoute manages ephemeral next lifecycle for insider and public prer
       }),
     /manage-next-branch cannot be enabled when next-branch/,
   );
+
+  // Missing resolved versions with existing next fails closed when manageNextBranch is true
+  assert.throws(
+    () =>
+      planSyncRoute({
+        version: '1.8.0-alpha.0',
+        mainVersion: '1.7.0',
+        nextVersion: undefined,
+        nextBranchExists: true,
+        manageNextBranch: true,
+      }),
+    /Cannot verify whether "next" is stale against "main"/,
+  );
 });

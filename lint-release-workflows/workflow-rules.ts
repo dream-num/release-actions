@@ -1030,11 +1030,12 @@ export function lintWorkflowContent(
       const normalizedCreatePr = rawCreatePr.replace(/^['"]|['"]$/gu, '').trim().toLowerCase();
       const rawMode = providedInputs.get('mode')?.value ?? '';
       const normalizedMode = rawMode.replace(/^['"]|['"]$/gu, '').trim().toLowerCase();
+      const isCleanupNextMode = actionName === 'sync-public-sdk' && normalizedMode === 'cleanup-next';
       const requiresPrToken =
-        actionName === 'sync-public-sdk' ? normalizedMode !== 'cleanup-next' : normalizedCreatePr !== 'false';
+        actionName === 'sync-public-sdk' ? !isCleanupNextMode : normalizedCreatePr !== 'false';
+      const tokenInput = providedInputs.get('token');
+      const normalizedToken = tokenInput?.value.replace(/^['"]|['"]$/gu, '').trim() ?? '';
       if (requiresPrToken) {
-        const tokenInput = providedInputs.get('token');
-        const normalizedToken = tokenInput?.value.replace(/^['"]|['"]$/gu, '').trim() ?? '';
         const usesForbiddenToken =
           !tokenInput ||
           !normalizedToken ||
@@ -1046,6 +1047,20 @@ export function lintWorkflowContent(
             rule: 'public-repo-pr-token',
             severity: 'error',
             message: `Public repository workflow "${relPath}" calls dream-num/release-actions/${actionName} without a short-lived App token; mint one via dream-num/release-actions/create-github-app-token@v1 and pass "\${{ steps.<id>.outputs.token }}" to "token"`,
+          });
+        }
+      } else if (isCleanupNextMode) {
+        const usesStaticSecret =
+          !tokenInput ||
+          !normalizedToken ||
+          /\bsecrets\.(?!GITHUB_TOKEN\b)[A-Za-z0-9_]+/iu.test(tokenInput.value);
+        if (usesStaticSecret) {
+          findings.push({
+            file: relPath,
+            line: tokenInput?.line ?? usesLine,
+            rule: 'public-repo-pr-token',
+            severity: 'error',
+            message: `Public repository workflow "${relPath}" calls dream-num/release-actions/sync-public-sdk (mode: cleanup-next) with a static secret; use built-in "\${{ github.token }}" (or a minted App token) instead`,
           });
         }
       }

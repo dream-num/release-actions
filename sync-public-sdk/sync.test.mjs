@@ -11,6 +11,8 @@ import {
   closeSupersededInsiderPr,
   createRemoteBranchFromRef,
   mergeTargetBranchIntoWorkingTree,
+  parseStrictBoolean,
+  runSync,
   runUpdateCommand,
   updateManifestDependencies,
 } from './sync.mjs';
@@ -361,10 +363,19 @@ test('createRemoteBranchFromRef ignores suffix-matching branches and handles con
   }
 });
 
-test('cleanupGraduatedNextBranch deletes graduated next, protects newer next, and skips prereleases', () => {
+test('cleanupGraduatedNextBranch protects unbumped/newer/open-PR next, supports zero-checkout, and handles concurrent delete', () => {
   const root = mkdtempSync(join(tmpdir(), 'sync-public-sdk-cleanup-next-'));
   const remoteDir = join(root, 'remote.git');
   const workDir = join(root, 'work');
+  const nonGitDir = join(root, 'no-checkout');
+  mkdirSync(nonGitDir, { recursive: true });
+  let openPrsOutput = '';
+  const fakeExec = (cmd, args, opts) => {
+    if (cmd === 'gh' && args[0] === 'pr' && args[1] === 'list') {
+      return openPrsOutput;
+    }
+    return execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], ...opts }).trim();
+  };
   try {
     git(root, ['init', '--bare', remoteDir]);
     git(root, ['clone', remoteDir, workDir]);
@@ -373,12 +384,38 @@ test('cleanupGraduatedNextBranch deletes graduated next, protects newer next, an
     git(workDir, ['checkout', '-b', 'main']);
     writeFileSync(
       join(workDir, 'package.json'),
+      JSON.stringify({ name: 'demo', dependencies: { '@univerjs/core': '1.7.0' } }, null, 2) + '\n',
+    );
+    git(workDir, ['add', 'package.json']);
+    git(workDir, ['commit', '-m', 'init stable 1.7.0']);
+    git(workDir, ['push', '-u', 'origin', 'main']);
+    // Newly created next still sitting at stable 1.7.0 before first alpha PR merges
+    git(workDir, ['push', 'origin', 'HEAD:refs/heads/next']);
+
+    // Patch 1.7.1 on main must NOT delete newly-created next still at stable 1.7.0
+    assert.deepEqual(
+      cleanupGraduatedNextBranch({
+        version: '1.7.1',
+        versionManifestPath: 'package.json',
+        versionPackage: '@univerjs/core',
+        cwd: workDir,
+        env: { ...process.env, GH_TOKEN: '' },
+        exec: fakeExec,
+      }),
+      { action: 'skip', reason: 'next-not-prerelease', nextVersion: '1.7.0' },
+    );
+    assert.ok(git(workDir, ['ls-remote', '--heads', 'origin', 'refs/heads/next']));
+
+    // Advance next to prerelease 1.8.0-alpha.0
+    git(workDir, ['checkout', '-b', 'next']);
+    writeFileSync(
+      join(workDir, 'package.json'),
       JSON.stringify({ name: 'demo', dependencies: { '@univerjs/core': '1.8.0-alpha.0' } }, null, 2) + '\n',
     );
     git(workDir, ['add', 'package.json']);
-    git(workDir, ['commit', '-m', 'init']);
-    git(workDir, ['push', '-u', 'origin', 'main']);
+    git(workDir, ['commit', '-m', 'alpha 1.8.0-alpha.0']);
     git(workDir, ['push', 'origin', 'HEAD:refs/heads/next']);
+    git(workDir, ['checkout', 'main']);
 
     // Prerelease version does not delete next
     assert.deepEqual(
@@ -388,6 +425,7 @@ test('cleanupGraduatedNextBranch deletes graduated next, protects newer next, an
         versionPackage: '@univerjs/core',
         cwd: workDir,
         env: { ...process.env, GH_TOKEN: '' },
+        exec: fakeExec,
       }),
       { action: 'skip', reason: 'not-stable' },
     );
@@ -400,12 +438,13 @@ test('cleanupGraduatedNextBranch deletes graduated next, protects newer next, an
         versionPackage: '@univerjs/core',
         cwd: workDir,
         env: { ...process.env, GH_TOKEN: '' },
+        exec: fakeExec,
       }),
       { action: 'skip', reason: 'next-is-newer', nextVersion: '1.8.0-alpha.0' },
     );
-    assert.ok(git(workDir, ['ls-remote', '--heads', 'origin', 'refs/heads/next']));
 
-    // Stable 1.8.0 deletes graduated 1.8.0-alpha.0 next branch
+    // Open PR targeting next prevents deletion even on stable 1.8.0
+    openPrsOutput = 'https://github.com/dream-num/demo/pull/42\n';
     assert.deepEqual(
       cleanupGraduatedNextBranch({
         version: '1.8.0',
@@ -413,6 +452,23 @@ test('cleanupGraduatedNextBranch deletes graduated next, protects newer next, an
         versionPackage: '@univerjs/core',
         cwd: workDir,
         env: { ...process.env, GH_TOKEN: '' },
+        exec: fakeExec,
+      }),
+      { action: 'skip', reason: 'open-prs-targeting-next', nextVersion: '1.8.0-alpha.0' },
+    );
+    assert.ok(git(workDir, ['ls-remote', '--heads', 'origin', 'refs/heads/next']));
+
+    // Once open PRs are closed, zero-checkout mode deletes graduated 1.8.0-alpha.0 next branch
+    openPrsOutput = '';
+    assert.deepEqual(
+      cleanupGraduatedNextBranch({
+        version: '1.8.0',
+        versionManifestPath: 'package.json',
+        versionPackage: '@univerjs/core',
+        remoteUrl: remoteDir,
+        cwd: nonGitDir,
+        env: { ...process.env, GH_TOKEN: '' },
+        exec: fakeExec,
       }),
       { action: 'deleted', reason: 'graduated-next-deleted', nextVersion: '1.8.0-alpha.0' },
     );
@@ -424,12 +480,53 @@ test('cleanupGraduatedNextBranch deletes graduated next, protects newer next, an
         version: '1.8.0',
         versionManifestPath: 'package.json',
         versionPackage: '@univerjs/core',
+        remoteUrl: remoteDir,
+        cwd: nonGitDir,
+        env: { ...process.env, GH_TOKEN: '' },
+        exec: fakeExec,
+      }),
+      { action: 'noop', reason: 'no-next-branch' },
+    );
+
+    // Concurrent delete TOCTOU returns clean noop when branch is already gone
+    git(workDir, ['push', 'origin', 'next:refs/heads/next']);
+    const raceExec = (cmd, args, opts) => {
+      if (cmd === 'gh' && args[0] === 'pr' && args[1] === 'list') return '';
+      if (cmd === 'git' && args[0] === 'push' && args.some((a) => a === ':refs/heads/next')) {
+        // Delete remotely first so the lease-guarded push fails concurrently
+        git(workDir, ['push', 'origin', ':refs/heads/next']);
+      }
+      return execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], ...opts }).trim();
+    };
+    assert.deepEqual(
+      cleanupGraduatedNextBranch({
+        version: '1.8.0',
+        versionManifestPath: 'package.json',
+        versionPackage: '@univerjs/core',
         cwd: workDir,
         env: { ...process.env, GH_TOKEN: '' },
+        exec: raceExec,
       }),
       { action: 'noop', reason: 'no-next-branch' },
     );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('parseStrictBoolean and runSync reject invalid boolean, invalid mode, and manage-next-branch without version-package', async () => {
+  assert.equal(parseStrictBoolean('', 'FLAG', false), false);
+  assert.equal(parseStrictBoolean('true', 'FLAG', false), true);
+  assert.equal(parseStrictBoolean('false', 'FLAG', true), false);
+  assert.throws(() => parseStrictBoolean('True', 'FLAG'), /Invalid FLAG/);
+  assert.throws(() => parseStrictBoolean('yes', 'FLAG'), /Invalid FLAG/);
+
+  await assert.rejects(
+    () => runSync({ SYNC_MODE: 'invalid', SYNC_VERSION: '1.8.0' }),
+    /Invalid SYNC_MODE/,
+  );
+  await assert.rejects(
+    () => runSync({ SYNC_VERSION: '1.8.0-alpha.0', SYNC_MANAGE_NEXT_BRANCH: 'true', SYNC_VERSION_PACKAGE: '' }),
+    /version-package is required when manage-next-branch="true"/,
+  );
 });

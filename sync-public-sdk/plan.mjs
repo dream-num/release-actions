@@ -61,16 +61,17 @@ export function planSyncRoute(input) {
         reason: 'prerelease-create-next',
       };
     }
-    if (
-      manageNextBranch &&
-      isDistinctNext &&
-      mainVersion &&
-      nextVersion &&
-      compareSemVer(mainVersion, nextVersion) > 0
-    ) {
-      throw new Error(
-        `Stale prerelease branch "${nextBranch}" (${nextVersion.raw}) is behind "${mainBranch}" (${mainVersion.raw}). Delete "${nextBranch}" before syncing "${version.raw}" so the new prerelease cycle starts cleanly from "${mainBranch}".`,
-      );
+    if (manageNextBranch && isDistinctNext) {
+      if (!mainVersion || !nextVersion) {
+        throw new Error(
+          `Cannot verify whether "${nextBranch}" is stale against "${mainBranch}" because SDK versions could not be resolved; configure version-manifest and version-package.`,
+        );
+      }
+      if (compareSemVer(mainVersion, nextVersion) > 0) {
+        throw new Error(
+          `Stale prerelease branch "${nextBranch}" (${nextVersion.raw}) is behind "${mainBranch}" (${mainVersion.raw}). Delete "${nextBranch}" before syncing "${version.raw}" so the new prerelease cycle starts cleanly from "${mainBranch}".`,
+        );
+      }
     }
     if (nextVersion && compareSemVer(version, nextVersion) < 0) {
       return { action: 'skip', reason: 'older-than-next' };
