@@ -116,8 +116,10 @@
   attempts, failing fast on 4xx/500/redirects), masks and outputs `token` /
   `expires-at` / `repository`, and revokes the minted token post-job via
   `DELETE /installation/token` (non-fatal warning on failure).
-- `tag-release`: creates and pushes an immutable annotated Git tag at a
-  verified 40-hex commit SHA.
+- `tag-release`: pure Node 24 native `.ts` action that creates and pushes an
+  immutable annotated Git tag at a verified 40-hex commit SHA via GitHub REST
+  API (with symmetric `.github/workflows` Git Tree 403 root-cause diagnostics
+  and concurrent `422` idempotency).
 - `bump-npm-versions`: bumps `package.json` versions either by selected units in
   `.github/release-units.json` (`config` + `inputs`) or across all non-private <!-- lint-release-workflows: ignore-agents-ref -->
   workspace packages to a fixed target SemVer (`version`, auto-discovered from
@@ -165,7 +167,7 @@
 ## Test and review
 Run all unit tests locally with:
 ```bash
-node --test _shared/*.test.mjs create-github-app-token/*.test.mjs emit-release-event/*.test.ts pack-npm-workspace/*.test.ts promote-npm/*.test.mjs finalize-public-promotion/*.test.mjs publish-npm-insider/*.test.mjs bump-npm-versions/*.test.mjs tag-release/*.test.mjs sync-public-sdk/*.test.mjs sync-insiders-sdk/*.test.mjs notify-release/*.test.mjs detect-changed-targets/*.test.mjs lint-release-workflows/*.test.ts scripts/*.test.ts
+node --test _shared/*.test.mjs create-github-app-token/*.test.mjs emit-release-event/*.test.ts pack-npm-workspace/*.test.ts promote-npm/*.test.mjs finalize-public-promotion/*.test.mjs publish-npm-insider/*.test.mjs bump-npm-versions/*.test.mjs tag-release/*.test.ts sync-public-sdk/*.test.mjs sync-insiders-sdk/*.test.mjs notify-release/*.test.mjs detect-changed-targets/*.test.mjs lint-release-workflows/*.test.ts scripts/*.test.ts
 ```
 Do not call a live registry to validate npm behavior. The floating `v1` tag is
 automatically moved to `main` by `.github/workflows/test.yml` (`update-v1-tag`)

@@ -12,11 +12,11 @@ inputs:
     required: false
     default: ''
   remote:
-    description: Git remote name to push the tag to (local git mode only).
+    description: '[DEPRECATED — local git mode only; pass github-token for REST API mode] Git remote name to push the tag to.'
     required: false
     default: origin
   working-directory:
-    description: Repository working directory (local git mode only).
+    description: '[DEPRECATED — local git mode only; pass github-token for REST API mode] Repository working directory.'
     required: false
     default: '.'
   github-token:
@@ -51,4 +51,4 @@ runs:
         TAG_GITHUB_TOKEN: ${{ inputs.github-token }}
         TAG_REPOSITORY: ${{ inputs.repository || github.repository }}
         GITHUB_API_URL: ${{ github.api_url }}
-      run: node "${{ github.action_path }}/tag.mjs"
+      run: node "${{ github.action_path }}/tag.ts"

@@ -488,6 +488,9 @@ export function lintWorkflowContent(
   let currentJobCriticalActionCalls: JobActionCall[] = [];
   let currentJobPromoteSourceRepo = '';
   let currentJobTagReleaseWithoutRepoLines: number[] = [];
+  let currentJobCheckoutLine = 0;
+  let currentJobApiTagReleaseAfterCheckout = false;
+  let currentJobUsesWorkspaceAfterCheckout = false;
 
   const flushJobChecks = (): void => {
     if (currentJobOidcCalls.length > 0) {
@@ -536,6 +539,22 @@ export function lintWorkflowContent(
     }
     currentJobPromoteSourceRepo = '';
     currentJobTagReleaseWithoutRepoLines = [];
+    if (
+      currentJobCheckoutLine > 0 &&
+      currentJobApiTagReleaseAfterCheckout &&
+      !currentJobUsesWorkspaceAfterCheckout
+    ) {
+      findings.push({
+        file: relPath,
+        line: currentJobCheckoutLine,
+        rule: 'tag-release-redundant-checkout',
+        severity: 'warn',
+        message: `Workflow "${relPath}" runs actions/checkout before zero-checkout REST API dream-num/release-actions/tag-release with no subsequent workspace-reading steps; remove the redundant checkout step`,
+      });
+    }
+    currentJobCheckoutLine = 0;
+    currentJobApiTagReleaseAfterCheckout = false;
+    currentJobUsesWorkspaceAfterCheckout = false;
   };
 
   const resetJobState = (): void => {
@@ -717,6 +736,23 @@ export function lintWorkflowContent(
 
     if (LINT_WORKFLOW_ACTION_USES_RE.test(code)) {
       invokesOrgLintAction = true;
+    }
+
+    if (inJobs) {
+      if (/^\s*(?:-\s*)?uses\s*:\s*['"]?actions\/checkout@/u.test(code)) {
+        currentJobCheckoutLine = i + 1;
+        currentJobApiTagReleaseAfterCheckout = false;
+        currentJobUsesWorkspaceAfterCheckout = false;
+      } else if (
+        currentJobCheckoutLine > 0 &&
+        (/^\s*(?:-\s*)?run\s*:/u.test(code) ||
+          (/^\s*(?:-\s*)?uses\s*:/u.test(code) &&
+            !/^\s*(?:-\s*)?uses\s*:\s*['"]?dream-num\/release-actions\/(?:tag-release|notify-release|emit-release-event)@/u.test(
+              code,
+            )))
+      ) {
+        currentJobUsesWorkspaceAfterCheckout = true;
+      }
     }
 
     const usesMatch = RELEASE_ACTIONS_USES_RE.exec(code);
@@ -930,8 +966,10 @@ export function lintWorkflowContent(
           line: tokenInput?.line ?? usesLine,
           rule: 'tag-release-prefer-api-mode',
           severity: 'error',
-          message: `Workflow "${relPath}" calls dream-num/release-actions/tag-release without "github-token"; pass "github-token: \${{ github.token }}" (or a minted App token) to use zero-checkout GitHub REST API mode and avoid git push rejections when the tagged commit touches .github/workflows/*`,
+          message: `Workflow "${relPath}" calls dream-num/release-actions/tag-release without "github-token"; pass "github-token: \${{ github.token }}" (or a minted App token) to use zero-checkout GitHub REST API mode without requiring actions/checkout or local git state`,
         });
+      } else if (currentJobCheckoutLine > 0) {
+        currentJobApiTagReleaseAfterCheckout = true;
       }
       const repoInput = providedInputs.get('repository');
       const normalizedRepo = repoInput?.value.replace(/^['"]|['"]$/gu, '').trim() ?? '';
