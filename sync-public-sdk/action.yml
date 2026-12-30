@@ -54,7 +54,7 @@ inputs:
     required: false
     default: "public"
   token:
-    description: "GitHub token: in mode=sync, use a short-lived App token with contents:write and pull-requests:write (via create-github-app-token@v1 in public repos); in mode=cleanup-next, built-in github.token with contents:write is sufficient"
+    description: "GitHub token: in mode=sync, use a short-lived App token with contents:write and pull-requests:write (via create-github-app-token@v1 in public repos); in mode=cleanup-next, built-in github.token with contents:write and pull-requests:read is sufficient"
     required: true
 
 outputs:

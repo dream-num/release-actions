@@ -118,9 +118,10 @@ export function parseStrictBoolean(raw, name, defaultValue = false) {
   throw new Error(`Invalid ${name} "${raw}" (expected "true" or "false")`);
 }
 
-function fetchBranchRef(branch, { cwd, env, exec = defaultExec, depth } = {}) {
+function fetchBranchRef(branch, { cwd, env, exec = defaultExec, depth, blobless = false } = {}) {
   const args = ['fetch'];
   if (depth) args.push(`--depth=${depth}`);
+  if (blobless) args.push('--filter=blob:none');
   args.push('origin', `+refs/heads/${branch}:refs/remotes/origin/${branch}`);
   exec('git', args, { cwd, env });
 }
@@ -171,7 +172,7 @@ function hasGitOrigin(cwd, exec = defaultExec) {
 }
 
 function hasOpenPrsTargetingBranch(branch, { repository, cwd, env = process.env, exec = defaultExec } = {}) {
-  const args = ['pr', 'list', '--base', branch, '--state', 'open', '--json', 'url', '--jq', '.[].url'];
+  const args = ['pr', 'list', '--base', branch, '--state', 'open', '--limit', '1', '--json', 'url', '--jq', '.[].url'];
   if (repository) {
     args.push('--repo', repository);
   }
@@ -225,7 +226,15 @@ export function cleanupGraduatedNextBranch({
       return { action: 'noop', reason: 'no-next-branch' };
     }
     const authEnv = buildGitAuthEnv({ cwd: workDir, env, exec });
-    fetchBranchRef(nextBranch, { cwd: workDir, env: authEnv, exec, depth: tempDir ? 1 : undefined });
+    const useBlobless = Boolean(tempDir && /^https?:\/\//iu.test(exec('git', ['remote', 'get-url', 'origin'], { cwd: workDir, env })));
+    try {
+      fetchBranchRef(nextBranch, { cwd: workDir, env: authEnv, exec, depth: tempDir ? 1 : undefined, blobless: useBlobless });
+    } catch (fetchError) {
+      if (!remoteBranchExists(nextBranch, { cwd: workDir, env, exec })) {
+        return { action: 'noop', reason: 'no-next-branch' };
+      }
+      throw fetchError;
+    }
     const manifestContent = exec('git', ['show', `origin/${nextBranch}:${versionManifestPath}`], {
       cwd: workDir,
       env: authEnv,

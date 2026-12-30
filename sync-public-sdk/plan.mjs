@@ -38,6 +38,11 @@ export function planSyncRoute(input) {
   }
 
   if (isPrerelease) {
+    if (manageNextBranch && isDistinctNext && !mainVersion) {
+      throw new Error(
+        `Cannot manage ephemeral prerelease branch "${nextBranch}" because "${mainBranch}" SDK version could not be resolved; configure version-manifest and version-package.`,
+      );
+    }
     if (isDistinctNext && mainVersion && compareSemVer(version, mainVersion) < 0) {
       return { action: 'skip', reason: 'older-than-main' };
     }
@@ -62,9 +67,9 @@ export function planSyncRoute(input) {
       };
     }
     if (manageNextBranch && isDistinctNext) {
-      if (!mainVersion || !nextVersion) {
+      if (!nextVersion) {
         throw new Error(
-          `Cannot verify whether "${nextBranch}" is stale against "${mainBranch}" because SDK versions could not be resolved; configure version-manifest and version-package.`,
+          `Cannot verify whether "${nextBranch}" is stale against "${mainBranch}" because "${nextBranch}" SDK version could not be resolved; configure version-manifest and version-package.`,
         );
       }
       if (compareSemVer(mainVersion, nextVersion) > 0) {

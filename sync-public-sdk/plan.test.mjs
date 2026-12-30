@@ -222,7 +222,19 @@ test('planSyncRoute manages ephemeral next lifecycle for insider and public prer
     /manage-next-branch cannot be enabled when next-branch/,
   );
 
-  // Missing resolved versions with existing next fails closed when manageNextBranch is true
+  // Missing resolved mainVersion (even before next exists) or nextVersion fails closed when manageNextBranch is true
+  assert.throws(
+    () =>
+      planSyncRoute({
+        version: '1.8.0-alpha.0',
+        mainVersion: undefined,
+        nextBranchExists: false,
+        manageNextBranch: true,
+        registryMode: 'public',
+      }),
+    /Cannot manage ephemeral prerelease branch "next" because "main" SDK version could not be resolved/,
+  );
+
   assert.throws(
     () =>
       planSyncRoute({
