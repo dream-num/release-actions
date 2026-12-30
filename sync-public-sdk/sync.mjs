@@ -365,6 +365,16 @@ export function updateManifestDependencies(manifestPath, targetVersion, baseCoho
   return changed;
 }
 
+export function buildSyncPrContent({ version, baseBranch, targetBranch, reason, isInsiderMode }) {
+  const title = isInsiderMode
+    ? `chore(release): verify insider candidate ${version}`
+    : `chore(release): sync public npm ${version}`;
+  const body = isInsiderMode
+    ? `**DO NOT MERGE** — Automated Insider candidate CI verification for \`${version}\` (\`${baseBranch}\` -> \`${targetBranch}\`, reason: \`${reason}\`).\n\n- Uses temporary scoped Insider \`.npmrc\` (\`${INSIDER_NPM_REGISTRY}\`)\n- Refreshes lockfile(s) against Insider candidate packages for pre-promotion CI verification only\n- **Never merge this PR** (opened as a Draft PR with auto-merge disabled; contains a temporary internal \`.npmrc\` and is superseded and auto-closed by \`chore/public-npm-${version}\` after public npm promotion).`
+    : `Automated public npm sync for \`${version}\` (\`${baseBranch}\` -> \`${targetBranch}\`, reason: \`${reason}\`).\n\n- Removes any temporary Insider \`.npmrc\`\n- Refreshes lockfile(s) cleanly from \`https://registry.npmjs.org/\`\n- Enables auto-merge when supported by repository settings; otherwise ready for review once CI passes.`;
+  return { title, body };
+}
+
 function writeOutputs(outputs) {
   const outFile = process.env.GITHUB_OUTPUT;
   if (!outFile) return;
@@ -457,7 +467,6 @@ export async function runSync(env = process.env) {
     nextVersion,
     nextBranchExists,
     manageNextBranch,
-    registryMode,
     explicitTargetBranch,
     mainBranch,
     nextBranch,
@@ -618,12 +627,13 @@ export async function runSync(env = process.env) {
     }
   }
 
-  const prTitle = isInsiderMode
-    ? `chore(release): verify insider candidate ${version}`
-    : `chore(release): sync public npm ${version}`;
-  const prBody = isInsiderMode
-    ? `Automated Insider candidate verification for \`${version}\` (\`${plan.baseBranch}\` -> \`${plan.targetBranch}\`, reason: \`${plan.reason}\`).\n\n- Uses temporary scoped Insider \`.npmrc\` (\`${INSIDER_NPM_REGISTRY}\`)\n- Refreshes lockfile(s) against Insider candidate packages for pre-promotion CI verification\n- **Do not merge before public promotion** (auto-merge is disabled; when targeting \`main\`, a red \`merge-gate\` is expected protection against premature merge; superseded and auto-closed by \`chore/public-npm-${version}\` after promotion).`
-    : `Automated public npm sync for \`${version}\` (\`${plan.baseBranch}\` -> \`${plan.targetBranch}\`, reason: \`${plan.reason}\`).\n\n- Removes any temporary Insider \`.npmrc\`\n- Refreshes lockfile(s) cleanly from \`https://registry.npmjs.org/\`\n- Enables auto-merge when supported by repository settings; otherwise ready for review once CI passes.`;
+  const { title: prTitle, body: prBody } = buildSyncPrContent({
+    version,
+    baseBranch: plan.baseBranch,
+    targetBranch: plan.targetBranch,
+    reason: plan.reason,
+    isInsiderMode,
+  });
 
   if (plan.createNextBranch) {
     const { created } = createRemoteBranchFromRef(`origin/${plan.baseBranch}`, plan.targetBranch, { env });
@@ -652,6 +662,7 @@ export async function runSync(env = process.env) {
     head: branchName,
     title: prTitle,
     body: prBody,
+    draft: isInsiderMode,
     env,
   });
 

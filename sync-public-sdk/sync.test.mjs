@@ -7,6 +7,7 @@ import test from 'node:test';
 
 import {
   assertPublicHygiene,
+  buildSyncPrContent,
   cleanupGraduatedNextBranch,
   closeSupersededInsiderPr,
   createRemoteBranchFromRef,
@@ -576,4 +577,29 @@ test('parseStrictBoolean and runSync reject invalid boolean, invalid mode, and m
     () => runSync({ SYNC_VERSION: '1.8.0-alpha.0', SYNC_MANAGE_NEXT_BRANCH: 'true', SYNC_VERSION_PACKAGE: '' }),
     /version-package is required when manage-next-branch="true"/,
   );
+});
+
+test('buildSyncPrContent makes insider verification PRs unambiguously non-mergeable Draft PRs', () => {
+  const insider = buildSyncPrContent({
+    version: '1.8.0-alpha.0',
+    baseBranch: 'main',
+    targetBranch: 'next',
+    reason: 'prerelease-create-next',
+    isInsiderMode: true,
+  });
+  assert.equal(insider.title, 'chore(release): verify insider candidate 1.8.0-alpha.0');
+  assert.match(insider.body, /\*\*DO NOT MERGE\*\*/);
+  assert.match(insider.body, /\*\*Never merge this PR\*\*/);
+  assert.match(insider.body, /Draft PR/);
+  assert.doesNotMatch(insider.body, /before public promotion|premature merge/i);
+
+  const pub = buildSyncPrContent({
+    version: '1.8.0-alpha.0',
+    baseBranch: 'next',
+    targetBranch: 'next',
+    reason: 'prerelease-to-next',
+    isInsiderMode: false,
+  });
+  assert.equal(pub.title, 'chore(release): sync public npm 1.8.0-alpha.0');
+  assert.match(pub.body, /Automated public npm sync/);
 });

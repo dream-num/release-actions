@@ -50,6 +50,37 @@ test('upsertPullRequest creates when absent and edits when already open', () => 
   });
   assert.equal(created, 'https://github.com/org/repo/pull/42');
   assert.equal(createCalls[1][2], 'create');
+  assert.equal(createCalls[1].includes('--draft'), false);
+
+  const draftCalls = [];
+  const createdDraft = upsertPullRequest({
+    base: 'next',
+    head: 'chore/verify-insider-1.8.0-alpha.0',
+    title: 'chore(release): verify insider candidate 1.8.0-alpha.0',
+    body: 'DO NOT MERGE',
+    draft: true,
+    exec: (cmd, args) => {
+      draftCalls.push([cmd, ...args]);
+      if (args[1] === 'list') return '';
+      if (args[1] === 'create') return 'https://github.com/org/repo/pull/43';
+      return '';
+    },
+  });
+  assert.equal(createdDraft, 'https://github.com/org/repo/pull/43');
+  assert.deepEqual(draftCalls[1], [
+    'gh',
+    'pr',
+    'create',
+    '--base',
+    'next',
+    '--head',
+    'chore/verify-insider-1.8.0-alpha.0',
+    '--title',
+    'chore(release): verify insider candidate 1.8.0-alpha.0',
+    '--body',
+    'DO NOT MERGE',
+    '--draft',
+  ]);
 
   const editCalls = [];
   const updated = upsertPullRequest({

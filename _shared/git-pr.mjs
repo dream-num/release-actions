@@ -142,6 +142,7 @@ export function upsertPullRequest({
   head,
   title,
   body,
+  draft = false,
   cwd,
   env,
   exec = defaultExec,
@@ -152,11 +153,9 @@ export function upsertPullRequest({
     { cwd, env },
   );
   if (!prUrl) {
-    prUrl = exec(
-      'gh',
-      ['pr', 'create', '--base', base, '--head', head, '--title', title, '--body', body],
-      { cwd, env },
-    );
+    const createArgs = ['pr', 'create', '--base', base, '--head', head, '--title', title, '--body', body];
+    if (draft) createArgs.push('--draft');
+    prUrl = exec('gh', createArgs, { cwd, env });
   } else {
     exec('gh', ['pr', 'edit', prUrl, '--title', title, '--body', body], { cwd, env });
   }

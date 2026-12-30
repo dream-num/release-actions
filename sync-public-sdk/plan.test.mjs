@@ -148,35 +148,25 @@ test('planSyncRoute preserves conservative skip and legacy dual-branch compatibi
 });
 
 test('planSyncRoute manages ephemeral next lifecycle for insider and public prereleases', () => {
-  // Insider prerelease verifies against main without creating next
-  assert.deepEqual(
-    planSyncRoute({
-      version: '1.8.0-alpha.0',
-      mainVersion: '1.7.0',
-      nextBranchExists: false,
-      manageNextBranch: true,
-      registryMode: 'insider',
-    }),
-    { action: 'sync', baseBranch: 'main', targetBranch: 'main', reason: 'prerelease-insider-on-main' },
-  );
-
-  // Public prerelease creates next from main on cycle start
-  assert.deepEqual(
-    planSyncRoute({
-      version: '1.8.0-alpha.0',
-      mainVersion: '1.7.0',
-      nextBranchExists: false,
-      manageNextBranch: true,
-      registryMode: 'public',
-    }),
-    {
-      action: 'sync',
-      baseBranch: 'main',
-      targetBranch: 'next',
-      createNextBranch: true,
-      reason: 'prerelease-create-next',
-    },
-  );
+  // Both insider and public prereleases create next from main on cycle start
+  for (const registryMode of ['insider', 'public']) {
+    assert.deepEqual(
+      planSyncRoute({
+        version: '1.8.0-alpha.0',
+        mainVersion: '1.7.0',
+        nextBranchExists: false,
+        manageNextBranch: true,
+        registryMode,
+      }),
+      {
+        action: 'sync',
+        baseBranch: 'main',
+        targetBranch: 'next',
+        createNextBranch: true,
+        reason: 'prerelease-create-next',
+      },
+    );
+  }
 
   // Prerelease older than main is skipped even when stale next exists
   assert.deepEqual(

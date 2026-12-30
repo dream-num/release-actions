@@ -22,7 +22,7 @@ inputs:
     required: false
     default: "next"
   manage-next-branch:
-    description: "Opt-in ephemeral next lifecycle: verify insider prereleases against main without creating next, create next from main on first public prerelease, fail closed if stale next lags behind main (pair with mode: cleanup-next on stable merge; default: false)"
+    description: "Opt-in ephemeral next lifecycle: create next from main on first prerelease (insider or public), fail closed if stale next lags behind main (pair with mode: cleanup-next on stable merge; default: false)"
     required: false
     default: "false"
   lockfile-layout:
@@ -50,7 +50,7 @@ inputs:
     required: false
     default: ""
   registry-mode:
-    description: "Registry mode: public (default, strips Insider .npmrc, refreshes from registry.npmjs.org, enables auto-merge) | insider (writes scoped Insider .npmrc, opens verification PR only without auto-merge)"
+    description: "Registry mode: public (default, strips Insider .npmrc, refreshes from registry.npmjs.org, enables auto-merge) | insider (writes scoped Insider .npmrc, opens Draft verification PR only without auto-merge)"
     required: false
     default: "public"
   token:

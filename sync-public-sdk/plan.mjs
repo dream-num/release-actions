@@ -10,7 +10,6 @@ export function planSyncRoute(input) {
   const mainBranch = input.mainBranch ?? 'main';
   const nextBranch = input.nextBranch ?? 'next';
   const manageNextBranch = Boolean(input.manageNextBranch);
-  const registryMode = input.registryMode ?? 'public';
   const isDistinctNext = nextBranch !== mainBranch;
   if (manageNextBranch && !isDistinctNext) {
     throw new Error(
@@ -50,14 +49,6 @@ export function planSyncRoute(input) {
     if (!input.nextBranchExists) {
       if (!isDistinctNext || !manageNextBranch) {
         return { action: 'skip', reason: 'no-next-branch' };
-      }
-      if (registryMode === 'insider') {
-        return {
-          action: 'sync',
-          baseBranch: mainBranch,
-          targetBranch: mainBranch,
-          reason: 'prerelease-insider-on-main',
-        };
       }
       return {
         action: 'sync',
