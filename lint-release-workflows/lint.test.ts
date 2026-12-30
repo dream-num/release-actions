@@ -550,6 +550,49 @@ jobs:
     ),
     [],
   );
+
+  // mode: cleanup-next only deletes a graduated branch and does not open PRs, so github.token is allowed,
+  // while static PAT secrets (e.g. secrets.GH_TOKEN) are still rejected.
+  const makeCleanupWorkflow = (tokenExpr: string) => `
+name: Cleanup Next
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - uses: dream-num/release-actions/sync-public-sdk@v1
+        with:
+          mode: cleanup-next
+          version: "1.8.0"
+          version-package: "@univerjs/core"
+          token: ${tokenExpr}
+`;
+  for (const allowedToken of ['${{ github.token }}', '${{ secrets.GITHUB_TOKEN }}', "${{ secrets['GITHUB_TOKEN'] }}"]) {
+    assert.deepEqual(
+      lintWorkflowContent('.github/workflows/sync-sdk.yml', makeCleanupWorkflow(allowedToken), schemas, {
+        repoPrivate: false,
+      }),
+      [],
+    );
+  }
+  for (const badToken of ['${{ secrets.GH_TOKEN }}', "${{ secrets['GH_TOKEN'] }}", '${{ secrets["PAT"] }}']) {
+    const badCleanupPat = lintWorkflowContent(
+      '.github/workflows/sync-sdk.yml',
+      makeCleanupWorkflow(badToken),
+      schemas,
+      { repoPrivate: false },
+    );
+    assert.ok(
+      badCleanupPat.some((f) => f.rule === 'public-repo-pr-token' && f.severity === 'error'),
+      `Expected mode: cleanup-next with ${badToken} to fail public-repo-pr-token, got: ${JSON.stringify(badCleanupPat)}`,
+    );
+  }
 });
 
 test('lint-release-workflows allows legitimate cross-repo secrets.GH_TOKEN outside PR actions in public repos', async () => {

@@ -7,8 +7,12 @@ import test from 'node:test';
 
 import {
   assertPublicHygiene,
+  cleanupGraduatedNextBranch,
   closeSupersededInsiderPr,
+  createRemoteBranchFromRef,
   mergeTargetBranchIntoWorkingTree,
+  parseStrictBoolean,
+  runSync,
   runUpdateCommand,
   updateManifestDependencies,
 } from './sync.mjs';
@@ -297,4 +301,279 @@ test('buildGitAuthEnv defaults env to process.env so persist-credentials:false s
     if (prev === undefined) delete process.env.GH_TOKEN;
     else process.env.GH_TOKEN = prev;
   }
+});
+
+test('createRemoteBranchFromRef ignores suffix-matching branches and handles concurrent creation atomically', () => {
+  const root = mkdtempSync(join(tmpdir(), 'sync-public-sdk-create-next-'));
+  const remoteDir = join(root, 'remote.git');
+  const workDir = join(root, 'work');
+  const peerDir = join(root, 'peer');
+  try {
+    git(root, ['init', '--bare', remoteDir]);
+    git(root, ['clone', remoteDir, workDir]);
+    git(workDir, ['config', 'user.name', 'Test User']);
+    git(workDir, ['config', 'user.email', 'test@example.com']);
+    git(workDir, ['checkout', '-b', 'main']);
+    writeFileSync(join(workDir, 'README.md'), 'hello\n');
+    git(workDir, ['add', 'README.md']);
+    git(workDir, ['commit', '-m', 'init main']);
+    git(workDir, ['push', '-u', 'origin', 'main']);
+
+    // Create a suffix-matching branch feature/next that must NOT be mistaken for refs/heads/next
+    git(workDir, ['push', 'origin', 'HEAD:refs/heads/feature/next']);
+    git(workDir, ['fetch', 'origin', 'main']);
+
+    const mainSha = git(workDir, ['rev-parse', 'origin/main']);
+    const first = createRemoteBranchFromRef('origin/main', 'next', { cwd: workDir, env: { ...process.env, GH_TOKEN: '' } });
+    assert.deepEqual(first, { created: true });
+    assert.equal(git(workDir, ['rev-parse', 'origin/next']), mainSha);
+
+    const second = createRemoteBranchFromRef('origin/main', 'next', { cwd: workDir, env: { ...process.env, GH_TOKEN: '' } });
+    assert.deepEqual(second, { created: false });
+
+    // Simulate concurrent TOCTOU: peer creates next at a different commit before our atomic push
+    git(root, ['clone', remoteDir, peerDir]);
+    git(peerDir, ['config', 'user.name', 'Peer']);
+    git(peerDir, ['config', 'user.email', 'peer@example.com']);
+    git(peerDir, ['checkout', 'main']);
+    writeFileSync(join(peerDir, 'README.md'), 'peer advance\n');
+    git(peerDir, ['add', 'README.md']);
+    git(peerDir, ['commit', '-m', 'peer commit']);
+    const peerSha = git(peerDir, ['rev-parse', 'HEAD']);
+    git(peerDir, ['push', 'origin', 'HEAD:refs/heads/next-race']);
+
+    // Custom exec simulates ls-remote initially returning empty then push hitting lease failure
+    let lsCalls = 0;
+    const raceResult = createRemoteBranchFromRef('origin/main', 'next-race', {
+      cwd: workDir,
+      env: { ...process.env, GH_TOKEN: '' },
+      exec: (cmd, args, opts) => {
+        if (cmd === 'git' && args[0] === 'ls-remote') {
+          lsCalls += 1;
+          if (lsCalls === 1) return '';
+        }
+        return execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], ...opts }).trim();
+      },
+    });
+    assert.deepEqual(raceResult, { created: false });
+    // Remote next-race must NOT be overwritten by our older origin/main
+    assert.equal(git(workDir, ['rev-parse', 'origin/next-race']), peerSha);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('cleanupGraduatedNextBranch protects unbumped/newer/open-PR next, supports zero-checkout, and handles concurrent delete', () => {
+  const root = mkdtempSync(join(tmpdir(), 'sync-public-sdk-cleanup-next-'));
+  const remoteDir = join(root, 'remote.git');
+  const workDir = join(root, 'work');
+  const nonGitDir = join(root, 'no-checkout');
+  mkdirSync(nonGitDir, { recursive: true });
+  let openPrsOutput = '';
+  const fakeExec = (cmd, args, opts) => {
+    if (cmd === 'gh' && args[0] === 'pr' && args[1] === 'list') {
+      return openPrsOutput;
+    }
+    return execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], ...opts }).trim();
+  };
+  try {
+    git(root, ['init', '--bare', remoteDir]);
+    git(root, ['clone', remoteDir, workDir]);
+    git(workDir, ['config', 'user.name', 'Test User']);
+    git(workDir, ['config', 'user.email', 'test@example.com']);
+    git(workDir, ['checkout', '-b', 'main']);
+    writeFileSync(
+      join(workDir, 'package.json'),
+      JSON.stringify({ name: 'demo', dependencies: { '@univerjs/core': '1.7.0' } }, null, 2) + '\n',
+    );
+    git(workDir, ['add', 'package.json']);
+    git(workDir, ['commit', '-m', 'init stable 1.7.0']);
+    git(workDir, ['push', '-u', 'origin', 'main']);
+    // Newly created next still sitting at stable 1.7.0 before first alpha PR merges
+    git(workDir, ['push', 'origin', 'HEAD:refs/heads/next']);
+
+    // Patch 1.7.1 on main must NOT delete newly-created next still at stable 1.7.0
+    assert.deepEqual(
+      cleanupGraduatedNextBranch({
+        version: '1.7.1',
+        versionManifestPath: 'package.json',
+        versionPackage: '@univerjs/core',
+        cwd: workDir,
+        env: { ...process.env, GH_TOKEN: '' },
+        exec: fakeExec,
+      }),
+      { action: 'skip', reason: 'next-not-prerelease', nextVersion: '1.7.0' },
+    );
+    assert.ok(git(workDir, ['ls-remote', '--heads', 'origin', 'refs/heads/next']));
+
+    // Advance next to prerelease 1.8.0-alpha.0
+    git(workDir, ['checkout', '-b', 'next']);
+    writeFileSync(
+      join(workDir, 'package.json'),
+      JSON.stringify({ name: 'demo', dependencies: { '@univerjs/core': '1.8.0-alpha.0' } }, null, 2) + '\n',
+    );
+    git(workDir, ['add', 'package.json']);
+    git(workDir, ['commit', '-m', 'alpha 1.8.0-alpha.0']);
+    git(workDir, ['push', 'origin', 'HEAD:refs/heads/next']);
+    git(workDir, ['checkout', 'main']);
+
+    // Prerelease version does not delete next
+    assert.deepEqual(
+      cleanupGraduatedNextBranch({
+        version: '1.8.0-alpha.1',
+        versionManifestPath: 'package.json',
+        versionPackage: '@univerjs/core',
+        cwd: workDir,
+        env: { ...process.env, GH_TOKEN: '' },
+        exec: fakeExec,
+      }),
+      { action: 'skip', reason: 'not-stable' },
+    );
+
+    // Patch release 1.7.1 on main must NOT delete newer 1.8.0-alpha.0 next branch
+    assert.deepEqual(
+      cleanupGraduatedNextBranch({
+        version: '1.7.1',
+        versionManifestPath: 'package.json',
+        versionPackage: '@univerjs/core',
+        cwd: workDir,
+        env: { ...process.env, GH_TOKEN: '' },
+        exec: fakeExec,
+      }),
+      { action: 'skip', reason: 'next-is-newer', nextVersion: '1.8.0-alpha.0' },
+    );
+
+    // Open PR targeting next prevents deletion even on stable 1.8.0
+    openPrsOutput = 'https://github.com/dream-num/demo/pull/42\n';
+    assert.deepEqual(
+      cleanupGraduatedNextBranch({
+        version: '1.8.0',
+        versionManifestPath: 'package.json',
+        versionPackage: '@univerjs/core',
+        cwd: workDir,
+        env: { ...process.env, GH_TOKEN: '' },
+        exec: fakeExec,
+      }),
+      { action: 'skip', reason: 'open-prs-targeting-next', nextVersion: '1.8.0-alpha.0' },
+    );
+    assert.ok(git(workDir, ['ls-remote', '--heads', 'origin', 'refs/heads/next']));
+
+    // Once open PRs are closed, zero-checkout mode deletes graduated 1.8.0-alpha.0 next branch
+    openPrsOutput = '';
+    assert.deepEqual(
+      cleanupGraduatedNextBranch({
+        version: '1.8.0',
+        versionManifestPath: 'package.json',
+        versionPackage: '@univerjs/core',
+        remoteUrl: remoteDir,
+        cwd: nonGitDir,
+        env: { ...process.env, GH_TOKEN: '' },
+        exec: fakeExec,
+      }),
+      { action: 'deleted', reason: 'graduated-next-deleted', nextVersion: '1.8.0-alpha.0' },
+    );
+    assert.equal(git(workDir, ['ls-remote', '--heads', 'origin', 'refs/heads/next']), '');
+
+    // Subsequent call is a clean no-op
+    assert.deepEqual(
+      cleanupGraduatedNextBranch({
+        version: '1.8.0',
+        versionManifestPath: 'package.json',
+        versionPackage: '@univerjs/core',
+        remoteUrl: remoteDir,
+        cwd: nonGitDir,
+        env: { ...process.env, GH_TOKEN: '' },
+        exec: fakeExec,
+      }),
+      { action: 'noop', reason: 'no-next-branch' },
+    );
+
+    // Concurrent delete TOCTOU returns clean noop when branch is already gone
+    git(workDir, ['push', 'origin', 'next:refs/heads/next']);
+    const raceExec = (cmd, args, opts) => {
+      if (cmd === 'gh' && args[0] === 'pr' && args[1] === 'list') return '';
+      if (cmd === 'git' && args[0] === 'push' && args.some((a) => a === ':refs/heads/next')) {
+        // Delete remotely first so the lease-guarded push fails concurrently
+        git(workDir, ['push', 'origin', ':refs/heads/next']);
+      }
+      return execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], ...opts }).trim();
+    };
+    assert.deepEqual(
+      cleanupGraduatedNextBranch({
+        version: '1.8.0',
+        versionManifestPath: 'package.json',
+        versionPackage: '@univerjs/core',
+        cwd: workDir,
+        env: { ...process.env, GH_TOKEN: '' },
+        exec: raceExec,
+      }),
+      { action: 'noop', reason: 'no-next-branch' },
+    );
+
+    // Concurrent delete during fetch returns clean noop
+    git(workDir, ['push', 'origin', 'next:refs/heads/next']);
+    const fetchRaceExec = (cmd, args, opts) => {
+      if (cmd === 'git' && args[0] === 'fetch') {
+        git(workDir, ['push', 'origin', ':refs/heads/next']);
+      }
+      return execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], ...opts }).trim();
+    };
+    assert.deepEqual(
+      cleanupGraduatedNextBranch({
+        version: '1.8.0',
+        versionManifestPath: 'package.json',
+        versionPackage: '@univerjs/core',
+        cwd: workDir,
+        env: { ...process.env, GH_TOKEN: '' },
+        exec: fetchRaceExec,
+      }),
+      { action: 'noop', reason: 'no-next-branch' },
+    );
+
+    // Concurrent advance of next between fetch and delete must fail closed (never silently noop)
+    git(workDir, ['push', 'origin', 'next:refs/heads/next']);
+    const advanceRaceExec = (cmd, args, opts) => {
+      if (cmd === 'gh' && args[0] === 'pr' && args[1] === 'list') return '';
+      if (cmd === 'git' && args[0] === 'push' && args.some((a) => a === ':refs/heads/next')) {
+        // Push a new commit to remote next before lease-guarded delete executes
+        git(workDir, ['checkout', 'next']);
+        writeFileSync(join(workDir, 'extra.txt'), 'concurrent advance\n');
+        git(workDir, ['add', 'extra.txt']);
+        git(workDir, ['commit', '-m', 'concurrent next commit']);
+        git(workDir, ['push', 'origin', 'HEAD:refs/heads/next']);
+        git(workDir, ['checkout', 'main']);
+      }
+      return execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], ...opts }).trim();
+    };
+    assert.throws(() =>
+      cleanupGraduatedNextBranch({
+        version: '1.8.0',
+        versionManifestPath: 'package.json',
+        versionPackage: '@univerjs/core',
+        cwd: workDir,
+        env: { ...process.env, GH_TOKEN: '' },
+        exec: advanceRaceExec,
+      }),
+    );
+    assert.ok(git(workDir, ['ls-remote', '--heads', 'origin', 'refs/heads/next']));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('parseStrictBoolean and runSync reject invalid boolean, invalid mode, and manage-next-branch without version-package', async () => {
+  assert.equal(parseStrictBoolean('', 'FLAG', false), false);
+  assert.equal(parseStrictBoolean('true', 'FLAG', false), true);
+  assert.equal(parseStrictBoolean('false', 'FLAG', true), false);
+  assert.throws(() => parseStrictBoolean('True', 'FLAG'), /Invalid FLAG/);
+  assert.throws(() => parseStrictBoolean('yes', 'FLAG'), /Invalid FLAG/);
+
+  await assert.rejects(
+    () => runSync({ SYNC_MODE: 'invalid', SYNC_VERSION: '1.8.0' }),
+    /Invalid SYNC_MODE/,
+  );
+  await assert.rejects(
+    () => runSync({ SYNC_VERSION: '1.8.0-alpha.0', SYNC_MANAGE_NEXT_BRANCH: 'true', SYNC_VERSION_PACKAGE: '' }),
+    /version-package is required when manage-next-branch="true"/,
+  );
 });

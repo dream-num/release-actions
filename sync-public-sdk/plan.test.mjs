@@ -120,3 +120,154 @@ test('planSyncRoute supports single-trunk repos with nextBranch === mainBranch',
     { action: 'sync', baseBranch: 'main', targetBranch: 'main', reason: 'stable-patch-on-main' },
   );
 });
+
+test('planSyncRoute preserves conservative skip and legacy dual-branch compatibility when manageNextBranch is false', () => {
+  assert.deepEqual(
+    planSyncRoute({
+      version: '1.8.0-alpha.0',
+      mainVersion: '1.7.0',
+      nextBranchExists: false,
+      manageNextBranch: false,
+      registryMode: 'public',
+    }),
+    { action: 'skip', reason: 'no-next-branch' },
+  );
+
+  // Legacy persistent next behind main remains compatible when manageNextBranch is false
+  assert.deepEqual(
+    planSyncRoute({
+      version: '1.8.0-alpha.0',
+      mainVersion: '1.7.0',
+      nextVersion: '1.7.0-rc.1',
+      nextBranchExists: true,
+      manageNextBranch: false,
+      registryMode: 'public',
+    }),
+    { action: 'sync', baseBranch: 'next', targetBranch: 'next', reason: 'prerelease-to-next' },
+  );
+});
+
+test('planSyncRoute manages ephemeral next lifecycle for insider and public prereleases', () => {
+  // Insider prerelease verifies against main without creating next
+  assert.deepEqual(
+    planSyncRoute({
+      version: '1.8.0-alpha.0',
+      mainVersion: '1.7.0',
+      nextBranchExists: false,
+      manageNextBranch: true,
+      registryMode: 'insider',
+    }),
+    { action: 'sync', baseBranch: 'main', targetBranch: 'main', reason: 'prerelease-insider-on-main' },
+  );
+
+  // Public prerelease creates next from main on cycle start
+  assert.deepEqual(
+    planSyncRoute({
+      version: '1.8.0-alpha.0',
+      mainVersion: '1.7.0',
+      nextBranchExists: false,
+      manageNextBranch: true,
+      registryMode: 'public',
+    }),
+    {
+      action: 'sync',
+      baseBranch: 'main',
+      targetBranch: 'next',
+      createNextBranch: true,
+      reason: 'prerelease-create-next',
+    },
+  );
+
+  // Prerelease older than main is skipped even when stale next exists
+  assert.deepEqual(
+    planSyncRoute({
+      version: '1.7.0-alpha.3',
+      mainVersion: '1.7.0',
+      nextVersion: '1.7.0-alpha.2',
+      nextBranchExists: true,
+      manageNextBranch: true,
+      registryMode: 'public',
+    }),
+    { action: 'skip', reason: 'older-than-main' },
+  );
+
+  // Stale next behind main fails closed for both public and insider modes when manageNextBranch is true
+  for (const registryMode of ['public', 'insider']) {
+    assert.throws(
+      () =>
+        planSyncRoute({
+          version: '1.8.0-alpha.0',
+          mainVersion: '1.7.0',
+          nextVersion: '1.7.0-alpha.2',
+          nextBranchExists: true,
+          manageNextBranch: true,
+          registryMode,
+        }),
+      /Stale prerelease branch "next" \(1\.7\.0-alpha\.2\) is behind "main" \(1\.7\.0\)/,
+    );
+  }
+
+  // Contradictory manageNextBranch + single-trunk configuration fails closed
+  assert.throws(
+    () =>
+      planSyncRoute({
+        version: '1.8.0-alpha.0',
+        mainBranch: 'main',
+        nextBranch: 'main',
+        mainVersion: '1.7.0',
+        nextVersion: '1.7.0',
+        nextBranchExists: true,
+        manageNextBranch: true,
+      }),
+    /manage-next-branch cannot be enabled when next-branch/,
+  );
+
+  // Missing resolved mainVersion (even before next exists) or nextVersion fails closed when manageNextBranch is true
+  assert.throws(
+    () =>
+      planSyncRoute({
+        version: '1.8.0-alpha.0',
+        mainVersion: undefined,
+        nextBranchExists: false,
+        manageNextBranch: true,
+        registryMode: 'public',
+      }),
+    /Cannot manage ephemeral prerelease branch "next" because "main" SDK version could not be resolved/,
+  );
+
+  assert.throws(
+    () =>
+      planSyncRoute({
+        version: '1.8.0-alpha.0',
+        mainVersion: '1.7.0',
+        nextVersion: undefined,
+        nextBranchExists: true,
+        manageNextBranch: true,
+      }),
+    /Cannot verify whether "next" is stale against "main"/,
+  );
+
+  // Stable releases also fail closed when mainVersion or existing nextVersion cannot be resolved
+  assert.throws(
+    () =>
+      planSyncRoute({
+        version: '1.6.1',
+        mainVersion: undefined,
+        nextBranchExists: false,
+        manageNextBranch: true,
+      }),
+    /Cannot manage ephemeral prerelease branch "next" because "main" SDK version could not be resolved/,
+  );
+
+  assert.throws(
+    () =>
+      planSyncRoute({
+        version: '1.8.0',
+        mainVersion: '1.7.0',
+        nextVersion: undefined,
+        nextBranchExists: true,
+        manageNextBranch: true,
+      }),
+    /Cannot verify whether "next" should graduate to "main"/,
+  );
+});

@@ -2,6 +2,10 @@ name: Sync Public SDK Release
 description: SemVer-aware downstream sync after public npm promotion (auto-routes main/next/graduation, strips Insider .npmrc, refreshes public lockfiles, opens PR with auto-merge)
 
 inputs:
+  mode:
+    description: "Execution mode: sync (default, sync SDK deps and open PR) | cleanup-next (zero-checkout safe: delete graduated ephemeral next branch when its prerelease SDK version <= merged stable version and no open PRs target next)"
+    required: false
+    default: "sync"
   version:
     description: "Promoted public SDK SemVer (e.g. 1.7.0-alpha.1 or 1.7.0)"
     required: true
@@ -17,6 +21,10 @@ inputs:
     description: "Prerelease branch name (default: next)"
     required: false
     default: "next"
+  manage-next-branch:
+    description: "Opt-in ephemeral next lifecycle: verify insider prereleases against main without creating next, create next from main on first public prerelease, fail closed if stale next lags behind main (pair with mode: cleanup-next on stable merge; default: false)"
+    required: false
+    default: "false"
   lockfile-layout:
     description: "Lockfile layout: workspace (single root pnpm-lock.yaml) | per-subdir (independent examples/*/pnpm-lock.yaml)"
     required: false
@@ -46,12 +54,12 @@ inputs:
     required: false
     default: "public"
   token:
-    description: "GitHub token with contents:write and pull-requests:write (use dream-num/release-actions/create-github-app-token@v1 in public repositories so PRs trigger CI)"
+    description: "GitHub token: in mode=sync, use a short-lived App token with contents:write and pull-requests:write (via create-github-app-token@v1 in public repos); in mode=cleanup-next, built-in github.token with contents:write and pull-requests:read is sufficient"
     required: true
 
 outputs:
   action:
-    description: "Result action: pr | noop | skip"
+    description: "Result action: pr | noop | skip | deleted"
     value: ${{ steps.sync.outputs.action }}
   reason:
     description: "Routing decision reason"
@@ -71,10 +79,12 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.token }}
+        SYNC_MODE: ${{ inputs.mode }}
         SYNC_VERSION: ${{ inputs.version }}
         SYNC_TARGET_BRANCH: ${{ inputs.target-branch }}
         SYNC_MAIN_BRANCH: ${{ inputs.main-branch }}
         SYNC_NEXT_BRANCH: ${{ inputs.next-branch }}
+        SYNC_MANAGE_NEXT_BRANCH: ${{ inputs.manage-next-branch }}
         SYNC_LOCKFILE_LAYOUT: ${{ inputs.lockfile-layout }}
         SYNC_SUBDIRS_ROOT: ${{ inputs.subdirs-root }}
         SYNC_VERSION_MANIFEST: ${{ inputs.version-manifest }}

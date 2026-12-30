@@ -140,7 +140,9 @@
   mode (`github-token:`) on `tag-release`, `notify-release-conditional-summary`
   forbidding unconditional static summaries on `status: ${{ job.status }}`,
   and `public-repo-pr-token` enforcing a minted App token for
-  `bump-npm-versions` and `sync-public-sdk` in public repos,
+  `bump-npm-versions` (when `create-pr != "false"`) and `sync-public-sdk`
+  (`mode: sync`) in public repos while allowing built-in `github.token` (still
+  forbidding static secrets) for `sync-public-sdk` `mode: cleanup-next`,
   `workflow-dispatch-dry-run-default` forbidding `default: true` on `dry_run` /
   `dry-run` / `dryRun` inputs, `agents-md-broken-ref` validating Markdown
   links, repo paths, and package scripts across all `AGENTS.md` files,

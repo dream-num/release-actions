@@ -9,6 +9,14 @@ export function parseSemVer(raw) {
 export function planSyncRoute(input) {
   const mainBranch = input.mainBranch ?? 'main';
   const nextBranch = input.nextBranch ?? 'next';
+  const manageNextBranch = Boolean(input.manageNextBranch);
+  const registryMode = input.registryMode ?? 'public';
+  const isDistinctNext = nextBranch !== mainBranch;
+  if (manageNextBranch && !isDistinctNext) {
+    throw new Error(
+      `manage-next-branch cannot be enabled when next-branch ("${nextBranch}") equals main-branch ("${mainBranch}").`,
+    );
+  }
   const version = parseSemVer(input.version);
   const isPrerelease = version.prerelease.length > 0;
   const mainVersion = input.mainVersion ? parseSemVer(input.mainVersion) : undefined;
@@ -16,7 +24,7 @@ export function planSyncRoute(input) {
   const explicit = input.explicitTargetBranch?.trim() || undefined;
 
   if (explicit) {
-    if (isPrerelease && explicit === mainBranch && nextBranch !== mainBranch) {
+    if (isPrerelease && explicit === mainBranch && isDistinctNext) {
       throw new Error(
         `Prerelease version "${version.raw}" cannot target "${mainBranch}"; use "${nextBranch}" instead.`,
       );
@@ -29,9 +37,47 @@ export function planSyncRoute(input) {
     };
   }
 
+  if (manageNextBranch && isDistinctNext && !mainVersion) {
+    throw new Error(
+      `Cannot manage ephemeral prerelease branch "${nextBranch}" because "${mainBranch}" SDK version could not be resolved; configure version-manifest and version-package.`,
+    );
+  }
+
   if (isPrerelease) {
+    if (isDistinctNext && mainVersion && compareSemVer(version, mainVersion) < 0) {
+      return { action: 'skip', reason: 'older-than-main' };
+    }
     if (!input.nextBranchExists) {
-      return { action: 'skip', reason: 'no-next-branch' };
+      if (!isDistinctNext || !manageNextBranch) {
+        return { action: 'skip', reason: 'no-next-branch' };
+      }
+      if (registryMode === 'insider') {
+        return {
+          action: 'sync',
+          baseBranch: mainBranch,
+          targetBranch: mainBranch,
+          reason: 'prerelease-insider-on-main',
+        };
+      }
+      return {
+        action: 'sync',
+        baseBranch: mainBranch,
+        targetBranch: nextBranch,
+        createNextBranch: true,
+        reason: 'prerelease-create-next',
+      };
+    }
+    if (manageNextBranch && isDistinctNext) {
+      if (!nextVersion) {
+        throw new Error(
+          `Cannot verify whether "${nextBranch}" is stale against "${mainBranch}" because "${nextBranch}" SDK version could not be resolved; configure version-manifest and version-package.`,
+        );
+      }
+      if (compareSemVer(mainVersion, nextVersion) > 0) {
+        throw new Error(
+          `Stale prerelease branch "${nextBranch}" (${nextVersion.raw}) is behind "${mainBranch}" (${mainVersion.raw}). Delete "${nextBranch}" before syncing "${version.raw}" so the new prerelease cycle starts cleanly from "${mainBranch}".`,
+        );
+      }
     }
     if (nextVersion && compareSemVer(version, nextVersion) < 0) {
       return { action: 'skip', reason: 'older-than-next' };
@@ -54,6 +100,11 @@ export function planSyncRoute(input) {
       targetBranch: mainBranch,
       reason: 'stable-patch-on-main',
     };
+  }
+  if (manageNextBranch && isDistinctNext && input.nextBranchExists && !nextVersion) {
+    throw new Error(
+      `Cannot verify whether "${nextBranch}" should graduate to "${mainBranch}" because "${nextBranch}" SDK version could not be resolved; configure version-manifest and version-package.`,
+    );
   }
   if (
     input.nextBranchExists &&

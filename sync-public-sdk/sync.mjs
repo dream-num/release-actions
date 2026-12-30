@@ -1,5 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -86,8 +87,7 @@ function execCmd(cmd, args, cwd) {
   }).trim();
 }
 
-function readBranchSdkVersion(ref, versionManifestPath, versionPackage) {
-  const content = execGit(['show', `${ref}:${versionManifestPath}`], true);
+function extractManifestSdkVersion(content, versionPackage) {
   if (!content) return undefined;
   try {
     const pkg = JSON.parse(content);
@@ -99,6 +99,11 @@ function readBranchSdkVersion(ref, versionManifestPath, versionPackage) {
   }
 }
 
+function readBranchSdkVersion(ref, versionManifestPath, versionPackage, env = process.env) {
+  const content = execGit(['show', `${ref}:${versionManifestPath}`], true, env);
+  return extractManifestSdkVersion(content, versionPackage);
+}
+
 const PNPM_LOCKFILE_RE = /(^|\/)pnpm-lock\.yaml$/u;
 
 function defaultExec(cmd, args, opts = {}) {
@@ -107,6 +112,174 @@ function defaultExec(cmd, args, opts = {}) {
     stdio: ['ignore', 'pipe', 'pipe'],
     ...opts,
   }).trim();
+}
+
+export function parseStrictBoolean(raw, name, defaultValue = false) {
+  const normalized = (raw ?? '').trim();
+  if (!normalized) return defaultValue;
+  if (normalized === 'true') return true;
+  if (normalized === 'false') return false;
+  throw new Error(`Invalid ${name} "${raw}" (expected "true" or "false")`);
+}
+
+function fetchBranchRef(branch, { cwd, env, exec = defaultExec, depth, blobless = false } = {}) {
+  const args = ['fetch', '--no-tags'];
+  if (depth) args.push(`--depth=${depth}`);
+  if (blobless) args.push('--filter=blob:none');
+  args.push('origin', `+refs/heads/${branch}:refs/remotes/origin/${branch}`);
+  exec('git', args, { cwd, env });
+}
+
+function remoteBranchExists(branch, { cwd, env = process.env, exec = defaultExec } = {}) {
+  const authEnv = buildGitAuthEnv({ cwd, env, exec });
+  const ref = `refs/heads/${branch}`;
+  const out = exec('git', ['ls-remote', '--heads', 'origin', ref], { cwd, env: authEnv });
+  return out
+    .split(/\r?\n/u)
+    .some((line) => line.trim().endsWith(`\t${ref}`) || line.trim().endsWith(` ${ref}`));
+}
+
+export function createRemoteBranchFromRef(
+  sourceRef,
+  targetBranch,
+  { cwd, env = process.env, exec = defaultExec } = {},
+) {
+  const authEnv = buildGitAuthEnv({ cwd, env, exec });
+  const targetRef = `refs/heads/${targetBranch}`;
+  if (remoteBranchExists(targetBranch, { cwd, env, exec })) {
+    fetchBranchRef(targetBranch, { cwd, env: authEnv, exec });
+    return { created: false };
+  }
+  try {
+    exec(
+      'git',
+      ['push', `--force-with-lease=${targetRef}:`, 'origin', `${sourceRef}:${targetRef}`],
+      { cwd, env: authEnv },
+    );
+    fetchBranchRef(targetBranch, { cwd, env: authEnv, exec });
+    return { created: true };
+  } catch (pushError) {
+    if (remoteBranchExists(targetBranch, { cwd, env, exec })) {
+      fetchBranchRef(targetBranch, { cwd, env: authEnv, exec });
+      return { created: false };
+    }
+    throw pushError;
+  }
+}
+
+function hasGitOrigin(cwd, exec = defaultExec) {
+  try {
+    return Boolean(exec('git', ['remote', 'get-url', 'origin'], { cwd }));
+  } catch {
+    return false;
+  }
+}
+
+function hasOpenPrsTargetingBranch(branch, { repository, cwd, env = process.env, exec = defaultExec } = {}) {
+  const args = ['pr', 'list', '--base', branch, '--state', 'open', '--limit', '1', '--json', 'url', '--jq', '.[].url'];
+  if (repository) {
+    args.push('--repo', repository);
+  }
+  const out = exec('gh', args, { cwd, env });
+  return Boolean(out && out.trim());
+}
+
+export function cleanupGraduatedNextBranch({
+  version,
+  mainBranch = 'main',
+  nextBranch = 'next',
+  versionManifestPath = 'package.json',
+  versionPackage = '',
+  repository = '',
+  remoteUrl = '',
+  cwd,
+  env = process.env,
+  exec = defaultExec,
+}) {
+  const parsed = parseSemVer(version);
+  if (parsed.prerelease.length > 0) {
+    return { action: 'skip', reason: 'not-stable' };
+  }
+  if (nextBranch === mainBranch) {
+    return { action: 'skip', reason: 'single-trunk' };
+  }
+  if (!versionPackage) {
+    throw new Error('version-package is required for mode="cleanup-next" to prevent deleting a newer prerelease branch');
+  }
+
+  const repoSlug = (repository || env.GITHUB_REPOSITORY || '').trim();
+  let workDir = cwd;
+  let tempDir;
+  try {
+    if (!hasGitOrigin(workDir, exec)) {
+      const originUrl =
+        remoteUrl ||
+        (repoSlug ? `${(env.GITHUB_SERVER_URL || 'https://github.com').replace(/\/+$/u, '')}/${repoSlug}.git` : '');
+      if (!originUrl) {
+        throw new Error(
+          'mode="cleanup-next" requires either a git checkout with remote "origin" or GITHUB_REPOSITORY set',
+        );
+      }
+      tempDir = mkdtempSync(join(tmpdir(), 'sync-public-sdk-cleanup-'));
+      workDir = tempDir;
+      exec('git', ['init', '--quiet'], { cwd: workDir, env });
+      exec('git', ['remote', 'add', 'origin', originUrl], { cwd: workDir, env });
+    }
+
+    if (!remoteBranchExists(nextBranch, { cwd: workDir, env, exec })) {
+      return { action: 'noop', reason: 'no-next-branch' };
+    }
+    const authEnv = buildGitAuthEnv({ cwd: workDir, env, exec });
+    const useBlobless = Boolean(tempDir && /^https?:\/\//iu.test(exec('git', ['remote', 'get-url', 'origin'], { cwd: workDir, env })));
+    try {
+      fetchBranchRef(nextBranch, { cwd: workDir, env: authEnv, exec, depth: tempDir ? 1 : undefined, blobless: useBlobless });
+    } catch (fetchError) {
+      if (!remoteBranchExists(nextBranch, { cwd: workDir, env, exec })) {
+        return { action: 'noop', reason: 'no-next-branch' };
+      }
+      throw fetchError;
+    }
+    const manifestContent = exec('git', ['show', `origin/${nextBranch}:${versionManifestPath}`], {
+      cwd: workDir,
+      env: authEnv,
+    });
+    const nextRaw = extractManifestSdkVersion(manifestContent, versionPackage);
+    if (!nextRaw) {
+      throw new Error(
+        `Cannot verify "${versionPackage}" in origin/${nextBranch}:${versionManifestPath}; refusing to delete "${nextBranch}".`,
+      );
+    }
+    const nextVer = parseSemVer(nextRaw);
+    if (nextVer.prerelease.length === 0) {
+      return { action: 'skip', reason: 'next-not-prerelease', nextVersion: nextVer.raw };
+    }
+    if (compareSemVer(nextVer, parsed) > 0) {
+      return { action: 'skip', reason: 'next-is-newer', nextVersion: nextVer.raw };
+    }
+    if (hasOpenPrsTargetingBranch(nextBranch, { repository: repoSlug, cwd: workDir, env, exec })) {
+      return { action: 'skip', reason: 'open-prs-targeting-next', nextVersion: nextVer.raw };
+    }
+
+    const targetRef = `refs/heads/${nextBranch}`;
+    const expectedSha = exec('git', ['rev-parse', `origin/${nextBranch}`], { cwd: workDir, env: authEnv });
+    try {
+      exec(
+        'git',
+        ['push', `--force-with-lease=${targetRef}:${expectedSha}`, 'origin', `:${targetRef}`],
+        { cwd: workDir, env: authEnv },
+      );
+      return { action: 'deleted', reason: 'graduated-next-deleted', nextVersion: nextVer.raw };
+    } catch (deleteError) {
+      if (!remoteBranchExists(nextBranch, { cwd: workDir, env, exec })) {
+        return { action: 'noop', reason: 'no-next-branch' };
+      }
+      throw deleteError;
+    }
+  } finally {
+    if (tempDir) {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  }
 }
 
 export function mergeTargetBranchIntoWorkingTree(
@@ -200,18 +373,48 @@ function writeOutputs(outputs) {
 }
 
 export async function runSync(env = process.env) {
+  const mode = (env.SYNC_MODE ?? 'sync').trim() || 'sync';
+  if (!['sync', 'cleanup-next'].includes(mode)) {
+    throw new Error(`Invalid SYNC_MODE "${mode}" (expected "sync" or "cleanup-next")`);
+  }
   const rawVersion = (env.SYNC_VERSION ?? '').trim();
   if (!rawVersion) throw new Error('SYNC_VERSION is required');
   const version = parseSemVer(rawVersion).raw;
 
   const mainBranch = (env.SYNC_MAIN_BRANCH ?? 'main').trim() || 'main';
   const nextBranch = (env.SYNC_NEXT_BRANCH ?? 'next').trim() || 'next';
+  const versionManifestPath = (env.SYNC_VERSION_MANIFEST ?? 'package.json').trim();
+  const versionPackage = (env.SYNC_VERSION_PACKAGE ?? '').trim();
+
+  if (mode === 'cleanup-next') {
+    const result = cleanupGraduatedNextBranch({
+      version,
+      mainBranch,
+      nextBranch,
+      versionManifestPath,
+      versionPackage,
+      env,
+    });
+    console.log(
+      `Cleanup next for ${version}: action=${result.action} reason=${result.reason}${result.nextVersion ? ` (next=${result.nextVersion})` : ''}`,
+    );
+    writeOutputs({
+      action: result.action,
+      reason: result.reason,
+      pr_url: '',
+      target_branch: nextBranch,
+    });
+    return;
+  }
+
+  const manageNextBranch = parseStrictBoolean(env.SYNC_MANAGE_NEXT_BRANCH, 'SYNC_MANAGE_NEXT_BRANCH', false);
+  if (manageNextBranch && !versionPackage) {
+    throw new Error('version-package is required when manage-next-branch="true"');
+  }
   const explicitTargetBranch = (env.SYNC_TARGET_BRANCH ?? '').trim() || undefined;
   const layout = (env.SYNC_LOCKFILE_LAYOUT ?? 'workspace').trim();
   const subdirsGlobRoot = (env.SYNC_SUBDIRS_ROOT ?? 'examples').trim();
-  const versionManifestPath = (env.SYNC_VERSION_MANIFEST ?? 'package.json').trim();
-  const versionPackage = (env.SYNC_VERSION_PACKAGE ?? '').trim();
-  const bumpDeps = (env.SYNC_BUMP_UNIVER_DEPS ?? 'false').trim() === 'true';
+  const bumpDeps = parseStrictBoolean(env.SYNC_BUMP_UNIVER_DEPS, 'SYNC_BUMP_UNIVER_DEPS', false);
   const updateCommand = (env.SYNC_UPDATE_COMMAND ?? '').trim();
   const registryMode = (env.SYNC_REGISTRY_MODE ?? 'public').trim() || 'public';
   if (!['public', 'insider'].includes(registryMode)) {
@@ -227,15 +430,12 @@ export async function runSync(env = process.env) {
 
   execGit(['fetch', 'origin', mainBranch], false, env);
   const nextBranchExists =
-    nextBranch === mainBranch
-      ? true
-      : Boolean(execGit(['ls-remote', '--heads', 'origin', nextBranch], true, env));
+    nextBranch === mainBranch ? true : remoteBranchExists(nextBranch, { env });
   if (nextBranchExists && nextBranch !== mainBranch) {
     execGit(['fetch', 'origin', nextBranch], false, env);
   }
   if (explicitTargetBranch && explicitTargetBranch !== mainBranch && explicitTargetBranch !== nextBranch) {
-    const explicitExists = Boolean(execGit(['ls-remote', '--heads', 'origin', explicitTargetBranch], true, env));
-    if (!explicitExists) {
+    if (!remoteBranchExists(explicitTargetBranch, { env })) {
       throw new Error(`Explicit target branch "${explicitTargetBranch}" does not exist on origin`);
     }
     execGit(['fetch', 'origin', explicitTargetBranch], false, env);
@@ -256,6 +456,8 @@ export async function runSync(env = process.env) {
     mainVersion,
     nextVersion,
     nextBranchExists,
+    manageNextBranch,
+    registryMode,
     explicitTargetBranch,
     mainBranch,
     nextBranch,
@@ -272,11 +474,13 @@ export async function runSync(env = process.env) {
   );
 
   const branchName = isInsiderMode ? `chore/verify-insider-${version}` : `chore/public-npm-${version}`;
-  const humanProtection = detectProtectedHumanSyncPr({
-    baseBranch: plan.targetBranch,
-    syncBranch: branchName,
-    env,
-  });
+  const humanProtection = plan.createNextBranch
+    ? { protected: false, prUrl: '', humanCommits: [], hasRemoteBranch: false }
+    : detectProtectedHumanSyncPr({
+        baseBranch: plan.targetBranch,
+        syncBranch: branchName,
+        env,
+      });
   if (humanProtection.protected) {
     console.log(
       `Skipping ${branchName} because open PR ${humanProtection.prUrl} contains human adaptation commit(s).`,
@@ -292,7 +496,7 @@ export async function runSync(env = process.env) {
 
   execGit(['checkout', '-B', branchName, `origin/${plan.baseBranch}`], false, env);
 
-  if (plan.baseBranch !== plan.targetBranch) {
+  if (plan.baseBranch !== plan.targetBranch && !plan.createNextBranch) {
     mergeTargetBranchIntoWorkingTree(plan.targetBranch, { branchName, env });
   }
 
@@ -332,8 +536,9 @@ export async function runSync(env = process.env) {
     runUpdateCommand(updateCommand, { version, env });
   } else {
     if (bumpDeps) {
-      const baseCohortVersions =
-        plan.baseBranch !== plan.targetBranch
+      const baseCohortVersions = plan.createNextBranch
+        ? [mainVersion].filter(Boolean)
+        : plan.baseBranch !== plan.targetBranch
           ? [nextVersion, mainVersion].filter(Boolean)
           : [plan.baseBranch === nextBranch ? nextVersion : mainVersion].filter(Boolean);
       const manifests = execGit(['ls-files', '--', 'package.json', '*/package.json', '*/*/package.json'], true, env)
@@ -384,7 +589,7 @@ export async function runSync(env = process.env) {
   }
 
   const dirty = execGit(['status', '--porcelain'], true, env);
-  if (!dirty && plan.baseBranch === plan.targetBranch) {
+  if (!dirty && (plan.baseBranch === plan.targetBranch || plan.createNextBranch)) {
     console.log(`Target branch ${plan.targetBranch} is already clean on ${registryMode} npm for ${version}.`);
     writeOutputs({
       action: 'noop',
@@ -417,8 +622,23 @@ export async function runSync(env = process.env) {
     ? `chore(release): verify insider candidate ${version}`
     : `chore(release): sync public npm ${version}`;
   const prBody = isInsiderMode
-    ? `Automated Insider candidate verification for \`${version}\` (\`${plan.baseBranch}\` -> \`${plan.targetBranch}\`, reason: \`${plan.reason}\`).\n\n- Uses temporary scoped Insider \`.npmrc\` (\`${INSIDER_NPM_REGISTRY}\`)\n- Refreshes lockfile(s) against Insider candidate packages for pre-promotion CI verification\n- **Do not merge before public promotion** (auto-merge is disabled; for stable versions targeting \`main\`, a red \`merge-gate\` is expected protection against premature merge; superseded and auto-closed by \`chore/public-npm-${version}\` after promotion).`
+    ? `Automated Insider candidate verification for \`${version}\` (\`${plan.baseBranch}\` -> \`${plan.targetBranch}\`, reason: \`${plan.reason}\`).\n\n- Uses temporary scoped Insider \`.npmrc\` (\`${INSIDER_NPM_REGISTRY}\`)\n- Refreshes lockfile(s) against Insider candidate packages for pre-promotion CI verification\n- **Do not merge before public promotion** (auto-merge is disabled; when targeting \`main\`, a red \`merge-gate\` is expected protection against premature merge; superseded and auto-closed by \`chore/public-npm-${version}\` after promotion).`
     : `Automated public npm sync for \`${version}\` (\`${plan.baseBranch}\` -> \`${plan.targetBranch}\`, reason: \`${plan.reason}\`).\n\n- Removes any temporary Insider \`.npmrc\`\n- Refreshes lockfile(s) cleanly from \`https://registry.npmjs.org/\`\n- Enables auto-merge when supported by repository settings; otherwise ready for review once CI passes.`;
+
+  if (plan.createNextBranch) {
+    const { created } = createRemoteBranchFromRef(`origin/${plan.baseBranch}`, plan.targetBranch, { env });
+    if (created) {
+      console.log(`Created ephemeral prerelease branch "${plan.targetBranch}" from origin/${plan.baseBranch}.`);
+    } else {
+      const baseSha = execGit(['rev-parse', `origin/${plan.baseBranch}`], false, env);
+      const nextSha = execGit(['rev-parse', `origin/${plan.targetBranch}`], false, env);
+      if (baseSha !== nextSha) {
+        throw new Error(
+          `Concurrent run already created "${plan.targetBranch}" at ${nextSha.slice(0, 7)} (diverged from origin/${plan.baseBranch} ${baseSha.slice(0, 7)}); re-run this workflow to sync against "${plan.targetBranch}".`,
+        );
+      }
+    }
+  }
 
   commitAndPushBranch({
     branch: branchName,
