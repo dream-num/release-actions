@@ -55,12 +55,23 @@
   1. Queries `GET /repos/{owner}/{repo}/actions/artifacts?name=insider-release-v1-<version>[-<unit>]&per_page=30`
      (paginated, deduplicating repeated IDs across pages).
   2. Verifies repository/owner/workflow identity, checks the candidate run's
-     latest attempt (`completed/success`, `workflow_dispatch`, matching workflow
-     path and allowed ref), downloads and SHA-256-verifies the receipt ZIP once,
-     and confirms `version` and optional `anchor-package`.
+     latest attempt (`completed/success` — or `completed/failure` only when both
+     `unit` is set and `publish-job` uses `<caller> / <callee>` reusable-workflow
+     naming — `workflow_dispatch`, matching workflow path and allowed ref),
+     downloads and SHA-256-verifies the receipt ZIP once, and confirms `version`
+     and optional `anchor-package`.
   3. Verifies the unique successful `publish-job` in the exact attempt
      (paginated `/jobs`) and confirms `artifact.created_at` falls within
-     `[job.started_at, job.completed_at]`.
+     `[job.started_at, job.completed_at]`. When a multi-unit reusable-workflow
+     aggregate run has `conclusion === 'failure'`, also verifies that every job
+     record belongs to the exact attempt with a non-empty name, every job under
+     `<caller> / ` and every top-level non-reusable job (no `<prefix> / <suffix>`)
+     completed as `success` or `skipped`, and at least one sibling reusable-workflow
+     job completed as `failure` or `timed_out`. Caller contract: in multi-unit
+     orchestrators, neither non-reusable `publish-job` names nor top-level shared
+     gate job names may include ` / `, and required unit/shared gates must live
+     inside `<caller> / ` or as non-` / ` upstream top-level jobs (not as a
+     top-level fan-in job skipped on sibling failure or a separate reusable job).
   4. Anti-regression & Anti-TOCTOU: blocks if a newer non-cancelled run for the
      same commit (`head_sha`) failed or is in progress, or if a newer matching
      receipt artifact or identity change appeared during verification.

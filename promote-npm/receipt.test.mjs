@@ -615,3 +615,291 @@ test('resolveTrustedReceipt detects TOCTOU when a newer receipt artifact appears
     /newer release receipt/,
   );
 });
+
+test('resolveTrustedReceipt scopes aggregate run failure to reusable-workflow unit and enforces top-level and anti-regression guards', async () => {
+  const pkg = { name: '@example/unit-b-binding', version: '1.5.0-alpha.0', integrity: hash512('unit-b') };
+  const makeUnitZip = (runId) =>
+    makeReceiptZip({
+      'insider-receipt.json': JSON.stringify({
+        schema: 1,
+        repo: 'dream-num/example-multi-unit',
+        runId,
+        attempt: 1,
+        ref: 'refs/heads/main',
+        commit: sha,
+        packages: [pkg],
+      }),
+    });
+  const zip201 = makeUnitZip(201);
+  const art201 = makeArtifact({
+    id: 401,
+    runId: 201,
+    version: '1.5.0-alpha.0',
+    unit: 'unit-b',
+    headSha: sha,
+    createdAt: '2026-12-14T10:03:00Z',
+    zip: zip201,
+  });
+  const baseRun = (overrides = {}) =>
+    makeRun({
+      id: 201,
+      repo: 'dream-num/example-multi-unit',
+      workflow: 'publish-all.yml',
+      headSha: sha,
+      conclusion: 'failure',
+      createdAt: '2026-12-14T10:00:00Z',
+      ...overrides,
+    });
+  const baseOpts = {
+    sourceRepo: 'dream-num/example-multi-unit',
+    version: '1.5.0-alpha.0',
+    sourceWorkflow: 'publish-all.yml',
+    publishJob: 'Unit B / publish',
+    unit: 'unit-b',
+  };
+
+  // Case 1: Sibling reusable unit ("Unit A / publish") failed; every "Unit B / ..." job (including
+  // nested reusable job & skipped leg) and every top-level non-reusable job succeeded or was skipped.
+  const mockSiblingFailure = makeMockGitHub({
+    repo: 'dream-num/example-multi-unit',
+    workflow: 'publish-all.yml',
+    runs: [baseRun()],
+    artifactsByRun: { 201: [art201] },
+    zipsByArtifact: { 401: zip201 },
+    jobsByRun: {
+      201: [
+        { id: 1, name: 'plan', run_attempt: 1, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:00:00Z', completed_at: '2026-12-14T10:00:30Z' },
+        { id: 2, name: 'dispatch-downstream', run_attempt: 1, status: 'completed', conclusion: 'skipped', started_at: '2026-12-14T10:04:30Z', completed_at: '2026-12-14T10:04:30Z' },
+        { id: 3, name: 'Unit A / publish', run_attempt: 1, status: 'completed', conclusion: 'failure', started_at: '2026-12-14T10:01:00Z', completed_at: '2026-12-14T10:02:00Z' },
+        { id: 4, name: 'Unit B / prepare', run_attempt: 1, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:00:35Z', completed_at: '2026-12-14T10:01:00Z' },
+        { id: 5, name: 'Unit B / optional-check', run_attempt: 1, status: 'completed', conclusion: 'skipped', started_at: '2026-12-14T10:01:00Z', completed_at: '2026-12-14T10:01:00Z' },
+        { id: 6, name: 'Unit B / linux-build (x64) / build', run_attempt: 1, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:01:05Z', completed_at: '2026-12-14T10:01:50Z' },
+        { id: 7, name: 'Unit B / publish', run_attempt: 1, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:02:00Z', completed_at: '2026-12-14T10:04:00Z' },
+        { id: 8, name: 'Unit B / verify', run_attempt: 1, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:04:05Z', completed_at: '2026-12-14T10:04:20Z' },
+      ],
+    },
+  });
+
+  const resolved = await resolveTrustedReceipt(baseOpts, {
+    fetcher: mockSiblingFailure.fetcher,
+    now: Date.parse('2026-12-14T12:00:00Z'),
+  });
+  assert.equal(resolved.runId, 201);
+  assert.deepEqual(resolved.packages, [pkg]);
+
+  // Case 2: Post-publish or nested job inside the SAME reusable unit failed / cancelled / wrong attempt -> must reject.
+  for (const [badJob, expectedPattern] of [
+    [{ id: 8, name: 'Unit B / verify', run_attempt: 1, status: 'completed', conclusion: 'failure', started_at: '2026-12-14T10:04:05Z', completed_at: '2026-12-14T10:04:20Z' }, /non-successful job\(s\)/],
+    [{ id: 6, name: 'Unit B / linux-build (x64) / build', run_attempt: 1, status: 'completed', conclusion: 'failure', started_at: '2026-12-14T10:01:05Z', completed_at: '2026-12-14T10:01:50Z' }, /non-successful job\(s\)/],
+    [{ id: 8, name: 'Unit B / verify', run_attempt: 1, status: 'completed', conclusion: 'cancelled', started_at: '2026-12-14T10:04:05Z', completed_at: '2026-12-14T10:04:20Z' }, /non-successful job\(s\)/],
+    [{ id: 8, name: 'Unit B / verify', run_attempt: 2, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:04:05Z', completed_at: '2026-12-14T10:04:20Z' }, /malformed or cross-attempt job record/],
+  ]) {
+    const mockBadSameUnit = makeMockGitHub({
+      repo: 'dream-num/example-multi-unit',
+      workflow: 'publish-all.yml',
+      runs: [baseRun()],
+      artifactsByRun: { 201: [art201] },
+      zipsByArtifact: { 401: zip201 },
+      jobsByRun: {
+        201: [
+          { id: 3, name: 'Unit A / publish', run_attempt: 1, status: 'completed', conclusion: 'failure', started_at: '2026-12-14T10:01:00Z', completed_at: '2026-12-14T10:02:00Z' },
+          { id: 7, name: 'Unit B / publish', run_attempt: 1, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:02:00Z', completed_at: '2026-12-14T10:04:00Z' },
+          badJob,
+        ],
+      },
+    });
+    await assert.rejects(
+      resolveTrustedReceipt(baseOpts, { fetcher: mockBadSameUnit.fetcher, now: Date.parse('2026-12-14T12:00:00Z') }),
+      expectedPattern,
+    );
+  }
+
+  // Case 3: Top-level non-reusable gate job (without "<caller> / <callee>" format) failed -> must reject.
+  for (const badTopLevel of [
+    { id: 1, name: 'security-scan', run_attempt: 1, status: 'completed', conclusion: 'failure', started_at: '2026-12-14T10:00:00Z', completed_at: '2026-12-14T10:00:30Z' },
+    { id: 1, name: 'security-gate / ', run_attempt: 1, status: 'completed', conclusion: 'failure', started_at: '2026-12-14T10:00:00Z', completed_at: '2026-12-14T10:00:30Z' },
+  ]) {
+    const mockTopLevelFailure = makeMockGitHub({
+      repo: 'dream-num/example-multi-unit',
+      workflow: 'publish-all.yml',
+      runs: [baseRun()],
+      artifactsByRun: { 201: [art201] },
+      zipsByArtifact: { 401: zip201 },
+      jobsByRun: {
+        201: [
+          badTopLevel,
+          { id: 3, name: 'Unit A / publish', run_attempt: 1, status: 'completed', conclusion: 'failure', started_at: '2026-12-14T10:01:00Z', completed_at: '2026-12-14T10:02:00Z' },
+          { id: 7, name: 'Unit B / publish', run_attempt: 1, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:02:00Z', completed_at: '2026-12-14T10:04:00Z' },
+        ],
+      },
+    });
+    await assert.rejects(
+      resolveTrustedReceipt(baseOpts, { fetcher: mockTopLevelFailure.fetcher, now: Date.parse('2026-12-14T12:00:00Z') }),
+      /non-successful top-level job\(s\)/,
+    );
+  }
+
+  // Case 4: Aggregate run failed without an attributable sibling failure (0 siblings, neutral, in_progress, cross-attempt, or malformed job name) -> must reject.
+  for (const [jobs, pattern] of [
+    [
+      [
+        { id: 1, name: 'plan', run_attempt: 1, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:00:00Z', completed_at: '2026-12-14T10:00:30Z' },
+        { id: 7, name: 'Unit B / publish', run_attempt: 1, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:02:00Z', completed_at: '2026-12-14T10:04:00Z' },
+      ],
+      /without an attributable sibling reusable-workflow failure/,
+    ],
+    [
+      [
+        { id: 3, name: 'Unit A / check', run_attempt: 1, status: 'completed', conclusion: 'neutral', started_at: '2026-12-14T10:01:00Z', completed_at: '2026-12-14T10:02:00Z' },
+        { id: 7, name: 'Unit B / publish', run_attempt: 1, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:02:00Z', completed_at: '2026-12-14T10:04:00Z' },
+      ],
+      /without an attributable sibling reusable-workflow failure/,
+    ],
+    [
+      [
+        { id: 3, name: 'Unit A / publish', run_attempt: 1, status: 'in_progress', conclusion: null, started_at: '2026-12-14T10:01:00Z', completed_at: null },
+        { id: 7, name: 'Unit B / publish', run_attempt: 1, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:02:00Z', completed_at: '2026-12-14T10:04:00Z' },
+      ],
+      /without an attributable sibling reusable-workflow failure/,
+    ],
+    [
+      [
+        { id: 3, name: 'Unit A / publish', run_attempt: 2, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:01:00Z', completed_at: '2026-12-14T10:02:00Z' },
+        { id: 7, name: 'Unit B / publish', run_attempt: 1, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:02:00Z', completed_at: '2026-12-14T10:04:00Z' },
+      ],
+      /malformed or cross-attempt job record/,
+    ],
+    [
+      [
+        { id: 9, name: null, run_attempt: 1, status: 'completed', conclusion: 'failure', started_at: '2026-12-14T10:01:00Z', completed_at: '2026-12-14T10:02:00Z' },
+        { id: 3, name: 'Unit A / publish', run_attempt: 1, status: 'completed', conclusion: 'failure', started_at: '2026-12-14T10:01:00Z', completed_at: '2026-12-14T10:02:00Z' },
+        { id: 7, name: 'Unit B / publish', run_attempt: 1, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:02:00Z', completed_at: '2026-12-14T10:04:00Z' },
+      ],
+      /malformed or cross-attempt job record/,
+    ],
+  ]) {
+    const mockBadRunJobs = makeMockGitHub({
+      repo: 'dream-num/example-multi-unit',
+      workflow: 'publish-all.yml',
+      runs: [baseRun()],
+      artifactsByRun: { 201: [art201] },
+      zipsByArtifact: { 401: zip201 },
+      jobsByRun: { 201: jobs },
+    });
+    await assert.rejects(
+      resolveTrustedReceipt(baseOpts, { fetcher: mockBadRunJobs.fetcher, now: Date.parse('2026-12-14T12:00:00Z') }),
+      pattern,
+    );
+  }
+
+  // Case 5: Non-reusable job name (no " / ") or empty unit must still reject aggregate run conclusion=failure.
+  await assert.rejects(
+    resolveTrustedReceipt({ ...baseOpts, publishJob: 'publish' }, {
+      fetcher: mockSiblingFailure.fetcher,
+      now: Date.parse('2026-12-14T12:00:00Z'),
+    }),
+    /Newest release run #201 for version 1\.5\.0-alpha\.0 did not succeed/,
+  );
+  const artNoUnit = makeArtifact({
+    id: 402,
+    runId: 201,
+    version: '1.5.0-alpha.0',
+    unit: '',
+    headSha: sha,
+    createdAt: '2026-12-14T10:03:00Z',
+    zip: zip201,
+  });
+  const mockNoUnit = makeMockGitHub({
+    repo: 'dream-num/example-multi-unit',
+    workflow: 'publish-all.yml',
+    runs: [baseRun()],
+    artifactsByRun: { 201: [artNoUnit] },
+    zipsByArtifact: { 402: zip201 },
+  });
+  await assert.rejects(
+    resolveTrustedReceipt({ ...baseOpts, unit: '' }, {
+      fetcher: mockNoUnit.fetcher,
+      now: Date.parse('2026-12-14T12:00:00Z'),
+    }),
+    /Newest release run #201 for version 1\.5\.0-alpha\.0 did not succeed/,
+  );
+
+  // Case 6: In-progress aggregate run must still be rejected even for reusable-workflow units.
+  const mockInProgress = makeMockGitHub({
+    repo: 'dream-num/example-multi-unit',
+    workflow: 'publish-all.yml',
+    runs: [baseRun({ status: 'in_progress', conclusion: null })],
+    artifactsByRun: { 201: [art201] },
+    zipsByArtifact: { 401: zip201 },
+  });
+  await assert.rejects(
+    resolveTrustedReceipt(baseOpts, { fetcher: mockInProgress.fetcher, now: Date.parse('2026-12-14T12:00:00Z') }),
+    /did not succeed \(status=in_progress/,
+  );
+
+  // Case 7: Anti-regression — newer run #202 failed inside the SAME unit while older run #201 was green -> must reject without falling back.
+  const zip202 = makeUnitZip(202);
+  const art202 = makeArtifact({
+    id: 403,
+    runId: 202,
+    version: '1.5.0-alpha.0',
+    unit: 'unit-b',
+    headSha: sha,
+    createdAt: '2026-12-14T11:03:00Z',
+    zip: zip202,
+  });
+  const mockAntiRegression = makeMockGitHub({
+    repo: 'dream-num/example-multi-unit',
+    workflow: 'publish-all.yml',
+    runs: [
+      baseRun({ id: 202, conclusion: 'failure', createdAt: '2026-12-14T11:00:00Z' }),
+      baseRun({ id: 201, conclusion: 'success', createdAt: '2026-12-14T10:00:00Z' }),
+    ],
+    artifactsByRun: { 202: [art202], 201: [art201] },
+    zipsByArtifact: { 403: zip202, 401: zip201 },
+    jobsByRun: {
+      202: [
+        { id: 10, name: 'Unit A / publish', run_attempt: 1, status: 'completed', conclusion: 'failure', started_at: '2026-12-14T11:01:00Z', completed_at: '2026-12-14T11:02:00Z' },
+        { id: 11, name: 'Unit B / publish', run_attempt: 1, status: 'completed', conclusion: 'success', started_at: '2026-12-14T11:02:00Z', completed_at: '2026-12-14T11:04:00Z' },
+        { id: 12, name: 'Unit B / verify', run_attempt: 1, status: 'completed', conclusion: 'failure', started_at: '2026-12-14T11:04:05Z', completed_at: '2026-12-14T11:04:20Z' },
+      ],
+      201: [
+        { id: 7, name: 'Unit B / publish', run_attempt: 1, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:02:00Z', completed_at: '2026-12-14T10:04:00Z' },
+      ],
+    },
+  });
+  await assert.rejects(
+    resolveTrustedReceipt(baseOpts, { fetcher: mockAntiRegression.fetcher, now: Date.parse('2026-12-14T12:00:00Z') }),
+    /non-successful job\(s\).*Unit B \/ verify/,
+  );
+
+  // Case 8: TOCTOU — run conclusion changes between initial verification and final re-check -> must reject.
+  let runReadCount = 0;
+  const mockConclusionDrift = makeMockGitHub({
+    repo: 'dream-num/example-multi-unit',
+    workflow: 'publish-all.yml',
+    runs: [baseRun({ conclusion: 'success' })],
+    artifactsByRun: { 201: [art201] },
+    zipsByArtifact: { 401: zip201 },
+    jobsByRun: {
+      201: [
+        { id: 7, name: 'Unit B / publish', run_attempt: 1, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:02:00Z', completed_at: '2026-12-14T10:04:00Z' },
+      ],
+    },
+  });
+  const driftFetcher = async (url, init) => {
+    const res = await mockConclusionDrift.fetcher(url, init);
+    if (String(url).endsWith('/actions/runs/201')) {
+      runReadCount += 1;
+      if (runReadCount >= 2) {
+        const body = await res.json();
+        return Response.json({ ...body, conclusion: 'failure' });
+      }
+    }
+    return res;
+  };
+  await assert.rejects(
+    resolveTrustedReceipt(baseOpts, { fetcher: driftFetcher, now: Date.parse('2026-12-14T12:00:00Z') }),
+    /Source attempt changed during verification/,
+  );
+});
