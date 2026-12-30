@@ -2039,3 +2039,105 @@ test('agents-md-broken-ref skips paths inside uninitialized git submodules from 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('no-unauthenticated-github-api flags unauthenticated curl/wget/fetch calls and allows authenticated calls or pragma', async () => {
+  const schemas = await loadActionSchemas(actionsRoot);
+  const badWorkflow = `
+name: Deploy
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Unauthenticated single-line curl
+        run: |
+          STATUS="$(curl -fsSL "https://api.github.com/repos/dream-num/officelab/compare/main...abc" | jq -r '.status')"
+      - name: Unauthenticated curl after authenticated curl in same step
+        run: |
+          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/dream-num/officelab"
+          curl -fsSL -H "Accept: application/vnd.github+json" "\${GITHUB_API_URL}/repos/dream-num/officelab"
+      - name: Chained authenticated then unauthenticated curl
+        run: curl -H "Authorization: Bearer $T" https://api.github.com/a && curl https://api.github.com/b
+      - name: Unauthenticated fetch in node script
+        run: |
+          node -e 'fetch("https://api.github.com/repos/dream-num/officelab")'
+      - name: Unauthenticated fetch in github-script
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const res = await fetch(\`\${process.env.GITHUB_API_URL}/repos/dream-num/officelab\`);
+`;
+  const badFindings = lintWorkflowContent('.github/workflows/deploy.yml', badWorkflow, schemas).filter(
+    (f) => f.rule === 'no-unauthenticated-github-api',
+  );
+  assert.equal(badFindings.length, 5, `Unexpected findings: ${JSON.stringify(badFindings, null, 2)}`);
+  assert.ok(badFindings.every((f) => f.severity === 'error'));
+  assert.deepEqual(
+    badFindings.map((f) => f.line),
+    [11, 15, 17, 20, 25],
+  );
+
+  const goodWorkflow = `
+name: Good Calls
+on:
+  workflow_dispatch:
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Multi-line authenticated curl with GITHUB_API_URL
+        env:
+          GITHUB_API_URL: \${{ github.api_url }}
+          GITHUB_TOKEN: \${{ github.token }}
+        run: |
+          curl -fsSL \\
+            -H "Accept: application/vnd.github+json" \\
+            -H "Authorization: Bearer $GITHUB_TOKEN" \\
+            "\${GITHUB_API_URL}/repos/dream-num/officelab/git/ref/heads/main"
+      - name: Auth header variable and curl flags
+        run: |
+          AUTH_HEADER="Authorization: Bearer $GH_TOKEN"
+          curl -fsSL -H "$AUTH_HEADER" "https://api.github.com/repos/dream-num/officelab"
+          curl -fsSL --oauth2-bearer "$GH_TOKEN" "https://api.github.com/repos/dream-num/officelab"
+          curl -fsSL -u "x-access-token:$GH_TOKEN" "https://api.github.com/repos/dream-num/officelab"
+          gh api https://api.github.com/repos/dream-num/officelab
+          # curl -fsSL https://api.github.com/repos/commented/out
+      - name: Authenticated fetch calls
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const headers = { Authorization: \`Bearer \${token}\` };
+            await fetch(\`https://api.github.com/repos/dream-num/officelab\`, { headers });
+            await fetch(\`\${process.env.GITHUB_API_URL}/repos/dream-num/officelab\`, {
+              headers: { Authorization: \`Bearer \${token}\` },
+            });
+      - name: Explicit opt-out pragma on smoke test
+        run: |
+          # lint-release-workflows: allow-unauthenticated-github-api
+          curl -fsSL https://api.github.com/zen
+`;
+  const goodFindings = lintWorkflowContent('.github/workflows/good.yml', goodWorkflow, schemas).filter(
+    (f) => f.rule === 'no-unauthenticated-github-api',
+  );
+  assert.deepEqual(goodFindings, []);
+
+  // Workflow-level header pragma also opts out the workflow
+  const headerOptOutWorkflow = `
+# lint-release-workflows: allow-unauthenticated-github-api
+name: Canary
+on:
+  workflow_dispatch:
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - run: curl -fsSL https://api.github.com/zen
+`;
+  assert.deepEqual(
+    lintWorkflowContent('.github/workflows/canary.yml', headerOptOutWorkflow, schemas).filter(
+      (f) => f.rule === 'no-unauthenticated-github-api',
+    ),
+    [],
+  );
+});
