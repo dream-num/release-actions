@@ -96,6 +96,23 @@ test('upsertPullRequest creates when absent and edits when already open', () => 
   });
   assert.equal(updated, 'https://github.com/org/repo/pull/42');
   assert.deepEqual(editCalls[1], ['gh', 'pr', 'edit', 'https://github.com/org/repo/pull/42', '--title', 'chore: sync v2', '--body', 'body v2']);
+
+  const convertToDraftCalls = [];
+  upsertPullRequest({
+    base: 'next',
+    head: 'chore/verify-insider-1.8.0-alpha.0',
+    title: 'chore(release): verify insider candidate 1.8.0-alpha.0',
+    body: 'DO NOT MERGE',
+    draft: true,
+    exec: (cmd, args) => {
+      convertToDraftCalls.push([cmd, ...args]);
+      if (args[1] === 'list') return 'https://github.com/org/repo/pull/43';
+      if (args[1] === 'view') return 'false';
+      return '';
+    },
+  });
+  assert.deepEqual(convertToDraftCalls[2], ['gh', 'pr', 'view', 'https://github.com/org/repo/pull/43', '--json', 'isDraft', '--jq', '.isDraft']);
+  assert.deepEqual(convertToDraftCalls[3], ['gh', 'pr', 'ready', '--undo', 'https://github.com/org/repo/pull/43']);
 });
 
 test('mergePullRequest supports auto-squash, immediate squash, and bestEffort fallback', () => {

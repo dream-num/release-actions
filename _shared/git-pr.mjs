@@ -158,6 +158,12 @@ export function upsertPullRequest({
     prUrl = exec('gh', createArgs, { cwd, env });
   } else {
     exec('gh', ['pr', 'edit', prUrl, '--title', title, '--body', body], { cwd, env });
+    if (draft) {
+      const isDraft = exec('gh', ['pr', 'view', prUrl, '--json', 'isDraft', '--jq', '.isDraft'], { cwd, env });
+      if (isDraft === 'false') {
+        exec('gh', ['pr', 'ready', '--undo', prUrl], { cwd, env });
+      }
+    }
   }
   return prUrl;
 }

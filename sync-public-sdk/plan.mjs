@@ -65,6 +65,15 @@ export function planSyncRoute(input) {
         );
       }
       if (compareSemVer(mainVersion, nextVersion) > 0) {
+        if (nextVersion.prerelease.length === 0 && input.nextIsAncestorOfMain) {
+          return {
+            action: 'sync',
+            baseBranch: mainBranch,
+            targetBranch: nextBranch,
+            fastForwardNextBranch: true,
+            reason: 'prerelease-fast-forward-next',
+          };
+        }
         throw new Error(
           `Stale prerelease branch "${nextBranch}" (${nextVersion.raw}) is behind "${mainBranch}" (${mainVersion.raw}). Delete "${nextBranch}" before syncing "${version.raw}" so the new prerelease cycle starts cleanly from "${mainBranch}".`,
         );

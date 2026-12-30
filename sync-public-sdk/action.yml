@@ -22,7 +22,7 @@ inputs:
     required: false
     default: "next"
   manage-next-branch:
-    description: "Opt-in ephemeral next lifecycle: create next from main on first prerelease (insider or public), fail closed if stale next lags behind main (pair with mode: cleanup-next on stable merge; default: false)"
+    description: "Opt-in ephemeral next lifecycle: create next from main on first prerelease (insider or public), fast-forward unbumped ancestor next if main advanced, fail closed if diverged/stale next lags behind main (pair with mode: cleanup-next on stable merge; default: false)"
     required: false
     default: "false"
   lockfile-layout:
