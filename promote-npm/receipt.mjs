@@ -398,6 +398,14 @@ export async function resolveTrustedReceipt(
   }
 
   const candidateArtifacts = await listMatchingArtifacts();
+  // Multi-unit reusable-workflow orchestrators (e.g. rs-publish.yml) pass both a non-empty `unit`
+  // and a reusable-workflow job name `<caller> / <callee>`. A failure in an unrelated sibling unit
+  // marks the aggregate run `failure`, so scope the completion check to all jobs under `<caller> / `.
+  const reusableUnitSep = publishJob.indexOf(' / ');
+  const reusableUnitPrefix = unit && reusableUnitSep > 0 ? publishJob.slice(0, reusableUnitSep + 3) : '';
+  const isAcceptableRunConclusion = (run) =>
+    run?.status === 'completed' &&
+    (run.conclusion === 'success' || (Boolean(reusableUnitPrefix) && run.conclusion === 'failure'));
   let chosen;
 
   for (const artifact of candidateArtifacts) {
@@ -425,7 +433,7 @@ export async function resolveTrustedReceipt(
       continue;
     }
 
-    if (run.status !== 'completed' || run.conclusion !== 'success') {
+    if (!isAcceptableRunConclusion(run)) {
       throw Error(
         `Newest release run #${run.id} for version ${version} did not succeed (status=${run.status}, conclusion=${run.conclusion}); no older release selected`,
       );
@@ -464,7 +472,7 @@ export async function resolveTrustedReceipt(
       'Source run does not match the trusted producer',
     );
     require(
-      run.status === 'completed' && run.conclusion === 'success',
+      isAcceptableRunConclusion(run),
       'Latest source attempt is not completed successfully',
     );
     return run;
@@ -487,6 +495,21 @@ export async function resolveTrustedReceipt(
     `Source publish job "${publishJob}" is not confirmed successful in attempt ${attempt}`,
   );
   const job = jobMatches[0];
+  if (exact.conclusion !== 'success') {
+    const unitJobs = jobs.filter(
+      (j) => typeof j?.name === 'string' && j.name.startsWith(reusableUnitPrefix),
+    );
+    const failedUnitJobs = unitJobs.filter(
+      (j) =>
+        j.run_attempt !== attempt ||
+        j.status !== 'completed' ||
+        (j.conclusion !== 'success' && j.conclusion !== 'skipped'),
+    );
+    require(
+      failedUnitJobs.length === 0,
+      `Source reusable-workflow unit "${reusableUnitPrefix.slice(0, -3)}" has non-successful job(s) in attempt ${attempt}: ${failedUnitJobs.map((j) => `${j.name} (${j.status}/${j.conclusion})`).join(', ')}`,
+    );
+  }
 
   const artifactResult = await json(
     base + '/artifacts?' + new URLSearchParams({ per_page: String(PAGE_SIZE), name: artifactName }),

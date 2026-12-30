@@ -55,9 +55,12 @@
   1. Queries `GET /repos/{owner}/{repo}/actions/artifacts?name=insider-release-v1-<version>[-<unit>]&per_page=30`
      (paginated, deduplicating repeated IDs across pages).
   2. Verifies repository/owner/workflow identity, checks the candidate run's
-     latest attempt (`completed/success`, `workflow_dispatch`, matching workflow
-     path and allowed ref), downloads and SHA-256-verifies the receipt ZIP once,
-     and confirms `version` and optional `anchor-package`.
+     latest attempt (`completed/success` — or `completed/failure` strictly when
+     both `unit` is set and `publish-job` is a reusable workflow `<caller> / <callee>`
+     whose `<caller> / ` jobs all completed as `success` or `skipped` —
+     `workflow_dispatch`, matching workflow path and allowed ref), downloads
+     and SHA-256-verifies the receipt ZIP once, and confirms `version` and
+     optional `anchor-package`.
   3. Verifies the unique successful `publish-job` in the exact attempt
      (paginated `/jobs`) and confirms `artifact.created_at` falls within
      `[job.started_at, job.completed_at]`.

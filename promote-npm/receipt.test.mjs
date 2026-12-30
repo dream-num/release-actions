@@ -615,3 +615,153 @@ test('resolveTrustedReceipt detects TOCTOU when a newer receipt artifact appears
     /newer release receipt/,
   );
 });
+
+test('resolveTrustedReceipt accepts a reusable-workflow unit from a failed aggregate run when only sibling units failed, and rejects failures inside the same unit or non-reusable runs', async () => {
+  const pkg = { name: '@univerjs-pro/exchange-node-binding', version: '1.5.0-alpha.0', integrity: hash512('office') };
+  const zip = makeReceiptZip({
+    'insider-receipt.json': JSON.stringify({
+      schema: 1,
+      repo: 'dream-num/univer-rs',
+      runId: 201,
+      attempt: 1,
+      ref: 'refs/heads/main',
+      commit: sha,
+      packages: [pkg],
+    }),
+  });
+  const art = makeArtifact({
+    id: 401,
+    runId: 201,
+    version: '1.5.0-alpha.0',
+    unit: 'office-binding',
+    headSha: sha,
+    createdAt: '2026-12-14T10:03:00Z',
+    zip,
+  });
+
+  // Case 1: Sibling unit ("Formula Binding / ...") failed; every "Office Binding / ..." job succeeded.
+  const mockSiblingFailure = makeMockGitHub({
+    repo: 'dream-num/univer-rs',
+    workflow: 'rs-publish.yml',
+    runs: [
+      makeRun({
+        id: 201,
+        repo: 'dream-num/univer-rs',
+        workflow: 'rs-publish.yml',
+        headSha: sha,
+        conclusion: 'failure',
+        createdAt: '2026-12-14T10:00:00Z',
+      }),
+    ],
+    artifactsByRun: { 201: [art] },
+    zipsByArtifact: { 401: zip },
+    jobsByRun: {
+      201: [
+        { id: 1, name: 'plan', run_attempt: 1, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:00:00Z', completed_at: '2026-12-14T10:00:30Z' },
+        { id: 2, name: 'Formula Binding / publish Formula Binding', run_attempt: 1, status: 'completed', conclusion: 'failure', started_at: '2026-12-14T10:01:00Z', completed_at: '2026-12-14T10:02:00Z' },
+        { id: 3, name: 'Office Binding / authorize release and inspect registry', run_attempt: 1, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:00:35Z', completed_at: '2026-12-14T10:01:00Z' },
+        { id: 4, name: 'Office Binding / publish Office Binding', run_attempt: 1, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:02:00Z', completed_at: '2026-12-14T10:04:00Z' },
+        { id: 5, name: 'Office Binding / release result', run_attempt: 1, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:04:05Z', completed_at: '2026-12-14T10:04:20Z' },
+      ],
+    },
+  });
+
+  const resolved = await resolveTrustedReceipt(
+    {
+      sourceRepo: 'dream-num/univer-rs',
+      version: '1.5.0-alpha.0',
+      sourceWorkflow: 'rs-publish.yml',
+      publishJob: 'Office Binding / publish Office Binding',
+      unit: 'office-binding',
+    },
+    { fetcher: mockSiblingFailure.fetcher, now: Date.parse('2026-12-14T12:00:00Z') },
+  );
+  assert.equal(resolved.runId, 201);
+  assert.deepEqual(resolved.packages, [pkg]);
+
+  // Case 2: A job inside the SAME reusable-workflow unit ("Office Binding / release result") failed -> must reject.
+  const mockSameUnitFailure = makeMockGitHub({
+    repo: 'dream-num/univer-rs',
+    workflow: 'rs-publish.yml',
+    runs: [
+      makeRun({
+        id: 201,
+        repo: 'dream-num/univer-rs',
+        workflow: 'rs-publish.yml',
+        headSha: sha,
+        conclusion: 'failure',
+        createdAt: '2026-12-14T10:00:00Z',
+      }),
+    ],
+    artifactsByRun: { 201: [art] },
+    zipsByArtifact: { 401: zip },
+    jobsByRun: {
+      201: [
+        { id: 4, name: 'Office Binding / publish Office Binding', run_attempt: 1, status: 'completed', conclusion: 'success', started_at: '2026-12-14T10:02:00Z', completed_at: '2026-12-14T10:04:00Z' },
+        { id: 5, name: 'Office Binding / release result', run_attempt: 1, status: 'completed', conclusion: 'failure', started_at: '2026-12-14T10:04:05Z', completed_at: '2026-12-14T10:04:20Z' },
+      ],
+    },
+  });
+
+  await assert.rejects(
+    resolveTrustedReceipt(
+      {
+        sourceRepo: 'dream-num/univer-rs',
+        version: '1.5.0-alpha.0',
+        sourceWorkflow: 'rs-publish.yml',
+        publishJob: 'Office Binding / publish Office Binding',
+        unit: 'office-binding',
+      },
+      { fetcher: mockSameUnitFailure.fetcher, now: Date.parse('2026-12-14T12:00:00Z') },
+    ),
+    /non-successful job\(s\).*Office Binding \/ release result/,
+  );
+
+  // Case 3: Non-reusable job name (no " / ") with unit set must still reject run conclusion=failure.
+  await assert.rejects(
+    resolveTrustedReceipt(
+      {
+        sourceRepo: 'dream-num/univer-rs',
+        version: '1.5.0-alpha.0',
+        sourceWorkflow: 'rs-publish.yml',
+        publishJob: 'publish',
+        unit: 'office-binding',
+      },
+      { fetcher: mockSiblingFailure.fetcher, now: Date.parse('2026-12-14T12:00:00Z') },
+    ),
+    /Newest release run #201 for version 1\.5\.0-alpha\.0 did not succeed/,
+  );
+
+  // Case 4: In-progress aggregate run must still be rejected even for reusable-workflow units.
+  const mockInProgress = makeMockGitHub({
+    repo: 'dream-num/univer-rs',
+    workflow: 'rs-publish.yml',
+    runs: [
+      makeRun({
+        id: 201,
+        repo: 'dream-num/univer-rs',
+        workflow: 'rs-publish.yml',
+        headSha: sha,
+        status: 'in_progress',
+        conclusion: null,
+        createdAt: '2026-12-14T10:00:00Z',
+      }),
+    ],
+    artifactsByRun: { 201: [art] },
+    zipsByArtifact: { 401: zip },
+  });
+
+  await assert.rejects(
+    resolveTrustedReceipt(
+      {
+        sourceRepo: 'dream-num/univer-rs',
+        version: '1.5.0-alpha.0',
+        sourceWorkflow: 'rs-publish.yml',
+        publishJob: 'Office Binding / publish Office Binding',
+        unit: 'office-binding',
+      },
+      { fetcher: mockInProgress.fetcher, now: Date.parse('2026-12-14T12:00:00Z') },
+    ),
+    /did not succeed \(status=in_progress/,
+  );
+});
