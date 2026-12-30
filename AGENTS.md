@@ -146,7 +146,7 @@
   links, repo paths, and package scripts across all `AGENTS.md` files,
   `lint-workflow-trigger-coverage` self-checking that lint workflows cover all
   required trigger paths when using `on.pull_request.paths`, and
-  `no-unauthenticated-github-api` rejecting unauthenticated `curl`/`wget`/`fetch`
+  `no-unauthenticated-github-api` warning on unauthenticated `curl`/`wget`/`fetch`
   calls to the GitHub REST API inside workflow `run:`/`script:` blocks).
 
 ## Test and review
