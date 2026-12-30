@@ -139,6 +139,58 @@ function remoteBranchExists(branch, { cwd, env = process.env, exec = defaultExec
     .some((line) => line.trim().endsWith(`\t${ref}`) || line.trim().endsWith(` ${ref}`));
 }
 
+export function isRemoteBranchAncestorOf(
+  ancestorBranch,
+  descendantBranch,
+  { repository = '', cwd, env = process.env, exec = defaultExec } = {},
+) {
+  try {
+    exec('git', ['merge-base', '--is-ancestor', `origin/${ancestorBranch}`, `origin/${descendantBranch}`], {
+      cwd,
+      env,
+    });
+    return true;
+  } catch {
+    // Shallow checkouts may lack the merge-base locally; fall back to GitHub compare API when available.
+  }
+  const repoSlug = (repository || env.GITHUB_REPOSITORY || '').trim();
+  if (!repoSlug) return false;
+  try {
+    const aheadBy = exec(
+      'gh',
+      [
+        'api',
+        `repos/${repoSlug}/compare/${encodeURIComponent(descendantBranch)}...${encodeURIComponent(ancestorBranch)}`,
+        '--jq',
+        '.ahead_by',
+      ],
+      { cwd, env },
+    );
+    return aheadBy === '0';
+  } catch {
+    return false;
+  }
+}
+
+export function fastForwardRemoteBranch(
+  sourceRef,
+  targetBranch,
+  expectedTargetSha,
+  { cwd, env = process.env, exec = defaultExec } = {},
+) {
+  if (!/^[0-9a-f]{40}$/iu.test(String(expectedTargetSha ?? '').trim())) {
+    throw new Error(`Invalid expected SHA "${expectedTargetSha}" when fast-forwarding "${targetBranch}"`);
+  }
+  const authEnv = buildGitAuthEnv({ cwd, env, exec });
+  const targetRef = `refs/heads/${targetBranch}`;
+  exec(
+    'git',
+    ['push', `--force-with-lease=${targetRef}:${expectedTargetSha}`, 'origin', `${sourceRef}:${targetRef}`],
+    { cwd, env: authEnv },
+  );
+  fetchBranchRef(targetBranch, { cwd, env: authEnv, exec });
+}
+
 export function createRemoteBranchFromRef(
   sourceRef,
   targetBranch,
@@ -365,6 +417,16 @@ export function updateManifestDependencies(manifestPath, targetVersion, baseCoho
   return changed;
 }
 
+export function buildSyncPrContent({ version, baseBranch, targetBranch, reason, isInsiderMode }) {
+  const title = isInsiderMode
+    ? `chore(release): verify insider candidate ${version}`
+    : `chore(release): sync public npm ${version}`;
+  const body = isInsiderMode
+    ? `**DO NOT MERGE** — Automated Insider candidate CI verification for \`${version}\` (\`${baseBranch}\` -> \`${targetBranch}\`, reason: \`${reason}\`).\n\n- Uses temporary scoped Insider \`.npmrc\` (\`${INSIDER_NPM_REGISTRY}\`)\n- Refreshes lockfile(s) against Insider candidate packages for pre-promotion CI verification only\n- **Never merge this PR** (opened as a Draft PR with auto-merge disabled; contains a temporary internal \`.npmrc\` and is superseded and auto-closed by \`chore/public-npm-${version}\` after public npm promotion).`
+    : `Automated public npm sync for \`${version}\` (\`${baseBranch}\` -> \`${targetBranch}\`, reason: \`${reason}\`).\n\n- Removes any temporary Insider \`.npmrc\`\n- Refreshes lockfile(s) cleanly from \`https://registry.npmjs.org/\`\n- Enables auto-merge when supported by repository settings; otherwise ready for review once CI passes.`;
+  return { title, body };
+}
+
 function writeOutputs(outputs) {
   const outFile = process.env.GITHUB_OUTPUT;
   if (!outFile) return;
@@ -450,14 +512,27 @@ export async function runSync(env = process.env) {
         ? mainVersion
         : readBranchSdkVersion(`origin/${nextBranch}`, versionManifestPath, versionPackage)
       : undefined;
+  const nextHeadSha =
+    nextBranchExists && nextBranch !== mainBranch
+      ? execGit(['rev-parse', `origin/${nextBranch}`], false, env)
+      : '';
+  const nextIsAncestorOfMain =
+    manageNextBranch &&
+    nextBranchExists &&
+    nextBranch !== mainBranch &&
+    Boolean(mainVersion && nextVersion) &&
+    parseSemVer(nextVersion).prerelease.length === 0 &&
+    compareSemVer(parseSemVer(mainVersion), parseSemVer(nextVersion)) > 0
+      ? isRemoteBranchAncestorOf(nextBranch, mainBranch, { env })
+      : false;
 
   const plan = planSyncRoute({
     version,
     mainVersion,
     nextVersion,
     nextBranchExists,
+    nextIsAncestorOfMain,
     manageNextBranch,
-    registryMode,
     explicitTargetBranch,
     mainBranch,
     nextBranch,
@@ -496,7 +571,7 @@ export async function runSync(env = process.env) {
 
   execGit(['checkout', '-B', branchName, `origin/${plan.baseBranch}`], false, env);
 
-  if (plan.baseBranch !== plan.targetBranch && !plan.createNextBranch) {
+  if (plan.baseBranch !== plan.targetBranch && !plan.createNextBranch && !plan.fastForwardNextBranch) {
     mergeTargetBranchIntoWorkingTree(plan.targetBranch, { branchName, env });
   }
 
@@ -536,11 +611,12 @@ export async function runSync(env = process.env) {
     runUpdateCommand(updateCommand, { version, env });
   } else {
     if (bumpDeps) {
-      const baseCohortVersions = plan.createNextBranch
-        ? [mainVersion].filter(Boolean)
-        : plan.baseBranch !== plan.targetBranch
-          ? [nextVersion, mainVersion].filter(Boolean)
-          : [plan.baseBranch === nextBranch ? nextVersion : mainVersion].filter(Boolean);
+      const baseCohortVersions =
+        plan.createNextBranch || plan.fastForwardNextBranch
+          ? [mainVersion].filter(Boolean)
+          : plan.baseBranch !== plan.targetBranch
+            ? [nextVersion, mainVersion].filter(Boolean)
+            : [plan.baseBranch === nextBranch ? nextVersion : mainVersion].filter(Boolean);
       const manifests = execGit(['ls-files', '--', 'package.json', '*/package.json', '*/*/package.json'], true, env)
         .split('\n')
         .filter(Boolean);
@@ -589,7 +665,7 @@ export async function runSync(env = process.env) {
   }
 
   const dirty = execGit(['status', '--porcelain'], true, env);
-  if (!dirty && (plan.baseBranch === plan.targetBranch || plan.createNextBranch)) {
+  if (!dirty && (plan.baseBranch === plan.targetBranch || plan.createNextBranch || plan.fastForwardNextBranch)) {
     console.log(`Target branch ${plan.targetBranch} is already clean on ${registryMode} npm for ${version}.`);
     writeOutputs({
       action: 'noop',
@@ -618,12 +694,13 @@ export async function runSync(env = process.env) {
     }
   }
 
-  const prTitle = isInsiderMode
-    ? `chore(release): verify insider candidate ${version}`
-    : `chore(release): sync public npm ${version}`;
-  const prBody = isInsiderMode
-    ? `Automated Insider candidate verification for \`${version}\` (\`${plan.baseBranch}\` -> \`${plan.targetBranch}\`, reason: \`${plan.reason}\`).\n\n- Uses temporary scoped Insider \`.npmrc\` (\`${INSIDER_NPM_REGISTRY}\`)\n- Refreshes lockfile(s) against Insider candidate packages for pre-promotion CI verification\n- **Do not merge before public promotion** (auto-merge is disabled; when targeting \`main\`, a red \`merge-gate\` is expected protection against premature merge; superseded and auto-closed by \`chore/public-npm-${version}\` after promotion).`
-    : `Automated public npm sync for \`${version}\` (\`${plan.baseBranch}\` -> \`${plan.targetBranch}\`, reason: \`${plan.reason}\`).\n\n- Removes any temporary Insider \`.npmrc\`\n- Refreshes lockfile(s) cleanly from \`https://registry.npmjs.org/\`\n- Enables auto-merge when supported by repository settings; otherwise ready for review once CI passes.`;
+  const { title: prTitle, body: prBody } = buildSyncPrContent({
+    version,
+    baseBranch: plan.baseBranch,
+    targetBranch: plan.targetBranch,
+    reason: plan.reason,
+    isInsiderMode,
+  });
 
   if (plan.createNextBranch) {
     const { created } = createRemoteBranchFromRef(`origin/${plan.baseBranch}`, plan.targetBranch, { env });
@@ -638,6 +715,9 @@ export async function runSync(env = process.env) {
         );
       }
     }
+  } else if (plan.fastForwardNextBranch) {
+    fastForwardRemoteBranch(`origin/${plan.baseBranch}`, plan.targetBranch, nextHeadSha, { env });
+    console.log(`Fast-forwarded unbumped ephemeral branch "${plan.targetBranch}" to origin/${plan.baseBranch}.`);
   }
 
   commitAndPushBranch({
@@ -652,6 +732,7 @@ export async function runSync(env = process.env) {
     head: branchName,
     title: prTitle,
     body: prBody,
+    draft: isInsiderMode,
     env,
   });
 

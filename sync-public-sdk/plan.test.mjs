@@ -128,7 +128,6 @@ test('planSyncRoute preserves conservative skip and legacy dual-branch compatibi
       mainVersion: '1.7.0',
       nextBranchExists: false,
       manageNextBranch: false,
-      registryMode: 'public',
     }),
     { action: 'skip', reason: 'no-next-branch' },
   );
@@ -141,33 +140,19 @@ test('planSyncRoute preserves conservative skip and legacy dual-branch compatibi
       nextVersion: '1.7.0-rc.1',
       nextBranchExists: true,
       manageNextBranch: false,
-      registryMode: 'public',
     }),
     { action: 'sync', baseBranch: 'next', targetBranch: 'next', reason: 'prerelease-to-next' },
   );
 });
 
-test('planSyncRoute manages ephemeral next lifecycle for insider and public prereleases', () => {
-  // Insider prerelease verifies against main without creating next
+test('planSyncRoute manages ephemeral next lifecycle for prereleases', () => {
+  // First prerelease creates next from main on cycle start
   assert.deepEqual(
     planSyncRoute({
       version: '1.8.0-alpha.0',
       mainVersion: '1.7.0',
       nextBranchExists: false,
       manageNextBranch: true,
-      registryMode: 'insider',
-    }),
-    { action: 'sync', baseBranch: 'main', targetBranch: 'main', reason: 'prerelease-insider-on-main' },
-  );
-
-  // Public prerelease creates next from main on cycle start
-  assert.deepEqual(
-    planSyncRoute({
-      version: '1.8.0-alpha.0',
-      mainVersion: '1.7.0',
-      nextBranchExists: false,
-      manageNextBranch: true,
-      registryMode: 'public',
     }),
     {
       action: 'sync',
@@ -178,6 +163,39 @@ test('planSyncRoute manages ephemeral next lifecycle for insider and public prer
     },
   );
 
+  // Unbumped stable next that is an ancestor of main (e.g. main received 1.7.1 hotfix or 1.8.0 GA after abandoned insider) fast-forwards losslessly
+  assert.deepEqual(
+    planSyncRoute({
+      version: '1.8.0-alpha.0',
+      mainVersion: '1.7.1',
+      nextVersion: '1.7.0',
+      nextBranchExists: true,
+      nextIsAncestorOfMain: true,
+      manageNextBranch: true,
+    }),
+    {
+      action: 'sync',
+      baseBranch: 'main',
+      targetBranch: 'next',
+      fastForwardNextBranch: true,
+      reason: 'prerelease-fast-forward-next',
+    },
+  );
+
+  // Diverged stable next (not an ancestor of main) still fails closed
+  assert.throws(
+    () =>
+      planSyncRoute({
+        version: '1.8.0-alpha.0',
+        mainVersion: '1.7.1',
+        nextVersion: '1.7.0',
+        nextBranchExists: true,
+        nextIsAncestorOfMain: false,
+        manageNextBranch: true,
+      }),
+    /Stale prerelease branch "next" \(1\.7\.0\) is behind "main" \(1\.7\.1\)/,
+  );
+
   // Prerelease older than main is skipped even when stale next exists
   assert.deepEqual(
     planSyncRoute({
@@ -186,26 +204,23 @@ test('planSyncRoute manages ephemeral next lifecycle for insider and public prer
       nextVersion: '1.7.0-alpha.2',
       nextBranchExists: true,
       manageNextBranch: true,
-      registryMode: 'public',
     }),
     { action: 'skip', reason: 'older-than-main' },
   );
 
-  // Stale next behind main fails closed for both public and insider modes when manageNextBranch is true
-  for (const registryMode of ['public', 'insider']) {
-    assert.throws(
-      () =>
-        planSyncRoute({
-          version: '1.8.0-alpha.0',
-          mainVersion: '1.7.0',
-          nextVersion: '1.7.0-alpha.2',
-          nextBranchExists: true,
-          manageNextBranch: true,
-          registryMode,
-        }),
-      /Stale prerelease branch "next" \(1\.7\.0-alpha\.2\) is behind "main" \(1\.7\.0\)/,
-    );
-  }
+  // Stale prerelease next behind main fails closed even if nextIsAncestorOfMain were true
+  assert.throws(
+    () =>
+      planSyncRoute({
+        version: '1.8.0-alpha.0',
+        mainVersion: '1.7.0',
+        nextVersion: '1.7.0-alpha.2',
+        nextBranchExists: true,
+        nextIsAncestorOfMain: true,
+        manageNextBranch: true,
+      }),
+    /Stale prerelease branch "next" \(1\.7\.0-alpha\.2\) is behind "main" \(1\.7\.0\)/,
+  );
 
   // Contradictory manageNextBranch + single-trunk configuration fails closed
   assert.throws(

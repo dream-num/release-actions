@@ -10,7 +10,6 @@ export function planSyncRoute(input) {
   const mainBranch = input.mainBranch ?? 'main';
   const nextBranch = input.nextBranch ?? 'next';
   const manageNextBranch = Boolean(input.manageNextBranch);
-  const registryMode = input.registryMode ?? 'public';
   const isDistinctNext = nextBranch !== mainBranch;
   if (manageNextBranch && !isDistinctNext) {
     throw new Error(
@@ -51,14 +50,6 @@ export function planSyncRoute(input) {
       if (!isDistinctNext || !manageNextBranch) {
         return { action: 'skip', reason: 'no-next-branch' };
       }
-      if (registryMode === 'insider') {
-        return {
-          action: 'sync',
-          baseBranch: mainBranch,
-          targetBranch: mainBranch,
-          reason: 'prerelease-insider-on-main',
-        };
-      }
       return {
         action: 'sync',
         baseBranch: mainBranch,
@@ -74,6 +65,15 @@ export function planSyncRoute(input) {
         );
       }
       if (compareSemVer(mainVersion, nextVersion) > 0) {
+        if (nextVersion.prerelease.length === 0 && input.nextIsAncestorOfMain) {
+          return {
+            action: 'sync',
+            baseBranch: mainBranch,
+            targetBranch: nextBranch,
+            fastForwardNextBranch: true,
+            reason: 'prerelease-fast-forward-next',
+          };
+        }
         throw new Error(
           `Stale prerelease branch "${nextBranch}" (${nextVersion.raw}) is behind "${mainBranch}" (${mainVersion.raw}). Delete "${nextBranch}" before syncing "${version.raw}" so the new prerelease cycle starts cleanly from "${mainBranch}".`,
         );

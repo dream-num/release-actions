@@ -7,9 +7,12 @@ import test from 'node:test';
 
 import {
   assertPublicHygiene,
+  buildSyncPrContent,
   cleanupGraduatedNextBranch,
   closeSupersededInsiderPr,
   createRemoteBranchFromRef,
+  fastForwardRemoteBranch,
+  isRemoteBranchAncestorOf,
   mergeTargetBranchIntoWorkingTree,
   parseStrictBoolean,
   runSync,
@@ -576,4 +579,98 @@ test('parseStrictBoolean and runSync reject invalid boolean, invalid mode, and m
     () => runSync({ SYNC_VERSION: '1.8.0-alpha.0', SYNC_MANAGE_NEXT_BRANCH: 'true', SYNC_VERSION_PACKAGE: '' }),
     /version-package is required when manage-next-branch="true"/,
   );
+});
+
+test('buildSyncPrContent makes insider verification PRs unambiguously non-mergeable Draft PRs', () => {
+  const insider = buildSyncPrContent({
+    version: '1.8.0-alpha.0',
+    baseBranch: 'main',
+    targetBranch: 'next',
+    reason: 'prerelease-create-next',
+    isInsiderMode: true,
+  });
+  assert.equal(insider.title, 'chore(release): verify insider candidate 1.8.0-alpha.0');
+  assert.match(insider.body, /\*\*DO NOT MERGE\*\*/);
+  assert.match(insider.body, /\*\*Never merge this PR\*\*/);
+  assert.match(insider.body, /Draft PR/);
+  assert.doesNotMatch(insider.body, /before public promotion|premature merge/i);
+
+  const pub = buildSyncPrContent({
+    version: '1.8.0-alpha.0',
+    baseBranch: 'next',
+    targetBranch: 'next',
+    reason: 'prerelease-to-next',
+    isInsiderMode: false,
+  });
+  assert.equal(pub.title, 'chore(release): sync public npm 1.8.0-alpha.0');
+  assert.match(pub.body, /Automated public npm sync/);
+});
+
+test('isRemoteBranchAncestorOf and fastForwardRemoteBranch safely advance unbumped next with lease guard', () => {
+  const root = mkdtempSync(join(tmpdir(), 'sync-public-sdk-ff-next-'));
+  const remoteDir = join(root, 'remote.git');
+  const workDir = join(root, 'work');
+  try {
+    git(root, ['init', '--bare', remoteDir]);
+    git(root, ['clone', remoteDir, workDir]);
+    git(workDir, ['config', 'user.name', 'Test User']);
+    git(workDir, ['config', 'user.email', 'test@example.com']);
+    git(workDir, ['checkout', '-b', 'main']);
+    writeFileSync(join(workDir, 'README.md'), 'v1.7.0\n');
+    git(workDir, ['add', 'README.md']);
+    git(workDir, ['commit', '-m', 'init 1.7.0']);
+    git(workDir, ['push', '-u', 'origin', 'main']);
+    git(workDir, ['push', 'origin', 'HEAD:refs/heads/next']);
+    const nextSha = git(workDir, ['rev-parse', 'HEAD']);
+
+    // Advance main with 1.7.1 hotfix
+    writeFileSync(join(workDir, 'README.md'), 'v1.7.1\n');
+    git(workDir, ['add', 'README.md']);
+    git(workDir, ['commit', '-m', 'hotfix 1.7.1']);
+    git(workDir, ['push', 'origin', 'main']);
+    const mainSha = git(workDir, ['rev-parse', 'HEAD']);
+    git(workDir, ['fetch', 'origin', 'main', 'next']);
+
+    assert.equal(isRemoteBranchAncestorOf('next', 'main', { cwd: workDir, env: { ...process.env, GH_TOKEN: '' } }), true);
+
+    // Wrong expected SHA fails lease guard
+    assert.throws(() =>
+      fastForwardRemoteBranch('origin/main', 'next', '0'.repeat(40), {
+        cwd: workDir,
+        env: { ...process.env, GH_TOKEN: '' },
+      }),
+    );
+
+    // Correct expected SHA fast-forwards origin/next to origin/main
+    fastForwardRemoteBranch('origin/main', 'next', nextSha, {
+      cwd: workDir,
+      env: { ...process.env, GH_TOKEN: '' },
+    });
+    assert.equal(git(workDir, ['rev-parse', 'origin/next']), mainSha);
+
+    // Diverged next is NOT an ancestor of main
+    git(workDir, ['checkout', '-b', 'next', 'origin/next']);
+    writeFileSync(join(workDir, 'next-only.txt'), 'diverged\n');
+    git(workDir, ['add', 'next-only.txt']);
+    git(workDir, ['commit', '-m', 'next commit']);
+    git(workDir, ['push', 'origin', 'HEAD:refs/heads/next']);
+    git(workDir, ['fetch', 'origin', 'next']);
+    assert.equal(isRemoteBranchAncestorOf('next', 'main', { cwd: workDir, env: { ...process.env, GH_TOKEN: '' } }), false);
+
+    // Shallow-checkout fallback uses GitHub compare API when local merge-base fails
+    assert.equal(
+      isRemoteBranchAncestorOf('next', 'main', {
+        repository: 'dream-num/demo',
+        exec: (cmd, args) => {
+          if (cmd === 'git') throw new Error('shallow');
+          assert.equal(cmd, 'gh');
+          assert.equal(args[1], 'repos/dream-num/demo/compare/main...next');
+          return '0';
+        },
+      }),
+      true,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
