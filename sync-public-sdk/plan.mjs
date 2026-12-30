@@ -11,6 +11,12 @@ export function planSyncRoute(input) {
   const nextBranch = input.nextBranch ?? 'next';
   const manageNextBranch = Boolean(input.manageNextBranch);
   const registryMode = input.registryMode ?? 'public';
+  const isDistinctNext = nextBranch !== mainBranch;
+  if (manageNextBranch && !isDistinctNext) {
+    throw new Error(
+      `manage-next-branch cannot be enabled when next-branch ("${nextBranch}") equals main-branch ("${mainBranch}").`,
+    );
+  }
   const version = parseSemVer(input.version);
   const isPrerelease = version.prerelease.length > 0;
   const mainVersion = input.mainVersion ? parseSemVer(input.mainVersion) : undefined;
@@ -18,7 +24,7 @@ export function planSyncRoute(input) {
   const explicit = input.explicitTargetBranch?.trim() || undefined;
 
   if (explicit) {
-    if (isPrerelease && explicit === mainBranch && nextBranch !== mainBranch) {
+    if (isPrerelease && explicit === mainBranch && isDistinctNext) {
       throw new Error(
         `Prerelease version "${version.raw}" cannot target "${mainBranch}"; use "${nextBranch}" instead.`,
       );
@@ -32,12 +38,11 @@ export function planSyncRoute(input) {
   }
 
   if (isPrerelease) {
-    const isDistinctNext = nextBranch !== mainBranch;
     if (isDistinctNext && mainVersion && compareSemVer(version, mainVersion) < 0) {
       return { action: 'skip', reason: 'older-than-main' };
     }
     if (!input.nextBranchExists) {
-      if (!manageNextBranch) {
+      if (!isDistinctNext || !manageNextBranch) {
         return { action: 'skip', reason: 'no-next-branch' };
       }
       if (registryMode === 'insider') {
@@ -56,7 +61,13 @@ export function planSyncRoute(input) {
         reason: 'prerelease-create-next',
       };
     }
-    if (isDistinctNext && mainVersion && nextVersion && compareSemVer(mainVersion, nextVersion) > 0) {
+    if (
+      manageNextBranch &&
+      isDistinctNext &&
+      mainVersion &&
+      nextVersion &&
+      compareSemVer(mainVersion, nextVersion) > 0
+    ) {
       throw new Error(
         `Stale prerelease branch "${nextBranch}" (${nextVersion.raw}) is behind "${mainBranch}" (${mainVersion.raw}). Delete "${nextBranch}" before syncing "${version.raw}" so the new prerelease cycle starts cleanly from "${mainBranch}".`,
       );

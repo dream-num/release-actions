@@ -109,20 +109,104 @@ function defaultExec(cmd, args, opts = {}) {
   }).trim();
 }
 
+function parseStrictBoolean(raw, name, defaultValue = false) {
+  const normalized = (raw ?? '').trim();
+  if (!normalized) return defaultValue;
+  if (normalized === 'true') return true;
+  if (normalized === 'false') return false;
+  throw new Error(`Invalid ${name} "${raw}" (expected "true" or "false")`);
+}
+
+function remoteBranchExists(branch, { cwd, env = process.env, exec = defaultExec } = {}) {
+  const authEnv = buildGitAuthEnv({ cwd, env, exec });
+  const ref = `refs/heads/${branch}`;
+  const out = exec('git', ['ls-remote', '--heads', 'origin', ref], { cwd, env: authEnv });
+  return out
+    .split(/\r?\n/u)
+    .some((line) => line.trim().endsWith(`\t${ref}`) || line.trim().endsWith(` ${ref}`));
+}
+
 export function createRemoteBranchFromRef(
   sourceRef,
   targetBranch,
   { cwd, env = process.env, exec = defaultExec } = {},
 ) {
   const authEnv = buildGitAuthEnv({ cwd, env, exec });
-  const existing = exec('git', ['ls-remote', '--heads', 'origin', targetBranch], { cwd, env: authEnv });
-  if (existing) {
+  const targetRef = `refs/heads/${targetBranch}`;
+  if (remoteBranchExists(targetBranch, { cwd, env, exec })) {
     exec('git', ['fetch', 'origin', targetBranch], { cwd, env: authEnv });
     return { created: false };
   }
-  exec('git', ['push', 'origin', `${sourceRef}:refs/heads/${targetBranch}`], { cwd, env: authEnv });
-  exec('git', ['fetch', 'origin', targetBranch], { cwd, env: authEnv });
-  return { created: true };
+  try {
+    exec(
+      'git',
+      ['push', `--force-with-lease=${targetRef}:`, 'origin', `${sourceRef}:${targetRef}`],
+      { cwd, env: authEnv },
+    );
+    exec('git', ['fetch', 'origin', targetBranch], { cwd, env: authEnv });
+    return { created: true };
+  } catch (pushError) {
+    if (remoteBranchExists(targetBranch, { cwd, env, exec })) {
+      exec('git', ['fetch', 'origin', targetBranch], { cwd, env: authEnv });
+      return { created: false };
+    }
+    throw pushError;
+  }
+}
+
+export function cleanupGraduatedNextBranch({
+  version,
+  mainBranch = 'main',
+  nextBranch = 'next',
+  versionManifestPath = 'package.json',
+  versionPackage = '',
+  cwd,
+  env = process.env,
+  exec = defaultExec,
+}) {
+  const parsed = parseSemVer(version);
+  if (parsed.prerelease.length > 0) {
+    return { action: 'skip', reason: 'not-stable' };
+  }
+  if (nextBranch === mainBranch) {
+    return { action: 'skip', reason: 'single-trunk' };
+  }
+  if (!versionPackage) {
+    throw new Error('version-package is required for mode="cleanup-next" to prevent deleting a newer prerelease branch');
+  }
+  if (!remoteBranchExists(nextBranch, { cwd, env, exec })) {
+    return { action: 'noop', reason: 'no-next-branch' };
+  }
+  const authEnv = buildGitAuthEnv({ cwd, env, exec });
+  exec('git', ['fetch', 'origin', nextBranch], { cwd, env: authEnv });
+  const manifestContent = exec('git', ['show', `origin/${nextBranch}:${versionManifestPath}`], {
+    cwd,
+    env: authEnv,
+  });
+  let nextRaw;
+  try {
+    const pkg = JSON.parse(manifestContent);
+    nextRaw = pkg.dependencies?.[versionPackage] ?? pkg.devDependencies?.[versionPackage];
+  } catch {
+    nextRaw = undefined;
+  }
+  if (!nextRaw) {
+    throw new Error(
+      `Cannot verify "${versionPackage}" in origin/${nextBranch}:${versionManifestPath}; refusing to delete "${nextBranch}".`,
+    );
+  }
+  const nextVer = parseSemVer(nextRaw);
+  if (compareSemVer(nextVer, parsed) > 0) {
+    return { action: 'skip', reason: 'next-is-newer', nextVersion: nextVer.raw };
+  }
+  const targetRef = `refs/heads/${nextBranch}`;
+  const expectedSha = exec('git', ['rev-parse', `origin/${nextBranch}`], { cwd, env: authEnv });
+  exec(
+    'git',
+    ['push', `--force-with-lease=${targetRef}:${expectedSha}`, 'origin', `:${targetRef}`],
+    { cwd, env: authEnv },
+  );
+  return { action: 'deleted', reason: 'graduated-next-deleted', nextVersion: nextVer.raw };
 }
 
 export function mergeTargetBranchIntoWorkingTree(
@@ -216,19 +300,45 @@ function writeOutputs(outputs) {
 }
 
 export async function runSync(env = process.env) {
+  const mode = (env.SYNC_MODE ?? 'sync').trim() || 'sync';
+  if (!['sync', 'cleanup-next'].includes(mode)) {
+    throw new Error(`Invalid SYNC_MODE "${mode}" (expected "sync" or "cleanup-next")`);
+  }
   const rawVersion = (env.SYNC_VERSION ?? '').trim();
   if (!rawVersion) throw new Error('SYNC_VERSION is required');
   const version = parseSemVer(rawVersion).raw;
 
   const mainBranch = (env.SYNC_MAIN_BRANCH ?? 'main').trim() || 'main';
   const nextBranch = (env.SYNC_NEXT_BRANCH ?? 'next').trim() || 'next';
-  const manageNextBranch = (env.SYNC_MANAGE_NEXT_BRANCH ?? 'false').trim() === 'true';
+  const versionManifestPath = (env.SYNC_VERSION_MANIFEST ?? 'package.json').trim();
+  const versionPackage = (env.SYNC_VERSION_PACKAGE ?? '').trim();
+
+  if (mode === 'cleanup-next') {
+    const result = cleanupGraduatedNextBranch({
+      version,
+      mainBranch,
+      nextBranch,
+      versionManifestPath,
+      versionPackage,
+      env,
+    });
+    console.log(
+      `Cleanup next for ${version}: action=${result.action} reason=${result.reason}${result.nextVersion ? ` (next=${result.nextVersion})` : ''}`,
+    );
+    writeOutputs({
+      action: result.action,
+      reason: result.reason,
+      pr_url: '',
+      target_branch: nextBranch,
+    });
+    return;
+  }
+
+  const manageNextBranch = parseStrictBoolean(env.SYNC_MANAGE_NEXT_BRANCH, 'SYNC_MANAGE_NEXT_BRANCH', false);
   const explicitTargetBranch = (env.SYNC_TARGET_BRANCH ?? '').trim() || undefined;
   const layout = (env.SYNC_LOCKFILE_LAYOUT ?? 'workspace').trim();
   const subdirsGlobRoot = (env.SYNC_SUBDIRS_ROOT ?? 'examples').trim();
-  const versionManifestPath = (env.SYNC_VERSION_MANIFEST ?? 'package.json').trim();
-  const versionPackage = (env.SYNC_VERSION_PACKAGE ?? '').trim();
-  const bumpDeps = (env.SYNC_BUMP_UNIVER_DEPS ?? 'false').trim() === 'true';
+  const bumpDeps = parseStrictBoolean(env.SYNC_BUMP_UNIVER_DEPS, 'SYNC_BUMP_UNIVER_DEPS', false);
   const updateCommand = (env.SYNC_UPDATE_COMMAND ?? '').trim();
   const registryMode = (env.SYNC_REGISTRY_MODE ?? 'public').trim() || 'public';
   if (!['public', 'insider'].includes(registryMode)) {
@@ -244,15 +354,12 @@ export async function runSync(env = process.env) {
 
   execGit(['fetch', 'origin', mainBranch], false, env);
   const nextBranchExists =
-    nextBranch === mainBranch
-      ? true
-      : Boolean(execGit(['ls-remote', '--heads', 'origin', nextBranch], true, env));
+    nextBranch === mainBranch ? true : remoteBranchExists(nextBranch, { env });
   if (nextBranchExists && nextBranch !== mainBranch) {
     execGit(['fetch', 'origin', nextBranch], false, env);
   }
   if (explicitTargetBranch && explicitTargetBranch !== mainBranch && explicitTargetBranch !== nextBranch) {
-    const explicitExists = Boolean(execGit(['ls-remote', '--heads', 'origin', explicitTargetBranch], true, env));
-    if (!explicitExists) {
+    if (!remoteBranchExists(explicitTargetBranch, { env })) {
       throw new Error(`Explicit target branch "${explicitTargetBranch}" does not exist on origin`);
     }
     execGit(['fetch', 'origin', explicitTargetBranch], false, env);
@@ -446,6 +553,14 @@ export async function runSync(env = process.env) {
     const { created } = createRemoteBranchFromRef(`origin/${plan.baseBranch}`, plan.targetBranch, { env });
     if (created) {
       console.log(`Created ephemeral prerelease branch "${plan.targetBranch}" from origin/${plan.baseBranch}.`);
+    } else {
+      const baseSha = execGit(['rev-parse', `origin/${plan.baseBranch}`], false, env);
+      const nextSha = execGit(['rev-parse', `origin/${plan.targetBranch}`], false, env);
+      if (baseSha !== nextSha) {
+        throw new Error(
+          `Concurrent run already created "${plan.targetBranch}" at ${nextSha.slice(0, 7)} (diverged from origin/${plan.baseBranch} ${baseSha.slice(0, 7)}); re-run this workflow to sync against "${plan.targetBranch}".`,
+        );
+      }
     }
   }
 

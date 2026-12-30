@@ -1028,7 +1028,10 @@ export function lintWorkflowContent(
     ) {
       const rawCreatePr = providedInputs.get('create-pr')?.value ?? '';
       const normalizedCreatePr = rawCreatePr.replace(/^['"]|['"]$/gu, '').trim().toLowerCase();
-      const requiresPrToken = actionName === 'sync-public-sdk' || normalizedCreatePr !== 'false';
+      const rawMode = providedInputs.get('mode')?.value ?? '';
+      const normalizedMode = rawMode.replace(/^['"]|['"]$/gu, '').trim().toLowerCase();
+      const requiresPrToken =
+        actionName === 'sync-public-sdk' ? normalizedMode !== 'cleanup-next' : normalizedCreatePr !== 'false';
       if (requiresPrToken) {
         const tokenInput = providedInputs.get('token');
         const normalizedToken = tokenInput?.value.replace(/^['"]|['"]$/gu, '').trim() ?? '';

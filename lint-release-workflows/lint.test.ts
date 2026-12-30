@@ -550,6 +550,31 @@ jobs:
     ),
     [],
   );
+
+  // mode: cleanup-next only deletes a graduated branch and does not open PRs, so github.token is allowed
+  const cleanupWorkflow = `
+name: Cleanup Next
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: dream-num/release-actions/sync-public-sdk@v1
+        with:
+          mode: cleanup-next
+          version: "1.8.0"
+          version-package: "@univerjs/core"
+          token: \${{ github.token }}
+`;
+  assert.deepEqual(
+    lintWorkflowContent('.github/workflows/sync-sdk.yml', cleanupWorkflow, schemas, { repoPrivate: false }),
+    [],
+  );
 });
 
 test('lint-release-workflows allows legitimate cross-repo secrets.GH_TOKEN outside PR actions in public repos', async () => {

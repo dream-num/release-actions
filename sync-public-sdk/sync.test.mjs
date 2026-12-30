@@ -7,6 +7,7 @@ import test from 'node:test';
 
 import {
   assertPublicHygiene,
+  cleanupGraduatedNextBranch,
   closeSupersededInsiderPr,
   createRemoteBranchFromRef,
   mergeTargetBranchIntoWorkingTree,
@@ -300,10 +301,11 @@ test('buildGitAuthEnv defaults env to process.env so persist-credentials:false s
   }
 });
 
-test('createRemoteBranchFromRef creates remote next branch from origin/main and is idempotent', () => {
+test('createRemoteBranchFromRef ignores suffix-matching branches and handles concurrent creation atomically', () => {
   const root = mkdtempSync(join(tmpdir(), 'sync-public-sdk-create-next-'));
   const remoteDir = join(root, 'remote.git');
   const workDir = join(root, 'work');
+  const peerDir = join(root, 'peer');
   try {
     git(root, ['init', '--bare', remoteDir]);
     git(root, ['clone', remoteDir, workDir]);
@@ -314,6 +316,9 @@ test('createRemoteBranchFromRef creates remote next branch from origin/main and 
     git(workDir, ['add', 'README.md']);
     git(workDir, ['commit', '-m', 'init main']);
     git(workDir, ['push', '-u', 'origin', 'main']);
+
+    // Create a suffix-matching branch feature/next that must NOT be mistaken for refs/heads/next
+    git(workDir, ['push', 'origin', 'HEAD:refs/heads/feature/next']);
     git(workDir, ['fetch', 'origin', 'main']);
 
     const mainSha = git(workDir, ['rev-parse', 'origin/main']);
@@ -323,6 +328,107 @@ test('createRemoteBranchFromRef creates remote next branch from origin/main and 
 
     const second = createRemoteBranchFromRef('origin/main', 'next', { cwd: workDir, env: { ...process.env, GH_TOKEN: '' } });
     assert.deepEqual(second, { created: false });
+
+    // Simulate concurrent TOCTOU: peer creates next at a different commit before our atomic push
+    git(root, ['clone', remoteDir, peerDir]);
+    git(peerDir, ['config', 'user.name', 'Peer']);
+    git(peerDir, ['config', 'user.email', 'peer@example.com']);
+    git(peerDir, ['checkout', 'main']);
+    writeFileSync(join(peerDir, 'README.md'), 'peer advance\n');
+    git(peerDir, ['add', 'README.md']);
+    git(peerDir, ['commit', '-m', 'peer commit']);
+    const peerSha = git(peerDir, ['rev-parse', 'HEAD']);
+    git(peerDir, ['push', 'origin', 'HEAD:refs/heads/next-race']);
+
+    // Custom exec simulates ls-remote initially returning empty then push hitting lease failure
+    let lsCalls = 0;
+    const raceResult = createRemoteBranchFromRef('origin/main', 'next-race', {
+      cwd: workDir,
+      env: { ...process.env, GH_TOKEN: '' },
+      exec: (cmd, args, opts) => {
+        if (cmd === 'git' && args[0] === 'ls-remote') {
+          lsCalls += 1;
+          if (lsCalls === 1) return '';
+        }
+        return execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], ...opts }).trim();
+      },
+    });
+    assert.deepEqual(raceResult, { created: false });
+    // Remote next-race must NOT be overwritten by our older origin/main
+    assert.equal(git(workDir, ['rev-parse', 'origin/next-race']), peerSha);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('cleanupGraduatedNextBranch deletes graduated next, protects newer next, and skips prereleases', () => {
+  const root = mkdtempSync(join(tmpdir(), 'sync-public-sdk-cleanup-next-'));
+  const remoteDir = join(root, 'remote.git');
+  const workDir = join(root, 'work');
+  try {
+    git(root, ['init', '--bare', remoteDir]);
+    git(root, ['clone', remoteDir, workDir]);
+    git(workDir, ['config', 'user.name', 'Test User']);
+    git(workDir, ['config', 'user.email', 'test@example.com']);
+    git(workDir, ['checkout', '-b', 'main']);
+    writeFileSync(
+      join(workDir, 'package.json'),
+      JSON.stringify({ name: 'demo', dependencies: { '@univerjs/core': '1.8.0-alpha.0' } }, null, 2) + '\n',
+    );
+    git(workDir, ['add', 'package.json']);
+    git(workDir, ['commit', '-m', 'init']);
+    git(workDir, ['push', '-u', 'origin', 'main']);
+    git(workDir, ['push', 'origin', 'HEAD:refs/heads/next']);
+
+    // Prerelease version does not delete next
+    assert.deepEqual(
+      cleanupGraduatedNextBranch({
+        version: '1.8.0-alpha.1',
+        versionManifestPath: 'package.json',
+        versionPackage: '@univerjs/core',
+        cwd: workDir,
+        env: { ...process.env, GH_TOKEN: '' },
+      }),
+      { action: 'skip', reason: 'not-stable' },
+    );
+
+    // Patch release 1.7.1 on main must NOT delete newer 1.8.0-alpha.0 next branch
+    assert.deepEqual(
+      cleanupGraduatedNextBranch({
+        version: '1.7.1',
+        versionManifestPath: 'package.json',
+        versionPackage: '@univerjs/core',
+        cwd: workDir,
+        env: { ...process.env, GH_TOKEN: '' },
+      }),
+      { action: 'skip', reason: 'next-is-newer', nextVersion: '1.8.0-alpha.0' },
+    );
+    assert.ok(git(workDir, ['ls-remote', '--heads', 'origin', 'refs/heads/next']));
+
+    // Stable 1.8.0 deletes graduated 1.8.0-alpha.0 next branch
+    assert.deepEqual(
+      cleanupGraduatedNextBranch({
+        version: '1.8.0',
+        versionManifestPath: 'package.json',
+        versionPackage: '@univerjs/core',
+        cwd: workDir,
+        env: { ...process.env, GH_TOKEN: '' },
+      }),
+      { action: 'deleted', reason: 'graduated-next-deleted', nextVersion: '1.8.0-alpha.0' },
+    );
+    assert.equal(git(workDir, ['ls-remote', '--heads', 'origin', 'refs/heads/next']), '');
+
+    // Subsequent call is a clean no-op
+    assert.deepEqual(
+      cleanupGraduatedNextBranch({
+        version: '1.8.0',
+        versionManifestPath: 'package.json',
+        versionPackage: '@univerjs/core',
+        cwd: workDir,
+        env: { ...process.env, GH_TOKEN: '' },
+      }),
+      { action: 'noop', reason: 'no-next-branch' },
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -121,7 +121,7 @@ test('planSyncRoute supports single-trunk repos with nextBranch === mainBranch',
   );
 });
 
-test('planSyncRoute preserves conservative skip when next is absent and manageNextBranch is false', () => {
+test('planSyncRoute preserves conservative skip and legacy dual-branch compatibility when manageNextBranch is false', () => {
   assert.deepEqual(
     planSyncRoute({
       version: '1.8.0-alpha.0',
@@ -131,6 +131,19 @@ test('planSyncRoute preserves conservative skip when next is absent and manageNe
       registryMode: 'public',
     }),
     { action: 'skip', reason: 'no-next-branch' },
+  );
+
+  // Legacy persistent next behind main remains compatible when manageNextBranch is false
+  assert.deepEqual(
+    planSyncRoute({
+      version: '1.8.0-alpha.0',
+      mainVersion: '1.7.0',
+      nextVersion: '1.7.0-rc.1',
+      nextBranchExists: true,
+      manageNextBranch: false,
+      registryMode: 'public',
+    }),
+    { action: 'sync', baseBranch: 'next', targetBranch: 'next', reason: 'prerelease-to-next' },
   );
 });
 
@@ -165,29 +178,47 @@ test('planSyncRoute manages ephemeral next lifecycle for insider and public prer
     },
   );
 
-  // Prerelease older than main is skipped without creating next or tripping stale-next error
+  // Prerelease older than main is skipped even when stale next exists
   assert.deepEqual(
     planSyncRoute({
       version: '1.7.0-alpha.3',
       mainVersion: '1.7.0',
-      nextBranchExists: false,
+      nextVersion: '1.7.0-alpha.2',
+      nextBranchExists: true,
       manageNextBranch: true,
       registryMode: 'public',
     }),
     { action: 'skip', reason: 'older-than-main' },
   );
 
-  // Stale next behind main fails closed instead of syncing onto an expired cycle
+  // Stale next behind main fails closed for both public and insider modes when manageNextBranch is true
+  for (const registryMode of ['public', 'insider']) {
+    assert.throws(
+      () =>
+        planSyncRoute({
+          version: '1.8.0-alpha.0',
+          mainVersion: '1.7.0',
+          nextVersion: '1.7.0-alpha.2',
+          nextBranchExists: true,
+          manageNextBranch: true,
+          registryMode,
+        }),
+      /Stale prerelease branch "next" \(1\.7\.0-alpha\.2\) is behind "main" \(1\.7\.0\)/,
+    );
+  }
+
+  // Contradictory manageNextBranch + single-trunk configuration fails closed
   assert.throws(
     () =>
       planSyncRoute({
         version: '1.8.0-alpha.0',
+        mainBranch: 'main',
+        nextBranch: 'main',
         mainVersion: '1.7.0',
-        nextVersion: '1.7.0-alpha.2',
+        nextVersion: '1.7.0',
         nextBranchExists: true,
         manageNextBranch: true,
-        registryMode: 'public',
       }),
-    /Stale prerelease branch "next" \(1\.7\.0-alpha\.2\) is behind "main" \(1\.7\.0\)/,
+    /manage-next-branch cannot be enabled when next-branch/,
   );
 });

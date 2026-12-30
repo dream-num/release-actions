@@ -2,6 +2,10 @@ name: Sync Public SDK Release
 description: SemVer-aware downstream sync after public npm promotion (auto-routes main/next/graduation, strips Insider .npmrc, refreshes public lockfiles, opens PR with auto-merge)
 
 inputs:
+  mode:
+    description: "Execution mode: sync (default, sync SDK deps and open PR) | cleanup-next (delete graduated ephemeral next branch when its SDK version <= merged stable version)"
+    required: false
+    default: "sync"
   version:
     description: "Promoted public SDK SemVer (e.g. 1.7.0-alpha.1 or 1.7.0)"
     required: true
@@ -18,7 +22,7 @@ inputs:
     required: false
     default: "next"
   manage-next-branch:
-    description: "Manage ephemeral next branch lifecycle: verify insider prereleases against main without creating next, create next from main on first public prerelease, and fail closed if a stale next branch lags behind main (default: false)"
+    description: "Opt-in ephemeral next lifecycle: verify insider prereleases against main without creating next, create next from main on first public prerelease, fail closed if stale next lags behind main (pair with mode: cleanup-next on stable merge; default: false)"
     required: false
     default: "false"
   lockfile-layout:
@@ -50,7 +54,7 @@ inputs:
     required: false
     default: "public"
   token:
-    description: "GitHub token with contents:write and pull-requests:write (use dream-num/release-actions/create-github-app-token@v1 in public repositories so PRs trigger CI)"
+    description: "GitHub token: in mode=sync, use a short-lived App token with contents:write and pull-requests:write (via create-github-app-token@v1 in public repos); in mode=cleanup-next, built-in github.token with contents:write is sufficient"
     required: true
 
 outputs:
@@ -75,6 +79,7 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.token }}
+        SYNC_MODE: ${{ inputs.mode }}
         SYNC_VERSION: ${{ inputs.version }}
         SYNC_TARGET_BRANCH: ${{ inputs.target-branch }}
         SYNC_MAIN_BRANCH: ${{ inputs.main-branch }}
