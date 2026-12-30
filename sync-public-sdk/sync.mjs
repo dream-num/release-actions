@@ -87,8 +87,7 @@ function execCmd(cmd, args, cwd) {
   }).trim();
 }
 
-function readBranchSdkVersion(ref, versionManifestPath, versionPackage) {
-  const content = execGit(['show', `${ref}:${versionManifestPath}`], true);
+function extractManifestSdkVersion(content, versionPackage) {
   if (!content) return undefined;
   try {
     const pkg = JSON.parse(content);
@@ -98,6 +97,11 @@ function readBranchSdkVersion(ref, versionManifestPath, versionPackage) {
   } catch {
     return undefined;
   }
+}
+
+function readBranchSdkVersion(ref, versionManifestPath, versionPackage, env = process.env) {
+  const content = execGit(['show', `${ref}:${versionManifestPath}`], true, env);
+  return extractManifestSdkVersion(content, versionPackage);
 }
 
 const PNPM_LOCKFILE_RE = /(^|\/)pnpm-lock\.yaml$/u;
@@ -119,7 +123,7 @@ export function parseStrictBoolean(raw, name, defaultValue = false) {
 }
 
 function fetchBranchRef(branch, { cwd, env, exec = defaultExec, depth, blobless = false } = {}) {
-  const args = ['fetch'];
+  const args = ['fetch', '--no-tags'];
   if (depth) args.push(`--depth=${depth}`);
   if (blobless) args.push('--filter=blob:none');
   args.push('origin', `+refs/heads/${branch}:refs/remotes/origin/${branch}`);
@@ -239,13 +243,7 @@ export function cleanupGraduatedNextBranch({
       cwd: workDir,
       env: authEnv,
     });
-    let nextRaw;
-    try {
-      const pkg = JSON.parse(manifestContent);
-      nextRaw = pkg.dependencies?.[versionPackage] ?? pkg.devDependencies?.[versionPackage];
-    } catch {
-      nextRaw = undefined;
-    }
+    const nextRaw = extractManifestSdkVersion(manifestContent, versionPackage);
     if (!nextRaw) {
       throw new Error(
         `Cannot verify "${versionPackage}" in origin/${nextBranch}:${versionManifestPath}; refusing to delete "${nextBranch}".`,

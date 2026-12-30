@@ -246,4 +246,28 @@ test('planSyncRoute manages ephemeral next lifecycle for insider and public prer
       }),
     /Cannot verify whether "next" is stale against "main"/,
   );
+
+  // Stable releases also fail closed when mainVersion or existing nextVersion cannot be resolved
+  assert.throws(
+    () =>
+      planSyncRoute({
+        version: '1.6.1',
+        mainVersion: undefined,
+        nextBranchExists: false,
+        manageNextBranch: true,
+      }),
+    /Cannot manage ephemeral prerelease branch "next" because "main" SDK version could not be resolved/,
+  );
+
+  assert.throws(
+    () =>
+      planSyncRoute({
+        version: '1.8.0',
+        mainVersion: '1.7.0',
+        nextVersion: undefined,
+        nextBranchExists: true,
+        manageNextBranch: true,
+      }),
+    /Cannot verify whether "next" should graduate to "main"/,
+  );
 });

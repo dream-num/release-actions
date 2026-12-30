@@ -37,12 +37,13 @@ export function planSyncRoute(input) {
     };
   }
 
+  if (manageNextBranch && isDistinctNext && !mainVersion) {
+    throw new Error(
+      `Cannot manage ephemeral prerelease branch "${nextBranch}" because "${mainBranch}" SDK version could not be resolved; configure version-manifest and version-package.`,
+    );
+  }
+
   if (isPrerelease) {
-    if (manageNextBranch && isDistinctNext && !mainVersion) {
-      throw new Error(
-        `Cannot manage ephemeral prerelease branch "${nextBranch}" because "${mainBranch}" SDK version could not be resolved; configure version-manifest and version-package.`,
-      );
-    }
     if (isDistinctNext && mainVersion && compareSemVer(version, mainVersion) < 0) {
       return { action: 'skip', reason: 'older-than-main' };
     }
@@ -99,6 +100,11 @@ export function planSyncRoute(input) {
       targetBranch: mainBranch,
       reason: 'stable-patch-on-main',
     };
+  }
+  if (manageNextBranch && isDistinctNext && input.nextBranchExists && !nextVersion) {
+    throw new Error(
+      `Cannot verify whether "${nextBranch}" should graduate to "${mainBranch}" because "${nextBranch}" SDK version could not be resolved; configure version-manifest and version-package.`,
+    );
   }
   if (
     input.nextBranchExists &&

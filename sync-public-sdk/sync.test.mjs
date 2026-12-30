@@ -509,6 +509,53 @@ test('cleanupGraduatedNextBranch protects unbumped/newer/open-PR next, supports 
       }),
       { action: 'noop', reason: 'no-next-branch' },
     );
+
+    // Concurrent delete during fetch returns clean noop
+    git(workDir, ['push', 'origin', 'next:refs/heads/next']);
+    const fetchRaceExec = (cmd, args, opts) => {
+      if (cmd === 'git' && args[0] === 'fetch') {
+        git(workDir, ['push', 'origin', ':refs/heads/next']);
+      }
+      return execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], ...opts }).trim();
+    };
+    assert.deepEqual(
+      cleanupGraduatedNextBranch({
+        version: '1.8.0',
+        versionManifestPath: 'package.json',
+        versionPackage: '@univerjs/core',
+        cwd: workDir,
+        env: { ...process.env, GH_TOKEN: '' },
+        exec: fetchRaceExec,
+      }),
+      { action: 'noop', reason: 'no-next-branch' },
+    );
+
+    // Concurrent advance of next between fetch and delete must fail closed (never silently noop)
+    git(workDir, ['push', 'origin', 'next:refs/heads/next']);
+    const advanceRaceExec = (cmd, args, opts) => {
+      if (cmd === 'gh' && args[0] === 'pr' && args[1] === 'list') return '';
+      if (cmd === 'git' && args[0] === 'push' && args.some((a) => a === ':refs/heads/next')) {
+        // Push a new commit to remote next before lease-guarded delete executes
+        git(workDir, ['checkout', 'next']);
+        writeFileSync(join(workDir, 'extra.txt'), 'concurrent advance\n');
+        git(workDir, ['add', 'extra.txt']);
+        git(workDir, ['commit', '-m', 'concurrent next commit']);
+        git(workDir, ['push', 'origin', 'HEAD:refs/heads/next']);
+        git(workDir, ['checkout', 'main']);
+      }
+      return execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], ...opts }).trim();
+    };
+    assert.throws(() =>
+      cleanupGraduatedNextBranch({
+        version: '1.8.0',
+        versionManifestPath: 'package.json',
+        versionPackage: '@univerjs/core',
+        cwd: workDir,
+        env: { ...process.env, GH_TOKEN: '' },
+        exec: advanceRaceExec,
+      }),
+    );
+    assert.ok(git(workDir, ['ls-remote', '--heads', 'origin', 'refs/heads/next']));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
