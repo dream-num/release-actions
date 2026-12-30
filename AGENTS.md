@@ -64,10 +64,14 @@
      (paginated `/jobs`) and confirms `artifact.created_at` falls within
      `[job.started_at, job.completed_at]`. When a multi-unit reusable-workflow
      aggregate run has `conclusion === 'failure'`, also verifies that every job
-     under `<caller> / ` and every top-level non-reusable job (no ` / `) in that
-     attempt completed as `success` or `skipped`, and that at least one sibling
-     reusable-workflow job failed (non-reusable multi-unit `publish-job` names
-     must not include ` / `).
+     record belongs to the exact attempt with a non-empty name, every job under
+     `<caller> / ` and every top-level non-reusable job (no `<prefix> / <suffix>`)
+     completed as `success` or `skipped`, and at least one sibling reusable-workflow
+     job completed as `failure` or `timed_out`. Caller contract: in multi-unit
+     orchestrators, neither non-reusable `publish-job` names nor top-level shared
+     gate job names may include ` / `, and required unit/shared gates must live
+     inside `<caller> / ` or as non-` / ` upstream top-level jobs (not as a
+     top-level fan-in job skipped on sibling failure or a separate reusable job).
   4. Anti-regression & Anti-TOCTOU: blocks if a newer non-cancelled run for the
      same commit (`head_sha`) failed or is in progress, or if a newer matching
      receipt artifact or identity change appeared during verification.

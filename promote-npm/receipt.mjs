@@ -397,17 +397,20 @@ export async function resolveTrustedReceipt(
     return true;
   }
 
+function getReusableJobPrefix(name) {
+  if (typeof name !== 'string') return '';
+  const sep = name.indexOf(' / ');
+  if (sep <= 0) return '';
+  const caller = name.slice(0, sep).trim();
+  const callee = name.slice(sep + 3).trim();
+  return caller.length > 0 && callee.length > 0 ? name.slice(0, sep + 3) : '';
+}
+
   const candidateArtifacts = await listMatchingArtifacts();
   // Multi-unit reusable-workflow orchestrators pass both a non-empty `unit` and a reusable-workflow
   // job name `<caller> / <callee>`. A failure in an unrelated sibling reusable unit marks the
   // aggregate run `failure`, so scope completion to `<caller> / ` plus all top-level non-reusable jobs.
-  const reusableUnitSep = publishJob.indexOf(' / ');
-  const reusableUnitCaller = reusableUnitSep > 0 ? publishJob.slice(0, reusableUnitSep).trim() : '';
-  const reusableUnitCallee = reusableUnitSep > 0 ? publishJob.slice(reusableUnitSep + 3).trim() : '';
-  const reusableUnitPrefix =
-    unit && reusableUnitCaller.length > 0 && reusableUnitCallee.length > 0
-      ? publishJob.slice(0, reusableUnitSep + 3)
-      : '';
+  const reusableUnitPrefix = unit ? getReusableJobPrefix(publishJob) : '';
   const isAcceptableRunConclusion = (run) =>
     run?.status === 'completed' &&
     (run.conclusion === 'success' || (Boolean(reusableUnitPrefix) && run.conclusion === 'failure'));
@@ -486,7 +489,12 @@ export async function resolveTrustedReceipt(
   const latest = verifyRunRecord(chosen.run);
   const attempt = latest.run_attempt;
   const exact = verifyRunRecord(await json(base + '/attempts/' + attempt));
-  require(exact.run_attempt === attempt && exact.head_sha === latest.head_sha, 'Source attempt changed');
+  require(
+    exact.run_attempt === attempt &&
+      exact.head_sha === latest.head_sha &&
+      exact.conclusion === latest.conclusion,
+    'Source attempt changed',
+  );
 
   const jobs = await listAttemptJobs(base, attempt);
   const jobMatches = jobs.filter((j) => j.name === publishJob);
@@ -501,21 +509,22 @@ export async function resolveTrustedReceipt(
   );
   const job = jobMatches[0];
   if (exact.conclusion !== 'success') {
-    const isCleanJob = (j) =>
-      j.run_attempt === attempt &&
-      j.status === 'completed' &&
-      (j.conclusion === 'success' || j.conclusion === 'skipped');
-    const unitJobs = jobs.filter(
-      (j) => typeof j?.name === 'string' && j.name.startsWith(reusableUnitPrefix),
+    const malformedJobs = jobs.filter(
+      (j) => typeof j?.name !== 'string' || j.name.trim().length === 0 || j.run_attempt !== attempt,
     );
+    require(
+      malformedJobs.length === 0,
+      `Source run #${runId} contains malformed or cross-attempt job record(s) in attempt ${attempt}`,
+    );
+    const isCleanJob = (j) =>
+      j.status === 'completed' && (j.conclusion === 'success' || j.conclusion === 'skipped');
+    const unitJobs = jobs.filter((j) => j.name.startsWith(reusableUnitPrefix));
     const failedUnitJobs = unitJobs.filter((j) => !isCleanJob(j));
     require(
       failedUnitJobs.length === 0,
       `Source reusable-workflow unit "${reusableUnitPrefix.slice(0, -3)}" has non-successful job(s) in attempt ${attempt}: ${failedUnitJobs.map((j) => `${j.name} (${j.status}/${j.conclusion})`).join(', ')}`,
     );
-    const topLevelJobs = jobs.filter(
-      (j) => typeof j?.name === 'string' && !j.name.includes(' / '),
-    );
+    const topLevelJobs = jobs.filter((j) => !getReusableJobPrefix(j.name));
     const failedTopLevelJobs = topLevelJobs.filter((j) => !isCleanJob(j));
     require(
       failedTopLevelJobs.length === 0,
@@ -523,10 +532,10 @@ export async function resolveTrustedReceipt(
     );
     const failedSiblingReusableJobs = jobs.filter(
       (j) =>
-        typeof j?.name === 'string' &&
-        j.name.includes(' / ') &&
+        Boolean(getReusableJobPrefix(j.name)) &&
         !j.name.startsWith(reusableUnitPrefix) &&
-        !isCleanJob(j),
+        j.status === 'completed' &&
+        (j.conclusion === 'failure' || j.conclusion === 'timed_out'),
     );
     require(
       failedSiblingReusableJobs.length > 0,

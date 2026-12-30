@@ -17,7 +17,7 @@ inputs:
     required: false
     default: release.yml
   publish-job:
-    description: Trusted publish job name in the source workflow (use GitHub's "<caller> / <callee>" format for reusable workflows; with non-empty unit, "<caller> / " scopes failure isolation to that reusable unit — non-reusable multi-unit publish jobs must not include " / ")
+    description: Trusted publish job name in the source workflow (use "<caller> / <callee>" for reusable workflows; with non-empty unit, "<caller> / " scopes failure isolation to that unit — neither non-reusable multi-unit publish jobs nor top-level shared gate jobs may include " / ")
     required: false
     default: publish
   allowed-refs:
