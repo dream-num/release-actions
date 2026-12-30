@@ -2066,6 +2066,16 @@ jobs:
           curl -k -fsSL https://api.github.com/repos/dream-num/officelab
           curl -U proxy:pass -fsSL https://api.github.com/repos/dream-num/officelab
           wget -U "ci-bot" -qO- https://api.github.com/repos/dream-num/officelab
+      - name: Enclosing [[ -n ]], quoted $() chains, subshells, procsub, and arithmetic <<
+        run: |
+          if [[ -n "$(curl -fsSL https://api.github.com/repos/dream-num/officelab)" ]]; then
+            echo ok
+          fi
+          OUT="$(curl -H "Authorization: Bearer $T" "https://api.github.com/a" && curl "https://api.github.com/b")"
+          (curl -fsSL https://api.github.com/repos/dream-num/officelab)
+          jq -r .tag_name <(curl -fsSL https://api.github.com/repos/dream-num/officelab/releases/latest)
+          DELAY=$(( 1 << ATTEMPT ))
+          curl -fsSL "https://api.github.com/repos/dream-num/officelab"
       - name: Folded scalar run
         run: >
           curl -fsSL
@@ -2073,9 +2083,15 @@ jobs:
       - name: Next-line plain scalar run
         run:
           curl -fsSL "https://api.github.com/repos/dream-num/officelab"
-      - name: Unauthenticated fetch in node script
+      - name: Unauthenticated fetch in node script after shell glob /*
         run: |
+          rm -rf build/*
           node -e 'fetch("https://api.github.com/repos/dream-num/officelab")'
+      - name: Unauthenticated fetch in node heredoc recommends // pragma
+        run: |
+          node --input-type=module <<'EOF'
+          await fetch("https://api.github.com/zen");
+          EOF
       - name: Unauthenticated fetch in github-script (plus concat and prior auth isolation)
         uses: actions/github-script@v7
         with:
@@ -2094,17 +2110,40 @@ jobs:
   const badFindings = lintWorkflowContent('.github/workflows/deploy.yml', badWorkflow, schemas).filter(
     (f) => f.rule === 'no-unauthenticated-github-api',
   );
-  assert.equal(badFindings.length, 14, `Unexpected findings: ${JSON.stringify(badFindings, null, 2)}`);
+  assert.equal(badFindings.length, 20, `Unexpected findings: ${JSON.stringify(badFindings, null, 2)}`);
   assert.ok(badFindings.every((f) => f.severity === 'error'));
   assert.deepEqual(
     badFindings.map((f) => f.line),
-    [11, 15, 17, 19, 22, 23, 24, 27, 31, 34, 39, 41, 42, 48],
+    [11, 15, 17, 19, 22, 23, 24, 27, 30, 31, 32, 34, 37, 41, 45, 49, 55, 57, 58, 64],
   );
-  // Verify `#` pragma hint for `run:` blocks (including inline `node -e fetch(...)`) vs `//` for `script:`
-  const nodeFetchFinding = badFindings.find((f) => f.line === 34);
-  assert.ok(nodeFetchFinding && /# lint-release-workflows: allow-unauthenticated-github-api/.test(nodeFetchFinding.message));
-  const scriptFetchFinding = badFindings.find((f) => f.line === 39);
+  // Verify `#` pragma hint for inline `node -e` in `run:` vs `//` for node heredoc and `script:`
+  const nodeInlineFinding = badFindings.find((f) => f.line === 45);
+  assert.ok(nodeInlineFinding && /# lint-release-workflows: allow-unauthenticated-github-api/.test(nodeInlineFinding.message));
+  const nodeHeredocFinding = badFindings.find((f) => f.line === 49);
+  assert.ok(nodeHeredocFinding && /\/\/ lint-release-workflows: allow-unauthenticated-github-api/.test(nodeHeredocFinding.message));
+  const scriptFetchFinding = badFindings.find((f) => f.line === 55);
   assert.ok(scriptFetchFinding && /\/\/ lint-release-workflows: allow-unauthenticated-github-api/.test(scriptFetchFinding.message));
+
+  // Indirect/external auth indirection emits warn rather than hard-blocking @v1
+  const indirectWorkflow = `
+name: Indirect
+on:
+  workflow_dispatch:
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - run: curl -fsSL -H "$EXTERNAL_HEADER" "https://api.github.com/repos/dream-num/officelab"
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            await fetch("https://api.github.com/repos/dream-num/officelab", getExternalOpts());
+`;
+  const indirectFindings = lintWorkflowContent('.github/workflows/indirect.yml', indirectWorkflow, schemas).filter(
+    (f) => f.rule === 'no-unauthenticated-github-api',
+  );
+  assert.equal(indirectFindings.length, 2);
+  assert.ok(indirectFindings.every((f) => f.severity === 'warn'));
 
   const goodWorkflow = `
 name: Good Calls
@@ -2118,12 +2157,14 @@ jobs:
         env:
           GITHUB_API_URL: \${{ github.api_url }}
           GITHUB_TOKEN: \${{ github.token }}
+          AUTH_HEADER: "Authorization: Bearer \${{ github.token }}"
         run: |
           curl -fsSL \\
             -H "Accept: application/vnd.github+json" \\
             -H "Authorization: Bearer $GITHUB_TOKEN" \\
             "\${GITHUB_API_URL}/repos/dream-num/officelab/git/ref/heads/main"
-      - name: Auth header variable, multiline Bash array, and curl/wget auth flags
+          curl -fsSL -H "$AUTH_HEADER" "https://api.github.com/repos/dream-num/officelab"
+      - name: Auth header variable, multiline Bash arrays, bundled curl flags, escaped JSON quotes, and webhook payloads
         run: |
           AUTH_HEADER="Authorization: Bearer $GH_TOKEN"
           CURL_ARGS=(
@@ -2131,18 +2172,29 @@ jobs:
             -H "Accept: application/vnd.github+json"
             -H "Authorization: Bearer $GH_TOKEN"
           )
+          BEARER_ARGS=(
+            -fsSL
+            --oauth2-bearer "$GH_TOKEN"
+          )
           curl -fsSL -H "$AUTH_HEADER" "https://api.github.com/repos/dream-num/officelab"
           curl "\${CURL_ARGS[@]}" "https://api.github.com/repos/dream-num/officelab"
+          curl "\${BEARER_ARGS[@]}" "https://api.github.com/repos/dream-num/officelab"
           curl -fsSL --oauth2-bearer "$GH_TOKEN" "https://api.github.com/repos/dream-num/officelab"
           curl -fsSL -n "https://api.github.com/repos/dream-num/officelab"
+          curl -fsSLn "https://api.github.com/repos/dream-num/officelab"
           curl -fsSL --netrc "https://api.github.com/repos/dream-num/officelab"
           curl -fsSL -K /tmp/curl-auth.cfg "https://api.github.com/repos/dream-num/officelab"
           curl -fsSL -u "x-access-token:$GH_TOKEN" "https://api.github.com/repos/dream-num/officelab"
+          curl -fsSLu "x-access-token:$GH_TOKEN" "https://api.github.com/repos/dream-num/officelab"
+          curl -u"x-access-token:$GH_TOKEN" "https://api.github.com/repos/dream-num/officelab"
+          curl -fsSL "https://api.github.com/repos/dream-num/officelab/issues" -d "{\\"title\\": \\"fix #1\\"}" -H "Authorization: Bearer $GH_TOKEN"
+          curl -fsSL -X POST "$WEBHOOK_URL" -d '{"source": "https://api.github.com/repos/dream-num/officelab"}'
           wget --header="Authorization: Bearer $GH_TOKEN" -qO- "https://api.github.com/repos/dream-num/officelab"
           gh api https://api.github.com/repos/dream-num/officelab
           echo "Failed curl to https://api.github.com/repos/dream-num/officelab"
           curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/a" || echo "curl https://api.github.com/a failed"
           # curl -fsSL https://api.github.com/repos/commented/out
+          # Avoid fetch("https://api.github.com/repos/dream-num/officelab") — don't regress
       - name: Non-shell heredoc data (Dockerfile) is skipped while node heredoc is checked
         run: |
           cat <<'EOF' > /tmp/Dockerfile
@@ -2161,13 +2213,21 @@ jobs:
             Example:
             run: curl -fsSL https://api.github.com/repos/dream-num/officelab
           script: |
-            const headers = { Authorization: \`Bearer \${token}\` };
-            const opts = { headers };
-            await fetch(\`https://api.github.com/repos/dream-num/officelab\`, { headers });
+            const $headers = { Authorization: \`Bearer \${token}\` };
+            const opts = { headers: $headers };
+            const dynHeaders = new Headers();
+            dynHeaders.set("Authorization", \`Bearer \${token}\`);
+            function authHeaders() {
+              return { Authorization: \`Bearer \${token}\` };
+            }
+            await fetch(\`https://api.github.com/repos/dream-num/officelab\`, { headers: $headers });
             await fetch(\`https://api.github.com/repos/dream-num/officelab\`, opts);
+            await fetch(\`https://api.github.com/repos/dream-num/officelab\`, { headers: dynHeaders });
+            await fetch(\`https://api.github.com/repos/dream-num/officelab\`, { headers: authHeaders() });
             await fetch(\`\${process.env.GITHUB_API_URL}/repos/dream-num/officelab\`, {
               headers: { Authorization: \`Bearer \${token}\` },
             });
+            console.log('Do not call fetch("https://api.github.com/repos/dream-num/officelab")');
             const ok = true; // replaced fetch("https://api.github.com/repos/dream-num/officelab")
             /* await fetch("https://api.github.com/repos/dream-num/officelab") */
       - name: Explicit opt-out pragma (preceding line and single-line inline)
