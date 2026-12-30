@@ -2059,24 +2059,52 @@ jobs:
           curl -fsSL -H "Accept: application/vnd.github+json" "\${GITHUB_API_URL}/repos/dream-num/officelab"
       - name: Chained authenticated then unauthenticated curl
         run: curl -H "Authorization: Bearer $T" https://api.github.com/a && curl https://api.github.com/b
+      - name: YAML double-quoted chained curl
+        run: "curl -H 'Authorization: Bearer $T' https://api.github.com/a && curl https://api.github.com/b"
+      - name: Case-sensitive CLI flags (-k, -U) do not count as auth
+        run: |
+          curl -k -fsSL https://api.github.com/repos/dream-num/officelab
+          curl -U proxy:pass -fsSL https://api.github.com/repos/dream-num/officelab
+          wget -U "ci-bot" -qO- https://api.github.com/repos/dream-num/officelab
+      - name: Folded scalar run
+        run: >
+          curl -fsSL
+          "https://api.github.com/repos/dream-num/officelab"
+      - name: Next-line plain scalar run
+        run:
+          curl -fsSL "https://api.github.com/repos/dream-num/officelab"
       - name: Unauthenticated fetch in node script
         run: |
           node -e 'fetch("https://api.github.com/repos/dream-num/officelab")'
-      - name: Unauthenticated fetch in github-script
+      - name: Unauthenticated fetch in github-script (plus concat and prior auth isolation)
         uses: actions/github-script@v7
         with:
           script: |
             const res = await fetch(\`\${process.env.GITHUB_API_URL}/repos/dream-num/officelab\`);
+            await fetch("https://api.github.com/a", { headers: { Authorization: "Bearer " + token } });
+            await fetch("https://api.github.com/b", { headers: { Accept: "application/vnd.github+json" } });
+            await fetch(process.env.GITHUB_API_URL + "/repos/dream-num/officelab", { method: "GET" });
+      - name: Unauthenticated fetch after English word authorization in comment/log
+        uses: actions/github-script@v7
+        with:
+          script: |
+            console.log("Checking authorization status");
+            await fetch("https://api.github.com/repos/dream-num/officelab", { method: "GET" });
 `;
   const badFindings = lintWorkflowContent('.github/workflows/deploy.yml', badWorkflow, schemas).filter(
     (f) => f.rule === 'no-unauthenticated-github-api',
   );
-  assert.equal(badFindings.length, 5, `Unexpected findings: ${JSON.stringify(badFindings, null, 2)}`);
+  assert.equal(badFindings.length, 14, `Unexpected findings: ${JSON.stringify(badFindings, null, 2)}`);
   assert.ok(badFindings.every((f) => f.severity === 'error'));
   assert.deepEqual(
     badFindings.map((f) => f.line),
-    [11, 15, 17, 20, 25],
+    [11, 15, 17, 19, 22, 23, 24, 27, 31, 34, 39, 41, 42, 48],
   );
+  // Verify `#` pragma hint for `run:` blocks (including inline `node -e fetch(...)`) vs `//` for `script:`
+  const nodeFetchFinding = badFindings.find((f) => f.line === 34);
+  assert.ok(nodeFetchFinding && /# lint-release-workflows: allow-unauthenticated-github-api/.test(nodeFetchFinding.message));
+  const scriptFetchFinding = badFindings.find((f) => f.line === 39);
+  assert.ok(scriptFetchFinding && /\/\/ lint-release-workflows: allow-unauthenticated-github-api/.test(scriptFetchFinding.message));
 
   const goodWorkflow = `
 name: Good Calls
@@ -2095,27 +2123,58 @@ jobs:
             -H "Accept: application/vnd.github+json" \\
             -H "Authorization: Bearer $GITHUB_TOKEN" \\
             "\${GITHUB_API_URL}/repos/dream-num/officelab/git/ref/heads/main"
-      - name: Auth header variable and curl flags
+      - name: Auth header variable, multiline Bash array, and curl/wget auth flags
         run: |
           AUTH_HEADER="Authorization: Bearer $GH_TOKEN"
+          CURL_ARGS=(
+            -fsSL
+            -H "Accept: application/vnd.github+json"
+            -H "Authorization: Bearer $GH_TOKEN"
+          )
           curl -fsSL -H "$AUTH_HEADER" "https://api.github.com/repos/dream-num/officelab"
+          curl "\${CURL_ARGS[@]}" "https://api.github.com/repos/dream-num/officelab"
           curl -fsSL --oauth2-bearer "$GH_TOKEN" "https://api.github.com/repos/dream-num/officelab"
+          curl -fsSL -n "https://api.github.com/repos/dream-num/officelab"
+          curl -fsSL --netrc "https://api.github.com/repos/dream-num/officelab"
+          curl -fsSL -K /tmp/curl-auth.cfg "https://api.github.com/repos/dream-num/officelab"
           curl -fsSL -u "x-access-token:$GH_TOKEN" "https://api.github.com/repos/dream-num/officelab"
+          wget --header="Authorization: Bearer $GH_TOKEN" -qO- "https://api.github.com/repos/dream-num/officelab"
           gh api https://api.github.com/repos/dream-num/officelab
+          echo "Failed curl to https://api.github.com/repos/dream-num/officelab"
+          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/a" || echo "curl https://api.github.com/a failed"
           # curl -fsSL https://api.github.com/repos/commented/out
-      - name: Authenticated fetch calls
+      - name: Non-shell heredoc data (Dockerfile) is skipped while node heredoc is checked
+        run: |
+          cat <<'EOF' > /tmp/Dockerfile
+          FROM alpine:3.21
+          RUN apk add --no-cache curl && curl -fsSL https://api.github.com/zen
+          EOF
+          node --input-type=module <<'EOF'
+          await fetch(\`\${process.env.GITHUB_API_URL}/repos/dream-num/officelab\`, {
+            headers: { Authorization: \`Bearer \${process.env.GH_TOKEN}\` },
+          });
+          EOF
+      - name: Non-executable YAML block scalar with fake run line is ignored
         uses: actions/github-script@v7
         with:
+          body: |
+            Example:
+            run: curl -fsSL https://api.github.com/repos/dream-num/officelab
           script: |
             const headers = { Authorization: \`Bearer \${token}\` };
+            const opts = { headers };
             await fetch(\`https://api.github.com/repos/dream-num/officelab\`, { headers });
+            await fetch(\`https://api.github.com/repos/dream-num/officelab\`, opts);
             await fetch(\`\${process.env.GITHUB_API_URL}/repos/dream-num/officelab\`, {
               headers: { Authorization: \`Bearer \${token}\` },
             });
-      - name: Explicit opt-out pragma on smoke test
+            const ok = true; // replaced fetch("https://api.github.com/repos/dream-num/officelab")
+            /* await fetch("https://api.github.com/repos/dream-num/officelab") */
+      - name: Explicit opt-out pragma (preceding line and single-line inline)
         run: |
           # lint-release-workflows: allow-unauthenticated-github-api
           curl -fsSL https://api.github.com/zen
+      - run: curl -fsSL https://api.github.com/zen # lint-release-workflows: allow-unauthenticated-github-api
 `;
   const goodFindings = lintWorkflowContent('.github/workflows/good.yml', goodWorkflow, schemas).filter(
     (f) => f.rule === 'no-unauthenticated-github-api',
