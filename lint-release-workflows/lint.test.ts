@@ -1140,12 +1140,82 @@ jobs:
 `;
   const missingTagToken = lintWorkflowContent('.github/workflows/tag.yml', tagWithoutToken, schemas);
   assert.ok(
-    missingTagToken.some((f) => f.rule === 'tag-release-prefer-api-mode' && f.severity === 'error'),
-    `Expected tag-release-prefer-api-mode error, got: ${JSON.stringify(missingTagToken)}`,
+    missingTagToken.some(
+      (f) =>
+        f.rule === 'tag-release-prefer-api-mode' &&
+        f.severity === 'error' &&
+        !/\.github\/workflows\/\*/u.test(f.message),
+    ),
+    `Expected tag-release-prefer-api-mode error without stale workflows claim, got: ${JSON.stringify(missingTagToken)}`,
   );
 
   const tagWithToken = `${tagWithoutToken.trimEnd()}\n          github-token: \${{ github.token }}\n`;
   assert.deepEqual(lintWorkflowContent('.github/workflows/tag.yml', tagWithToken, schemas), []);
+
+  // Redundant actions/checkout immediately before zero-checkout API tag-release -> warn
+  const redundantCheckout = `
+name: Tag
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Pre-check env
+        run: echo "ok"
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dream-num/release-actions/tag-release@v1
+        with:
+          tag: v1.0.0
+          commit: 0123456789abcdef0123456789abcdef01234567
+          github-token: \${{ github.token }}
+      - uses: dream-num/release-actions/notify-release@v1
+        with:
+          event: public-promote
+          status: success
+          product: demo
+          version: 1.0.0
+`;
+  const redundantCheckoutFindings = lintWorkflowContent(
+    '.github/workflows/tag.yml',
+    redundantCheckout,
+    schemas,
+  );
+  assert.ok(
+    redundantCheckoutFindings.some(
+      (f) => f.rule === 'tag-release-redundant-checkout' && f.severity === 'warn',
+    ),
+    `Expected tag-release-redundant-checkout warning, got: ${JSON.stringify(redundantCheckoutFindings)}`,
+  );
+
+  // Legitimate checkout followed by a workspace-reading run step before tag-release -> no warn
+  const legitimateCheckout = `
+name: Release
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build artifact
+        run: echo "uses workspace"
+      - uses: dream-num/release-actions/tag-release@v1
+        with:
+          tag: v1.0.0
+          commit: 0123456789abcdef0123456789abcdef01234567
+          github-token: \${{ github.token }}
+`;
+  assert.deepEqual(
+    lintWorkflowContent('.github/workflows/release.yml', legitimateCheckout, schemas),
+    [],
+  );
 });
 
 test('lint-release-workflows blocks private NPM registries in .npmrc on public repo default branch only', async () => {
